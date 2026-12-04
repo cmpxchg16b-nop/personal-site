@@ -7,7 +7,7 @@
 // with the remote and local voice spectra, the call's duration, and a
 // hang-up button.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Box, Button, Typography, useTheme } from "@mui/material";
 import CallEndIcon from "@mui/icons-material/CallEnd";
 import RingVolumeIcon from "@mui/icons-material/RingVolume";
@@ -27,6 +27,15 @@ type CallPanelProps = {
   onEnd: () => void;
 };
 
+function acceptedAtSeconds(
+  call: ActivePhoneCall | ExternalSIPCall,
+): number | null {
+  if ("state" in call) {
+    return call.acceptedAt === null ? null : call.acceptedAt / 1000;
+  }
+  return call.acceptedAt;
+}
+
 // formatDuration renders elapsed seconds as m:ss.
 function formatDuration(seconds: number): string {
   const m = Math.floor(seconds / 60);
@@ -43,26 +52,23 @@ export function CallPanel({
 }: CallPanelProps) {
   const { t } = useTranslation();
   const theme = useTheme();
-  // The call's own accept time: stamped when this panel first observes
-  // the accepted status — the wire keeps no accept timestamp, and the
-  // panel remounting on a conversation switch simply restarts the
-  // display. elapsed ticks once a second while accepted.
-  const acceptedAtRef = useRef<number | null>(null);
-  const [elapsed, setElapsed] = useState(0);
   const external = "state" in call;
   const accepted = external
     ? call.state === "accepted"
     : call.status === "accepted";
+  const acceptedAt = acceptedAtSeconds(call);
+  const [elapsed, setElapsed] = useState(() =>
+    acceptedAt === null ? 0 : Math.max(0, Date.now() / 1000 - acceptedAt),
+  );
   const incoming = external ? call.direction === "incoming" : call.incoming;
   useEffect(() => {
-    if (!accepted) return;
-    acceptedAtRef.current ??= Date.now() / 1000;
-    const timer = window.setInterval(
-      () => setElapsed(Date.now() / 1000 - (acceptedAtRef.current ?? 0)),
-      1000,
-    );
+    if (!accepted || acceptedAt === null) return;
+    const updateElapsed = () =>
+      setElapsed(Math.max(0, Date.now() / 1000 - acceptedAt));
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 1000);
     return () => window.clearInterval(timer);
-  }, [accepted]);
+  }, [accepted, acceptedAt]);
 
   return (
     <Box

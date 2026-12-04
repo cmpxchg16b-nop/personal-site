@@ -62,6 +62,8 @@ export interface ExternalSIPCall {
   reason?: string;
   /** Local wall-clock milliseconds, used only for display ordering. */
   since: number;
+  /** Local wall-clock milliseconds of the first accepted state. */
+  acceptedAt: number | null;
   updatedAt: number;
 }
 
@@ -144,13 +146,14 @@ export function reduceSIPCallEvent(
   const direction =
     event.direction ?? previous?.direction ?? ("incoming" as const);
   const requestedState = event.state ?? previous?.state ?? ("ringing" as const);
+  const nextState = progressedCallState(previous?.state, requestedState);
   const call: ExternalSIPCall = {
     callId: event.callId,
     credentialId: event.credentialId ?? previous?.credentialId,
     target: event.target ?? previous?.target,
     kind: event.kind ?? previous?.kind ?? "voice",
     direction,
-    state: progressedCallState(previous?.state, requestedState),
+    state: nextState,
     localUri: event.localUri ?? previous?.localUri,
     remoteUri: event.remoteUri ?? previous?.remoteUri,
     remoteName: event.remoteName ?? previous?.remoteName,
@@ -159,6 +162,10 @@ export function reduceSIPCallEvent(
         ? conciseSIPReason(event.reason, "")
         : previous?.reason,
     since: previous?.since ?? now,
+    acceptedAt:
+      nextState === "accepted"
+        ? (previous?.acceptedAt ?? now)
+        : (previous?.acceptedAt ?? null),
     updatedAt: now,
   };
   return {
@@ -603,6 +610,7 @@ export class ExternalSIPClient {
       direction: "outgoing",
       state: "dialing",
       since: now,
+      acceptedAt: null,
       updatedAt: now,
     };
     this.state = {

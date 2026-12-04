@@ -20,6 +20,7 @@ function call(patch: Partial<ExternalSIPCall> = {}): ExternalSIPCall {
     direction: "outgoing",
     state: "dialing",
     since: 1,
+    acceptedAt: null,
     updatedAt: 1,
     ...patch,
   };

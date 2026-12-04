@@ -1250,6 +1250,7 @@ describe("external SIP reducers", () => {
       target: "1234",
       remoteUri: "sip:bob@example.com",
       since: 100,
+      acceptedAt: 200,
     });
     state = reduceSIPCallEvent(
       state,

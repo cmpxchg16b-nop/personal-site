@@ -146,6 +146,8 @@ export type ActivePhoneCall = {
   incoming: boolean;
   // Unix seconds of the invitation.
   since: number;
+  // Unix seconds of the dialog's first 200 OK; null while still ringing.
+  acceptedAt: number | null;
 };
 
 // conversationKey flattens a ConversationRef into the string key under which

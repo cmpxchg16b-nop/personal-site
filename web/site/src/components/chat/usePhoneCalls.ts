@@ -115,6 +115,8 @@ interface PhoneSessionModel {
   incoming: boolean;
   // Unix seconds of the INVITE.
   since: number;
+  // Unix seconds of the dialog's first 200 OK; null while still ringing.
+  acceptedAt: number | null;
 }
 
 export interface UsePhoneCallsResult {
@@ -226,10 +228,17 @@ export function usePhoneCalls(
       if (invite === null || invite.sip === undefined) continue;
       const invitation = invite.sip;
       let status: DCCallStatus = "inviting";
+      let acceptedAt: number | null = null;
       for (const m of dialog) {
         const sip = m.sip;
         if (sip === undefined || sip.callId !== invitation.callId) continue;
         const s = statusEstablishedBy(sip);
+        if (
+          s === "accepted" &&
+          (acceptedAt === null || m.creationTimestamp < acceptedAt)
+        ) {
+          acceptedAt = m.creationTimestamp;
+        }
         if (statusPrecedence(s) > statusPrecedence(status)) {
           status = s;
         }
@@ -247,6 +256,7 @@ export function usePhoneCalls(
         loggedStatus: invitation["X-Call-Status"] ?? "inviting",
         incoming: invite.fromSubscriberId !== self,
         since: invite.creationTimestamp,
+        acceptedAt,
       };
     }
     return out;
@@ -269,6 +279,7 @@ export function usePhoneCalls(
         status: model.status,
         incoming: model.incoming,
         since: model.since,
+        acceptedAt: model.acceptedAt,
       };
     }
     return out;
