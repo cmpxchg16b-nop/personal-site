@@ -4,14 +4,11 @@ import { useTranslation } from "react-i18next";
 import { NarrowP } from "./prose";
 import Section from "./Section";
 
-// The About section: a few paragraphs of bio. The paragraphs live in the
-// translation bundle as a list of placeholder strings.
-export default function AboutSection() {
-  const { t } = useTranslation();
+function ChineseAbout() {
   return (
-    <Section id="about" title={t("about.title")}>
+    <>
       <NarrowP>
-        关于我自己：INTP、软件开发工程师、开源项目参与者、计算机网络爱好者、业余无线电爱好者、CCNA、CCNP
+        关于我自己：INTJ-A、软件开发工程师、开源项目参与者、软考网络工程师认证、业余无线电爱好者、CCNA、CCNP
         Data Center 持证者。
       </NarrowP>
       <NarrowP>
@@ -38,6 +35,54 @@ export default function AboutSection() {
         cn=qiuxin,ou=person,dc=exploro.one,dc=one. Never mind.
         我的真实资料会在我的简历上。
       </NarrowP>
+    </>
+  );
+}
+
+function EnglishAbout() {
+  return (
+    <>
+      <NarrowP>
+        About me: INTJ-A | Software Engineer | Open-source Contributor | Network
+        Engineer (Qualification of Computer and Software Professional) | Amateur
+        Radio Enthusiast | CCNA | CCNP Data Center
+      </NarrowP>
+      <NarrowP>
+        4+ yrs in commercial B2B software development. Stack: Docker, Linux,
+        Kubernetes, React, Next.js, Go.
+      </NarrowP>
+      <NarrowP>
+        Linux network virtualization: VRF, netns, VXLAN, WireGuard, SRv6.
+        Dynamic routing: BGP, OSPF. Cisco ACI for data-center SDN; Linux routing
+        daemons FRR & BIRD.
+      </NarrowP>
+      <NarrowP>
+        AI-heavy across work & personal projects; targeting near-100% AI
+        involvement. Deep AI integration = faster delivery, higher efficiency,
+        fewer human errors. AI-native development is engineering.
+      </NarrowP>
+      <NarrowP>
+        Betting on a future where every workflow runs on AI-powered automation.
+      </NarrowP>
+      <NarrowP>— Manual divider —</NarrowP>
+      <NarrowP>
+        Site & handle: exploro.one = “explore.” Site name TBD—maybe just
+        exploro. “Qiuxin”, picked on a whim; if it clashes with someone else’s,
+        ping me and I’ll pick another. No avatar yet; can’t draw. LDAP DN?
+        cn=i,ou=person,dc=exploro,dc=one or
+        cn=qiuxin,ou=person,dc=exploro.one,dc=one. Never mind. Real-world
+        details: see résumé.
+      </NarrowP>
+    </>
+  );
+}
+
+// Keep long-form copy in components rather than the translation bundles.
+export default function AboutSection() {
+  const { t, i18n } = useTranslation();
+  return (
+    <Section id="about" title={t("about.title")}>
+      {i18n.language === "zh" ? <ChineseAbout /> : <EnglishAbout />}
     </Section>
   );
 }
