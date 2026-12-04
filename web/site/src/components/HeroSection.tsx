@@ -10,7 +10,24 @@ import { useTranslation } from "react-i18next";
 export default function HeroSection() {
   const { t } = useTranslation();
   return (
-    <Box component="section" sx={{ py: { xs: 4, sm: 6, md: 8 } }}>
+    <Box
+      component="section"
+      sx={{
+        // Reserve the whole first viewport for the hero. The dense app bar is
+        // 49px tall (including its border); main's vertical padding is 32px
+        // on xs and 48px from sm upwards. dvh tracks the visible viewport on
+        // mobile, so the next section starts below the fold without fixing
+        // the height of any content-heavy section.
+        minHeight: {
+          xs: "calc(100dvh - 81px)",
+          sm: "calc(100dvh - 97px)",
+        },
+        display: "flex",
+        flexDirection: "column",
+        justifyContent: "center",
+        py: { xs: 4, sm: 6, md: 8 },
+      }}
+    >
       <Typography variant="h3" component="h1" gutterBottom>
         {t("hero.greeting", { name: t("hero.name") })}
       </Typography>
@@ -20,7 +37,12 @@ export default function HeroSection() {
       <Typography variant="body1" sx={{ maxWidth: 640, mt: 2 }}>
         {t("hero.intro")}
       </Typography>
-      <Stack direction="row" spacing={2} sx={{ mt: 3, flexWrap: "wrap" }} useFlexGap>
+      <Stack
+        direction="row"
+        spacing={2}
+        sx={{ mt: 3, flexWrap: "wrap" }}
+        useFlexGap
+      >
         <Button variant="contained" size="large" href="#posts">
           {t("hero.ctaPosts")}
         </Button>

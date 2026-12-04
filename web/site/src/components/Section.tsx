@@ -20,7 +20,11 @@ export default function Section({
   children,
 }: SectionProps) {
   return (
-    <Box component="section" id={id} sx={{ mt: 4, scrollMarginTop: 8 }}>
+    <Box
+      component="section"
+      id={id}
+      sx={{ mt: 4, scrollMarginTop: { xs: "65px", sm: "73px" } }}
+    >
       <Typography variant="h4" component="h2" gutterBottom>
         {title}
       </Typography>

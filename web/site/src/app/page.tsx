@@ -1,5 +1,5 @@
-import { Box } from "@mui/material";
 import SatelliteBackground from "@/components/satellite/SatelliteBackground";
+import HomeScrollScene from "@/components/HomeScrollScene";
 import HeroSection from "@/components/HeroSection";
 import LiveSection from "@/components/LiveSection";
 import AboutSection from "@/components/AboutSection";
@@ -13,20 +13,24 @@ import CommentZone from "@/components/CommentZone";
 // the translation bundles (see src/i18n/locales).
 export default function Home() {
   return (
-    <Box>
+    <>
       {/* Fixed three.js backdrop: Earth seen from a satellite flying a
           configurable orbit, painted behind the whole page (z-index -1).
           Trajectory, attitude, camera offset, spin and lighting are all
           props — see src/components/satellite/types.ts. */}
       <SatelliteBackground />
-      <HeroSection />
-      <LiveSection />
-      <AboutSection />
-      <PostsSection />
-      <ProjectsSection />
-      <ContactSection />
-      <CommentZone />
-      <SiteFooter />
-    </Box>
+      <HomeScrollScene
+        background={<SatelliteBackground className="home-glitch-target" />}
+        hero={<HeroSection />}
+      >
+        <LiveSection />
+        <AboutSection />
+        <PostsSection />
+        <ProjectsSection />
+        <ContactSection />
+        <CommentZone />
+        <SiteFooter />
+      </HomeScrollScene>
+    </>
   );
 }
