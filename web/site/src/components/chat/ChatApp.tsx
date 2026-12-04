@@ -61,6 +61,8 @@ import {
 type ChatAppProps = {
   // The sidebar's channel list; a channel's members are the DM targets.
   channels: ChatChannel[];
+  // True until the first complete channel/member listing has resolved.
+  membersLoading: boolean;
   // All known users by id, including the current user.
   users: Record<string, ChatUser>;
   // The local chatter's identity — the author of your sent messages.
@@ -126,6 +128,7 @@ type ChatAppProps = {
 
 export default function ChatApp({
   channels,
+  membersLoading,
   users,
   currentUserId,
   selected,
@@ -344,6 +347,7 @@ export default function ChatApp({
       >
         <ChatSidebar
           channels={channels}
+          membersLoading={membersLoading}
           unread={unread}
           selected={selected}
           onSelect={handleSelect}

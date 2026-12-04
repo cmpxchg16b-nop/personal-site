@@ -103,6 +103,8 @@
     "title": "聊天",
     "search": "搜索",
     "noMatch": "没有匹配的频道或联系人。",
+    "membersLoading": "正在加载成员…",
+    "membersEmpty": "暂无成员。",
     "selectConversation": "选择一个对话开始聊天。",
     "message": "发消息给 {{target}}",
     "send": "发送",

@@ -33,6 +33,7 @@ export type ChatSidebarTab = "chat" | "phone" | "settings";
 
 type ChatSidebarProps = {
   channels: ChatChannel[];
+  membersLoading: boolean;
   unread: Record<string, number>;
   // The open conversation, or null when none is selected.
   selected: ConversationRef | null;
@@ -63,6 +64,7 @@ type ChatSidebarProps = {
 // content; ChatApp owns the active tab because Settings can replace the right pane.
 export default function ChatSidebar({
   channels,
+  membersLoading,
   unread,
   selected,
   onSelect,
@@ -90,6 +92,7 @@ export default function ChatSidebar({
 
   const trimmedQuery = query.trim().toLowerCase();
   const searching = trimmedQuery !== "";
+  const initialMembersLoading = membersLoading && channels.length === 0;
 
   // Filtering keeps a channel when its own name matches or any member's
   // does; in the latter case only the matching members are listed. While
@@ -240,18 +243,9 @@ export default function ChatSidebar({
               />
             </Box>
             <Box sx={{ flexGrow: 1, overflowY: "auto", minHeight: 0 }}>
-              <ConversationTree
-                channels={visibleChannels}
-                openChannels={openForRender}
-                onToggleChannel={toggleChannel}
-                selectedKey={
-                  selected === null ? null : conversationKey(selected)
-                }
-                onSelect={onSelect}
-                unread={unread}
-                calls={calls}
-              />
-              {searching && visibleChannels.length === 0 && (
+              {searching &&
+              visibleChannels.length === 0 &&
+              !initialMembersLoading ? (
                 <Typography
                   variant="body2"
                   color="text.secondary"
@@ -259,6 +253,19 @@ export default function ChatSidebar({
                 >
                   {t("chat.noMatch")}
                 </Typography>
+              ) : (
+                <ConversationTree
+                  channels={visibleChannels}
+                  membersLoading={membersLoading}
+                  openChannels={openForRender}
+                  onToggleChannel={toggleChannel}
+                  selectedKey={
+                    selected === null ? null : conversationKey(selected)
+                  }
+                  onSelect={onSelect}
+                  unread={unread}
+                  calls={calls}
+                />
               )}
             </Box>
           </Box>

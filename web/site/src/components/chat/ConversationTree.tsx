@@ -3,6 +3,7 @@
 import { Fragment } from "react";
 import {
   Box,
+  CircularProgress,
   Collapse,
   List,
   ListItem,
@@ -12,6 +13,8 @@ import {
 import TagIcon from "@mui/icons-material/Tag";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import ChevronRightIcon from "@mui/icons-material/ChevronRight";
+import GroupOutlinedIcon from "@mui/icons-material/GroupOutlined";
+import { useTranslation } from "react-i18next";
 
 import type { ChatChannel } from "@/api/ss/types";
 import UserAvatar from "./UserAvatar";
@@ -24,6 +27,8 @@ import {
 
 type ConversationTreeProps = {
   channels: ChatChannel[];
+  // True until the first complete channel/member listing has resolved.
+  membersLoading: boolean;
   // Which channel rows are expanded, keyed by channel id. Rows missing from
   // the record count as expanded.
   openChannels: Record<string, boolean>;
@@ -40,6 +45,40 @@ type ConversationTreeProps = {
   // calls are answered from the global popup, not here.
   calls: Record<string, ActivePhoneCall>;
 };
+
+function MemberListStatus({ loading }: { loading: boolean }) {
+  const { t } = useTranslation();
+  return (
+    <ListItem
+      role="status"
+      sx={{ px: 3, py: 1, gap: 1.25, color: "text.secondary" }}
+    >
+      <Box
+        sx={{
+          width: 18,
+          height: 18,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+        }}
+      >
+        {loading ? (
+          <CircularProgress size={18} color="inherit" aria-hidden />
+        ) : (
+          <GroupOutlinedIcon sx={{ fontSize: 18 }} aria-hidden />
+        )}
+      </Box>
+      <ListItemText
+        primary={t(loading ? "chat.membersLoading" : "chat.membersEmpty")}
+        sx={{ m: 0 }}
+        slotProps={{
+          primary: { variant: "body2", color: "text.secondary" },
+        }}
+      />
+    </ListItem>
+  );
+}
 
 // UnreadBadge is the small pill showing a conversation's unseen count.
 function UnreadBadge({ count }: { count: number }) {
@@ -73,6 +112,7 @@ function UnreadBadge({ count }: { count: number }) {
 // parent.
 export default function ConversationTree({
   channels,
+  membersLoading,
   openChannels,
   onToggleChannel,
   selectedKey,
@@ -160,11 +200,15 @@ export default function ConversationTree({
                     </ListItem>
                   );
                 })}
+                {channel.members.length === 0 && (
+                  <MemberListStatus loading={membersLoading} />
+                )}
               </List>
             </Collapse>
           </Fragment>
         );
       })}
+      {channels.length === 0 && <MemberListStatus loading={membersLoading} />}
     </List>
   );
 }

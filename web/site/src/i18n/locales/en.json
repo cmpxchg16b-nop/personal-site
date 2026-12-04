@@ -103,6 +103,8 @@
     "title": "Chat",
     "search": "Search",
     "noMatch": "No matching channels or people.",
+    "membersLoading": "Loading members…",
+    "membersEmpty": "No members.",
     "selectConversation": "Select a chat to start messaging.",
     "message": "Message {{target}}",
     "send": "Send",

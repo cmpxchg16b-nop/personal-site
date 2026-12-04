@@ -238,6 +238,7 @@ export default function ChatPage() {
       </TopBarActions>
       <ChatApp
         channels={channels}
+        membersLoading={listingRevision === 0}
         users={users}
         currentUserId={me?.id ?? ""}
         selected={selected}
