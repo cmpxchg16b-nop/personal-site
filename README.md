@@ -337,3 +337,4 @@ container, e.g. `-v "$PWD/serverConfig.xml:/app/serverConfig.xml"` and
 1. Audio-inline message
 2. Message unreads display
 3. LLM chat bot integration
+4. SIP 子系统 web 前端的麦克风选择和摄像头选择概念

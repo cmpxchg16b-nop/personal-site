@@ -19,6 +19,7 @@ const nextConfig = (phase: string): NextConfig => {
         },
       ];
     },
+    allowedDevOrigins: ["192.168.10.201:3000"],
   };
 
   // Dev-only proxy: forward /api/* to the Go server so the frontend's relative
