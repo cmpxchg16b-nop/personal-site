@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -548,6 +549,39 @@ func (h *fingerprintNegotiatorHarness) receiveAnswer(offer *webrtc.SessionDescri
 		h.t.Fatal("offer produced no answer")
 		return nil
 	}
+}
+
+func TestRemoteOfferNeedsReplacementDoesNotMutateDescriptions(t *testing.T) {
+	h := newFingerprintNegotiatorHarness(t)
+	incoming := setTestOffer(t, h.remote, nil)
+	previous := h.original.CurrentRemoteDescription()
+	incomingParsed := sessionDescriptionParsedPointer(t, incoming)
+	previousParsed := sessionDescriptionParsedPointer(t, previous)
+
+	replace, _ := h.nego.remoteOfferNeedsReplacement(incoming)
+	if replace {
+		t.Fatal("same-fingerprint offer requested a peer connection replacement")
+	}
+	if got := sessionDescriptionParsedPointer(t, incoming); got != incomingParsed {
+		t.Fatal("fingerprint check replaced the incoming description's parsed SDP")
+	}
+	if got := sessionDescriptionParsedPointer(t, previous); got != previousParsed {
+		t.Fatal("fingerprint check replaced Pion's current remote parsed SDP")
+	}
+}
+
+func sessionDescriptionParsedPointer(t *testing.T, desc *webrtc.SessionDescription) uintptr {
+	t.Helper()
+	if desc == nil {
+		t.Fatal("missing session description")
+	}
+	// Pion keeps parsed private. Its pointer identity is the regression signal:
+	// SessionDescription.Unmarshal replaces it, while this read-only check must not.
+	parsed := reflect.ValueOf(desc).Elem().FieldByName("parsed")
+	if parsed.IsNil() {
+		t.Fatal("test setup left the session description's parsed SDP uninitialized")
+	}
+	return parsed.Pointer()
 }
 
 func TestPerfectNegotiatorKeepsPeerConnectionForSameFingerprintOffers(t *testing.T) {

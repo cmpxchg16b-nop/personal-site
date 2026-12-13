@@ -559,12 +559,15 @@ func (n *PerfectNegotiator) remoteOfferNeedsReplacement(desc *webrtc.SessionDesc
 	if previous == nil {
 		return false, false // the first remote offer establishes the identity
 	}
-	incomingSDP, err := desc.Unmarshal()
-	if err != nil {
+	// Pion's Unmarshal caches into SessionDescription.parsed. The previous
+	// description is shared with Pion's async operations, and desc belongs to
+	// the caller, so parse both into standalone values instead.
+	incomingSDP := &pionsdp.SessionDescription{}
+	if err := incomingSDP.UnmarshalString(desc.SDP); err != nil {
 		return false, false
 	}
-	previousSDP, err := previous.Unmarshal()
-	if err != nil {
+	previousSDP := &pionsdp.SessionDescription{}
+	if err := previousSDP.UnmarshalString(previous.SDP); err != nil {
 		return false, false
 	}
 	incomingFingerprint, ok := sessionDTLSFingerprint(incomingSDP)
