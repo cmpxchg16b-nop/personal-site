@@ -4,9 +4,10 @@
 // GET /api/iceServers. The endpoint needs no authentication — it is on
 // the server's JWT whitelist — because a visitor needs the ICE servers
 // to establish the WebRTC sessions the signalling server brokers. Every
-// request is answered with the URLs of the entries matching the
-// request's origin (entries without an allowedOrigin match every
-// origin), concatenated and deduplicated.
+// request is answered with the complete ICE server configurations matching
+// the request's origin (entries without an allowedOrigin match every origin),
+// plus the original concatenated and deduplicated flat URL list for older
+// clients. URLs in one structured entry share the same credentials.
 package iceservers
 
 import (
@@ -14,14 +15,17 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/pion/webrtc/v4"
+
 	pkgapicommon "personal-site/pkg/api/common"
 )
 
 // IceServerEntry is one <iceServer/> entry of the configuration
-// document: a set of ICE server URLs, restricted to requests from
-// AllowedOrigin when that is non-empty.
+// document. Every URL in ICEServer shares that entry's credentials.
+// AllowedOrigin restricts the entry to matching browser request origins;
+// bot configuration never constructs this origin-scoped wrapper.
 type IceServerEntry struct {
-	URLs          []string
+	ICEServer     webrtc.ICEServer
 	AllowedOrigin string
 }
 
@@ -38,13 +42,16 @@ func ParseURLs(s string) []string {
 	return urls
 }
 
-// responseBody is the JSON body of GET /api/iceServers.
+// responseBody is the JSON body of GET /api/iceServers. URLs retains the
+// original flat response for older clients. ICEServers preserves the
+// credential-sharing groups required by RTCPeerConnection; new clients use it.
 type responseBody struct {
-	URLs []string `json:"urls"`
+	URLs       []string           `json:"urls"`
+	ICEServers []webrtc.ICEServer `json:"iceServers"`
 }
 
 // IceServersHandler is an http.Handler that serves the configured ICE
-// server URLs as JSON. The entries are fixed at construction time, so
+// servers as JSON. The entries are fixed at construction time, so the
 // the handler is stateless and safe for concurrent use.
 type IceServersHandler struct {
 	entries []IceServerEntry
@@ -64,28 +71,38 @@ func (h *IceServersHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(responseBody{URLs: h.urlsForRequest(r)})
+	json.NewEncoder(w).Encode(h.responseForRequest(r))
 }
 
-// urlsForRequest concatenates the URLs of every entry matching the
-// request's origin — an entry with an empty AllowedOrigin matches every
-// origin — deduplicating while preserving first-seen order. The result
-// is never nil, so the response stays a JSON array.
-func (h *IceServersHandler) urlsForRequest(r *http.Request) []string {
+// responseForRequest concatenates every entry matching the request's origin —
+// an entry with an empty AllowedOrigin matches every origin. The legacy flat
+// URL list is deduplicated globally in first-seen order. The structured list
+// instead preserves every non-empty credential-sharing group verbatim: the
+// same URI may legitimately occur again with different TURN credentials.
+// Both lists are non-nil so their JSON representations stay arrays.
+func (h *IceServersHandler) responseForRequest(r *http.Request) responseBody {
 	origin := pkgapicommon.RequestOrigin(r)
 	seen := make(map[string]struct{})
-	urls := make([]string, 0)
+	body := responseBody{
+		URLs:       make([]string, 0),
+		ICEServers: make([]webrtc.ICEServer, 0),
+	}
 	for _, e := range h.entries {
 		if e.AllowedOrigin != "" && e.AllowedOrigin != origin {
 			continue
 		}
-		for _, url := range e.URLs {
+		if len(e.ICEServer.URLs) > 0 {
+			server := e.ICEServer
+			server.URLs = append([]string(nil), e.ICEServer.URLs...)
+			body.ICEServers = append(body.ICEServers, server)
+		}
+		for _, url := range e.ICEServer.URLs {
 			if _, dup := seen[url]; dup {
 				continue
 			}
 			seen[url] = struct{}{}
-			urls = append(urls, url)
+			body.URLs = append(body.URLs, url)
 		}
 	}
-	return urls
+	return body
 }

@@ -960,10 +960,8 @@ export function usePeerSessions(
     }
   }, [iceServersQuery.isError, iceServersQuery.error]);
   const iceServers: RTCIceServer[] | null = useMemo(() => {
-    const urls = iceServersQuery.data;
-    if (urls !== undefined) {
-      return urls.length > 0 ? [{ urls }] : [];
-    }
+    const configured = iceServersQuery.data;
+    if (configured !== undefined) return configured;
     return iceServersQuery.isError ? [] : null;
   }, [iceServersQuery.data, iceServersQuery.isError]);
 

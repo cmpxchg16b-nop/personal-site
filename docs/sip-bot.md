@@ -218,8 +218,9 @@ accounts 1101…1120; the integer is the username, so leading zeros are
 not preserved), and `sipServer` is the registrar as `host[:port]` (the
 schema marks it optional so a range can be sketched without it; the
 wiring rejects an empty one at startup, like any invalid entry). IPv6
-literals are written bracketed, as in a SIP URI: `sipServer="[2a0a:4cc0::1]:5060"`
-— the same form holds for a `<sipCredential/>`'s `sipUri`, the
+literals are written bracketed, as in a SIP URI:
+`sipServer="[<registrar-IPv6-address>]:5060"`, using the registrar's actual
+address from the deployment — the same form holds for a `<sipCredential/>`'s `sipUri`, the
 `testSIPContact`, and the CLI's addresses.
 
 The pool is **lazy**: a range is kept as its descriptor (from, to,
@@ -979,11 +980,13 @@ nil preferences are today's behavior.
 
 - `serverConfig.xsd` / `serverconfig.go`: a `<sipBot/>` element of the
   existing `botClientType` (url, jwt, channelId, subscriberId, visible,
-  iceServers, the timing knobs) — identical identity mechanics to the
+  nested iceServer elements, the timing knobs) — identical identity mechanics to the
   echo/music bots (a static session JWT from the `sign` subcommand,
   `--sub bot:sip --username "SIP Bot"`). `visible` defaults to true;
   false hides the bot from public channel member listings without blocking
-  direct signalling.
+  direct signalling. Each nested `<iceServer/>` supplies URLs and optional
+  password credentials to the WebRTC leg; bot-side `allowedOrigin` values
+  are ignored.
 - `cmd/server/main.go`: `startSipBot` on the shared `startBotClient`,
   wiring `sipbot.New(client, sipbot.NewOnMemoryUserSessionStorage(),
 pool, cfg)` and reusing `stereoOpusPCFactory` — its MediaEngine (opus

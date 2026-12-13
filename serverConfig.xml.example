@@ -204,11 +204,16 @@
        server (optional), served by GET /api/iceServers (see
        pkg/api/iceservers). urls is a comma-separated list of ICE server
        URLs; an entry without allowedOrigin applies to every request
-       origin, otherwise only to that origin; matching entries' URLs are
-       concatenated and deduplicated.
+       origin, otherwise only to that origin. All matching URLs form a
+       deduplicated flat list, while the structured response preserves
+       each element's username/credential group. credentialType currently
+       supports password only and defaults to password.
   <iceServer urls="stun:stun.l.google.com:19302" />
   <iceServer
-    urls="stun:stun.example.com:3478"
+    urls="turn:turn.example.com:3478?transport=udp"
+    username="turn-user"
+    credential="turn-password"
+    credentialType="password"
     allowedOrigin="https://www.example.com"
   />
   -->
@@ -237,9 +242,10 @@
        Optional attributes (empty selects the default): channelId is the
        main channel; subscriberId asks the SS for an id from the automatic
        assignment range 1000-1999 — set a fixed id outside that range for a
-       stable, recognizable address; iceServers is a comma-separated list
-       of ICE server URLs for the bot's peer connections — empty means
-       none (host candidates only); visible defaults to true, and false
+       stable, recognizable address; zero or more nested iceServer elements
+       configure ICE servers and optional TURN credentials (their
+       allowedOrigin values are ignored). No ICE configuration means host
+       candidates only; visible defaults to true, and false
        hides the bot from public channel member listings without blocking
        direct signalling; keepAliveInterval, memberListInterval,
        replyTimeout and reconnectInterval are Go duration strings (e.g.
@@ -251,7 +257,14 @@
     subscriberId="echobot"
     visible="true"
     keepAliveInterval="5s"
-  />
+  >
+    <iceServer
+      urls="turn:turn.example.com:3478?transport=udp"
+      username="turn-user"
+      credential="turn-password"
+      credentialType="password"
+    />
+  </echoBot>
   -->
 
   <!-- The built-in music bot (optional): a music-purpose headless RTC
@@ -283,6 +296,11 @@
     subscriberId="musicbot"
     keepAliveInterval="5s"
   >
+    <iceServer
+      urls="turn:turn.example.com:3478?transport=udp"
+      username="turn-user"
+      credential="turn-password"
+    />
     <audioSource
       id="chiptune-001"
       name="chiptune"
@@ -343,7 +361,8 @@
        inclusive; "1101-1120" is the twenty accounts 1101-1120) sharing
        the password and registering on sipServer (host[:port]). IPv6
        literals are bracketed, as in a SIP URI (e.g.
-       sipServer="[2a0a:4cc0::1]:5060").
+       sipServer="[<registrar-IPv6-address>]:5060", using the registrar's
+       actual address from the deployment).
 
        The optional <yellowPage/> child (after <sipCredentialPool/>, the
        schema's order) is the bot's phone book: example callable numbers

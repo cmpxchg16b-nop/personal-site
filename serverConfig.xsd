@@ -63,9 +63,11 @@
              requests whose origin ("scheme://host") matches it exactly;
              empty (the default) applies the entry to every origin.
              Specify the element multiple times to bind different server
-             sets to different origins — the endpoint concatenates the
-             URLs of every entry matching the request's origin and
-             deduplicates them. -->
+             sets to different origins. All matching URLs form one
+             deduplicated flat list; the structured iceServers response
+             additionally preserves each element's credential-sharing group.
+             username, credential and credentialType configure password-based
+             TURN authentication for every URL in the same element. -->
         <xsd:element
           name="iceServer"
           type="iceServerType"
@@ -122,11 +124,11 @@
                                automatic assignment range 1000-1999. A
                                fixed id outside that range gives the bot
                                a stable, recognizable address.
-               * iceServers    a comma-separated list of ICE server URLs
-                               for the bot's peer connections; surround-
-                               ing whitespace is ignored. Empty means no
-                               ICE servers: the bot connects with host
-                               candidates alone.
+               * iceServer children (not attributes) configure the bot's
+                               peer connections, including optional TURN
+                               credentials. No children means no ICE servers
+                               (host candidates alone). Nested allowedOrigin
+                               values are ignored.
                * visible       whether the bot appears in public channel
                                member listings; default true. False hides
                                the listing entry but direct signalling
@@ -199,7 +201,11 @@
     </xsd:complexType>
   </xsd:element>
 
-  <!-- A single ICE server set; see the iceServer element above. -->
+  <!-- A single ICE server set; see the iceServer element above. Every URL
+       in one element shares the same optional TURN username and password
+       credential. credentialType currently allows password only and defaults
+       to password. allowedOrigin only filters the browser-facing API; a bot
+       ignores it on its nested iceServer elements. -->
   <xsd:complexType name="iceServerType">
     <xsd:attribute name="urls" type="xsd:string" use="required" />
     <xsd:attribute
@@ -208,6 +214,15 @@
       use="optional"
       default=""
     />
+    <xsd:attribute name="credential" type="xsd:string" use="optional" />
+    <xsd:attribute name="credentialType" use="optional" default="password">
+      <xsd:simpleType>
+        <xsd:restriction base="xsd:string">
+          <xsd:enumeration value="password" />
+        </xsd:restriction>
+      </xsd:simpleType>
+    </xsd:attribute>
+    <xsd:attribute name="username" type="xsd:string" use="optional" />
   </xsd:complexType>
 
   <!-- The home page's live stream WHEP endpoint; see the homeLiveWHEPURL
@@ -219,6 +234,16 @@
   <!-- A single bot client configuration (echo, music and sip bots); see
        the echoBot, musicBot and sipBot elements above. -->
   <xsd:complexType name="botClientType">
+    <xsd:sequence>
+      <!-- Zero or more complete ICE server configurations for every peer
+           connection this headless UA creates. allowedOrigin is ignored. -->
+      <xsd:element
+        name="iceServer"
+        type="iceServerType"
+        minOccurs="0"
+        maxOccurs="unbounded"
+      />
+    </xsd:sequence>
     <xsd:attribute name="url" type="xsd:string" use="required" />
     <xsd:attribute name="jwt" type="xsd:string" use="required" />
     <xsd:attribute name="channelId" type="xsd:string" use="optional" />
@@ -229,12 +254,7 @@
       use="optional"
       default="true"
     />
-    <xsd:attribute
-      name="iceServers"
-      type="xsd:string"
-      use="optional"
-      default=""
-    />
+
     <xsd:attribute name="keepAliveInterval" type="xsd:string" use="optional" />
     <xsd:attribute name="memberListInterval" type="xsd:string" use="optional" />
     <xsd:attribute name="replyTimeout" type="xsd:string" use="optional" />
@@ -385,7 +405,8 @@
        1101...1120; the integer is the username, so leading zeros are not
        preserved); password is the accounts' shared password; sipServer
        is the registrar as host[:port] — an IPv6 literal bracketed, as in
-       a SIP URI ("[2a0a:4cc0::1]:5060") — optional in the schema so a
+       a SIP URI ("[<registrar-IPv6-address>]:5060"), using the registrar's
+       actual address from the deployment — optional in the schema so a
        range can be sketched without it, but the wiring rejects an empty
        one at startup. -->
   <xsd:complexType name="sipCredentialRangeType">

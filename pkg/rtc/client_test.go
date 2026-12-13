@@ -75,6 +75,24 @@ func TestDefaultPeerConnectionFactoryAnsweringRole(t *testing.T) {
 	}
 }
 
+func TestDefaultPeerConnectionFactoryUsesCompleteICEServers(t *testing.T) {
+	servers := []webrtc.ICEServer{
+		{URLs: []string{"stun:stun.example"}},
+		{URLs: []string{"turn:turn.example?transport=udp"}, Username: "u", Credential: "p"},
+	}
+	pc, err := defaultPeerConnectionFactory(servers)(false)
+	if err != nil {
+		t.Fatalf("defaultPeerConnectionFactory: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	got := pc.GetConfiguration().ICEServers
+	if len(got) != 2 || !slices.Equal(got[0].URLs, servers[0].URLs) ||
+		!slices.Equal(got[1].URLs, servers[1].URLs) ||
+		got[1].Username != "u" || got[1].Credential != "p" {
+		t.Fatalf("PeerConnection ICE servers = %#v, want %#v", got, servers)
+	}
+}
+
 // clientTestNet routes between any number of clients and one
 // SimpleOnMemorySSProvider, the way the real transport does: each
 // client's outbound events are stamped with its address and forwarded to

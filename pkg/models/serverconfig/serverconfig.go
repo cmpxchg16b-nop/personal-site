@@ -139,10 +139,10 @@ type BotClientXML struct {
 	// Visible is the raw visible attribute; empty selects the default (true)
 	// in VisibleOrDefault.
 	Visible string `xml:"visible,attr"`
-	// IceServers is the raw comma-separated iceServers attribute; split
-	// it with iceservers.ParseURLs. Empty means no ICE servers: the
-	// bot's peer connections run on host candidates alone.
-	IceServers string `xml:"iceServers,attr"`
+	// IceServers holds the bot's <iceServer/> children. Their AllowedOrigin
+	// values are deliberately ignored: origin selection only applies to the
+	// browser-facing GET /api/iceServers endpoint.
+	IceServers []IceServerXML `xml:"iceServer"`
 	// The duration attributes are Go time.Duration strings, parsed with
 	// ParseDuration; empty selects the wiring's default.
 	KeepAliveInterval  string `xml:"keepAliveInterval,attr"`
@@ -384,12 +384,16 @@ func decodeBase64Text(s string) ([]byte, error) {
 
 // IceServerXML mirrors a single <iceServer/> entry of serverConfig.xml.
 // URLs is the raw comma-separated urls attribute; split it with
-// iceservers.ParseURLs. AllowedOrigin restricts the entry to requests
-// whose origin matches it exactly; an empty string applies the entry to
-// every origin.
+// iceservers.ParseURLs. All URLs in one element share Username, Credential,
+// and CredentialType, mirroring RTCIceServer. CredentialType defaults to
+// "password". AllowedOrigin restricts the browser-facing API entry to
+// requests whose origin matches it exactly; bot configurations ignore it.
 type IceServerXML struct {
-	URLs          string `xml:"urls,attr"`
-	AllowedOrigin string `xml:"allowedOrigin,attr"`
+	URLs           string `xml:"urls,attr"`
+	AllowedOrigin  string `xml:"allowedOrigin,attr"`
+	Credential     string `xml:"credential,attr"`
+	CredentialType string `xml:"credentialType,attr"`
+	Username       string `xml:"username,attr"`
 }
 
 // HomeLiveWHEPURLXML mirrors the <homeLiveWHEPURL/> element of

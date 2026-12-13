@@ -211,9 +211,12 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 	var iceServerEntries []pkgapiiceservers.IceServerEntry
 	if serverCfg != nil {
 		for _, e := range serverCfg.IceServers {
-			urls := pkgapiiceservers.ParseURLs(e.URLs)
+			server, err := iceServerOf(e)
+			if err != nil {
+				return fmt.Errorf("iceServer: %w", err)
+			}
 			iceServerEntries = append(iceServerEntries, pkgapiiceservers.IceServerEntry{
-				URLs:          urls,
+				ICEServer:     server,
 				AllowedOrigin: e.AllowedOrigin,
 			})
 		}
@@ -473,9 +476,47 @@ func (cli *CLI) getJWTSecret() ([]byte, error) {
 // configuration's bot element says otherwise.
 const defaultBotReconnectInterval = 5 * time.Second
 
+// iceServerOf converts one XML element to the RTCIceServer-shaped Pion value.
+// The URI strings are only split on commas and trimmed; their schemes, hosts,
+// ports, and transport parameters are left for the WebRTC implementation to
+// interpret. credentialType currently supports password credentials only.
+func iceServerOf(x pkgmodelsserverconfig.IceServerXML) (webrtc.ICEServer, error) {
+	if x.CredentialType != "" && x.CredentialType != "password" {
+		return webrtc.ICEServer{}, fmt.Errorf("unsupported credentialType %q", x.CredentialType)
+	}
+	server := webrtc.ICEServer{
+		URLs:           pkgapiiceservers.ParseURLs(x.URLs),
+		Username:       x.Username,
+		CredentialType: webrtc.ICECredentialTypePassword,
+	}
+	if x.Credential != "" {
+		server.Credential = x.Credential
+	}
+	return server, nil
+}
+
+// botICEServers converts the bot's <iceServer/> children. AllowedOrigin is
+// intentionally absent from the conversion: every configured entry applies
+// to the headless bot.
+func botICEServers(cfg *pkgmodelsserverconfig.BotClientXML) ([]webrtc.ICEServer, error) {
+	servers := make([]webrtc.ICEServer, 0, len(cfg.IceServers))
+	for i, entry := range cfg.IceServers {
+		server, err := iceServerOf(entry)
+		if err != nil {
+			return nil, fmt.Errorf("iceServer %d: %w", i+1, err)
+		}
+		servers = append(servers, server)
+	}
+	return servers, nil
+}
+
 // startEchoBot wires the built-in echo bot (pkg/rtc/echobot).
 func startEchoBot(ctx context.Context, cfg *pkgmodelsserverconfig.BotClientXML) error {
-	return startBotClient(ctx, "echo bot", cfg, nil, func(client *rtc.HeadlessRTCClient) {
+	iceServers, err := botICEServers(cfg)
+	if err != nil {
+		return err
+	}
+	return startBotClient(ctx, "echo bot", cfg, iceServers, nil, func(client *rtc.HeadlessRTCClient) {
 		echobot.New(client, echobot.Configuration{Logger: logger})
 	})
 }
@@ -495,7 +536,11 @@ func startMusicBot(ctx context.Context, cfg *pkgmodelsserverconfig.MusicBotXML, 
 		}
 		sources = append(sources, src)
 	}
-	return startBotClient(ctx, "music bot", &cfg.BotClientXML, stereoOpusPCFactory(pkgapiiceservers.ParseURLs(cfg.IceServers), false), func(client *rtc.HeadlessRTCClient) {
+	iceServers, err := botICEServers(&cfg.BotClientXML)
+	if err != nil {
+		return err
+	}
+	return startBotClient(ctx, "music bot", &cfg.BotClientXML, iceServers, stereoOpusPCFactory(iceServers, false), func(client *rtc.HeadlessRTCClient) {
 		musicbot.New(client, musicbot.Configuration{Logger: logger, AudioSources: sources})
 	})
 }
@@ -546,7 +591,11 @@ func startSipBot(ctx context.Context, cfg *pkgmodelsserverconfig.SipBotXML) erro
 	if err != nil {
 		return err
 	}
-	return startBotClient(ctx, "sip bot", &cfg.BotClientXML, stereoOpusPCFactory(pkgapiiceservers.ParseURLs(cfg.IceServers), true), func(client *rtc.HeadlessRTCClient) {
+	iceServers, err := botICEServers(&cfg.BotClientXML)
+	if err != nil {
+		return err
+	}
+	return startBotClient(ctx, "sip bot", &cfg.BotClientXML, iceServers, stereoOpusPCFactory(iceServers, true), func(client *rtc.HeadlessRTCClient) {
 		sipbot.New(client, sipbot.NewOnMemoryUserSessionStorage(), pool, sipbot.Configuration{Logger: logger, TestSIPContact: cfg.TestSIPContact, YellowPage: yellowPageOf(cfg.YellowPage), WebRTCCodecs: webrtcCodecs, WebRTCVideoCodecs: webrtcVideoCodecs, IPPreference: ipPreference, UpstreamDNSResolver: cfg.UpstreamDNSResolver, MaxMessageBytes: maxMessageBytes})
 	})
 }
@@ -604,7 +653,7 @@ func yellowPageOf(x *pkgmodelsserverconfig.YellowPageXML) []sipbot.YellowPageSec
 // it (its calls face IVRs the user drives with a dial pad), the music
 // bot does not (a music line has no use for one, and a browser seeing
 // the capability would offer the pad).
-func stereoOpusPCFactory(iceServers []string, dtmf bool) func(polite bool) (*webrtc.PeerConnection, error) {
+func stereoOpusPCFactory(iceServers []webrtc.ICEServer, dtmf bool) func(polite bool) (*webrtc.PeerConnection, error) {
 	return func(polite bool) (*webrtc.PeerConnection, error) {
 		m := &webrtc.MediaEngine{}
 		// The audio defaults, opus upgraded to stereo; the video defaults
@@ -644,10 +693,7 @@ func stereoOpusPCFactory(iceServers []string, dtmf bool) func(polite bool) (*web
 			return nil, err
 		}
 		api := webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(settingEngine))
-		config := webrtc.Configuration{}
-		if len(iceServers) > 0 {
-			config.ICEServers = []webrtc.ICEServer{{URLs: iceServers}}
-		}
+		config := webrtc.Configuration{ICEServers: iceServers}
 		return api.NewPeerConnection(config)
 	}
 }
@@ -661,7 +707,7 @@ func stereoOpusPCFactory(iceServers []string, dtmf bool) func(polite bool) (*web
 // surfaces as the reconnect loop's logged 401s. The bot runs until ctx
 // is done, re-establishing the signalling connection every
 // reconnectInterval when it drops.
-func startBotClient(ctx context.Context, name string, cfg *pkgmodelsserverconfig.BotClientXML, pcFactory func(polite bool) (*webrtc.PeerConnection, error), wire func(client *rtc.HeadlessRTCClient)) error {
+func startBotClient(ctx context.Context, name string, cfg *pkgmodelsserverconfig.BotClientXML, iceServers []webrtc.ICEServer, pcFactory func(polite bool) (*webrtc.PeerConnection, error), wire func(client *rtc.HeadlessRTCClient)) error {
 	keepAliveInterval, err := pkgmodelsserverconfig.ParseDuration(cfg.KeepAliveInterval, 0)
 	if err != nil {
 		return fmt.Errorf("keepAliveInterval: %w", err)
@@ -688,10 +734,9 @@ func startBotClient(ctx context.Context, name string, cfg *pkgmodelsserverconfig
 	// onto the registration's display name — like every client's. The
 	// bot never inspects the token itself: validating it is the server's
 	// job, and only the server knows how.
-	// An empty iceServers attribute means exactly that: no ICE servers —
-	// the bot's peer connections run on host candidates alone.
-	iceServers := pkgapiiceservers.ParseURLs(cfg.IceServers)
-
+	// An empty ICE list means exactly that: no ICE servers — the bot's peer
+	// connections run on host candidates alone. AllowedOrigin on a bot's
+	// <iceServer/> children never participates in this conversion.
 	client, err := rtc.NewHeadlessRTCClient(rtc.PerfectNegotiatorFactory, rtc.RTCClientConfiguration{
 		ChannelId:          pkgmodelsss.ChannelId(cfg.ChannelId),
 		SubscriberId:       pkgmodelsss.SubscriberId(cfg.SubscriberId),

@@ -373,6 +373,12 @@ func (n *PerfectNegotiator) handleLocal(ctx context.Context, le localEvent, ssEv
 		// ToJSON yields exactly the browser-compatible
 		// ICECandidateInit wire shape.
 		candidate := le.candidate.ToJSON()
+		n.logger.Info("rtc: gathered ICE candidate",
+			"peer", n.options.PeerSubscriber,
+			"type", le.candidate.Typ.String(),
+			"address", le.candidate.Address,
+			"port", le.candidate.Port,
+			"candidate", candidate.Candidate)
 		n.sendToPeer(ctx, ssEvOut, &ss.ClientToClientEv{RTCICECandidate: &candidate})
 	default:
 		// A nil candidate means end-of-candidates; on the wire it is an
@@ -693,6 +699,9 @@ var errNoPeerConnectionFactory = errors.New(
 
 // handleICECandidate applies one inbound trickle ICE candidate.
 func (n *PerfectNegotiator) handleICECandidate(candidate *webrtc.ICECandidateInit) {
+	if candidate.Candidate != "" {
+		n.logger.Info("rtc: received ICE candidate", "peer", n.options.PeerSubscriber, "candidate", candidate.Candidate)
+	}
 	if err := n.pc.AddICECandidate(*candidate); err != nil {
 		// Candidates belonging to an offer we chose to ignore are
 		// expected to fail; everything else is a real error.

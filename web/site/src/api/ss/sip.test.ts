@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   runtime: { current: null as unknown },
   proxy: null as unknown,
-  iceServerURLs: [] as string[],
+  iceServers: [] as RTCIceServer[],
 }));
 
 vi.mock("react", () => ({
@@ -21,7 +21,7 @@ vi.mock("react", () => ({
 
 vi.mock("./react", () => ({ useSSProxy: () => mocks.proxy }));
 vi.mock("@/hooks/useICEServers", () => ({
-  useICEServers: () => ({ data: mocks.iceServerURLs }),
+  useICEServers: () => ({ data: mocks.iceServers }),
 }));
 
 import type { AudioGraph } from "@/api/audio/audiograph";
@@ -428,7 +428,7 @@ const hookRuntimes: HookRuntime[] = [];
 beforeEach(() => {
   MockPeerConnection.instances = [];
   mocks.proxy = null;
-  mocks.iceServerURLs = [];
+  mocks.iceServers = [];
   mocks.runtime.current = null;
   vi.stubGlobal("MediaStream", MockMediaStream);
 });
@@ -1186,8 +1186,16 @@ describe("external SIP protocol and media", () => {
   it("passes unchanged ICE servers to each replacement client after reconnect", async () => {
     const firstTransport = new MockTransport();
     const secondTransport = new MockTransport();
-    const iceServerURLs = ["stun:stun.example.com", "turn:turn.example.com"];
-    mocks.iceServerURLs = iceServerURLs;
+    const iceServers: RTCIceServer[] = [
+      { urls: ["stun:stun.example.com"] },
+      {
+        urls: ["turn:turn.example.com?transport=udp"],
+        username: "turn-user",
+        credential: "turn-password",
+        credentialType: "password",
+      },
+    ];
+    mocks.iceServers = iceServers;
     vi.stubGlobal("RTCPeerConnection", MockPeerConnection);
     const runtime = new HookRuntime();
     hookRuntimes.push(runtime);
@@ -1210,10 +1218,10 @@ describe("external SIP protocol and media", () => {
 
     expect(MockPeerConnection.instances).toHaveLength(2);
     expect(MockPeerConnection.instances[0]?.configuration).toEqual({
-      iceServers: [{ urls: iceServerURLs }],
+      iceServers,
     });
     expect(MockPeerConnection.instances[1]?.configuration).toEqual({
-      iceServers: [{ urls: iceServerURLs }],
+      iceServers,
     });
     expect(attemptedCallActions(firstTransport)).toEqual(["dial"]);
     expect(attemptedCallActions(secondTransport)).toEqual(["dial"]);

@@ -208,11 +208,10 @@ type RTCClientConfiguration struct {
 	// by direct signalling.
 	Visible *bool
 
-	// ICEServers holds the STUN/TURN URLs of the peer connections (e.g.
-	// "stun:stun.l.google.com:19302") — what the browser loads from
-	// GET /api/iceServers. Empty means no ICE servers: peers on the local
-	// network still connect.
-	ICEServers []string
+	// ICEServers holds the complete STUN/TURN server configurations of the
+	// peer connections, including each entry's URLs and TURN credentials.
+	// Empty means no ICE servers: peers on the local network still connect.
+	ICEServers []webrtc.ICEServer
 
 	// NewPeerConnection creates one peer connection per peer session (and
 	// per fresh-PC DTLS recovery). polite says whether this client is the session's
@@ -352,14 +351,13 @@ const MimeTypeTelephoneEvent = "audio/telephone-event"
 
 // defaultPeerConnectionFactory builds the default peer-connection
 // factory: a pion peer connection with the configured ICE servers —
-// mirroring the browser's { iceServers: urls.length ? [{ urls }] : [] }
-// — and the answering DTLS role the session's politeness dictates: the
+// mirroring the browser's { iceServers } — and the answering DTLS role the
 // polite peer is the session's initial offerer (it creates the data
 // channels), hence the DTLS server; its answers must say so
 // (setup:passive), which pion's defaults would not do. The media engine
 // is pion's default codecs plus telephone-event, which every browser
 // registers: without it a browser's DTMF capability is answered away.
-func defaultPeerConnectionFactory(iceServers []string) func(polite bool) (*webrtc.PeerConnection, error) {
+func defaultPeerConnectionFactory(iceServers []webrtc.ICEServer) func(polite bool) (*webrtc.PeerConnection, error) {
 	return func(polite bool) (*webrtc.PeerConnection, error) {
 		mediaEngine := &webrtc.MediaEngine{}
 		if err := mediaEngine.RegisterDefaultCodecs(); err != nil {
@@ -376,10 +374,7 @@ func defaultPeerConnectionFactory(iceServers []string) func(polite bool) (*webrt
 		if err := settingEngine.SetAnsweringDTLSRole(role); err != nil {
 			return nil, err
 		}
-		config := webrtc.Configuration{}
-		if len(iceServers) > 0 {
-			config.ICEServers = []webrtc.ICEServer{{URLs: iceServers}}
-		}
+		config := webrtc.Configuration{ICEServers: iceServers}
 		return webrtc.NewAPI(
 			webrtc.WithMediaEngine(mediaEngine),
 			webrtc.WithSettingEngine(settingEngine),

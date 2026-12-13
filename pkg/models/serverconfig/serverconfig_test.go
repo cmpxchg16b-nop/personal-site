@@ -102,6 +102,59 @@ func TestBotClientVisible(t *testing.T) {
 	}
 }
 
+func TestBotsParseNestedICEServers(t *testing.T) {
+	doc := `<serverConfig>
+  <echoBot url="ws://localhost:3000/api/ss/ws" jwt="t">
+    <iceServer urls="turn:echo.example?transport=udp" allowedOrigin="https://ignored.example"
+      username="echo-user" credential="echo-password" credentialType="password"/>
+  </echoBot>
+  <musicBot url="ws://localhost:3000/api/ss/ws" jwt="t">
+    <iceServer urls="stun:music.example"/>
+    <iceServer urls="turn:music.example" username="music-user" credential="music-password"/>
+  </musicBot>
+  <sipBot url="ws://localhost:3000/api/ss/ws" jwt="t">
+    <iceServer urls="turn:sip.example" username="sip-user" credential="sip-password"/>
+  </sipBot>
+</serverConfig>`
+	path := filepath.Join(t.TempDir(), "serverConfig.xml")
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatalf("write the config: %v", err)
+	}
+	cfg, err := LoadServerConfig(path)
+	if err != nil {
+		t.Fatalf("LoadServerConfig: %v", err)
+	}
+	if cfg.EchoBot == nil || cfg.MusicBot == nil || cfg.SipBot == nil {
+		t.Fatal("the document does not carry all three bots")
+	}
+	bots := []struct {
+		name      string
+		cfg       *BotClientXML
+		wantCount int
+	}{
+		{name: "echo", cfg: cfg.EchoBot, wantCount: 1},
+		{name: "music", cfg: &cfg.MusicBot.BotClientXML, wantCount: 2},
+		{name: "sip", cfg: &cfg.SipBot.BotClientXML, wantCount: 1},
+	}
+	for _, bot := range bots {
+		if bot.cfg == nil {
+			t.Fatalf("%s bot is missing", bot.name)
+		}
+		if len(bot.cfg.IceServers) != bot.wantCount {
+			t.Errorf("%s bot ICE server count = %d, want %d", bot.name,
+				len(bot.cfg.IceServers), bot.wantCount)
+		}
+	}
+	echo := cfg.EchoBot.IceServers[0]
+	if echo.URLs != "turn:echo.example?transport=udp" || echo.AllowedOrigin != "https://ignored.example" ||
+		echo.Username != "echo-user" || echo.Credential != "echo-password" || echo.CredentialType != "password" {
+		t.Errorf("echo iceServer = %+v, want all attributes preserved", echo)
+	}
+	if got := cfg.MusicBot.IceServers[1]; got.CredentialType != "" || got.Username != "music-user" || got.Credential != "music-password" {
+		t.Errorf("music iceServer = %+v, want omitted credentialType and preserved credentials", got)
+	}
+}
+
 // parseMusicBot parses a configuration document consisting of the given
 // <musicBot/> body.
 func parseMusicBot(t *testing.T, body string) *MusicBotXML {

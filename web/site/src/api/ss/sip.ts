@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { AudioGraph } from "@/api/audio/audiograph";
 import type { CameraController } from "@/api/media/camera";
@@ -1011,7 +1011,7 @@ export class ExternalSIPClient {
   }
 }
 
-const NO_ICE_SERVER_URLS: string[] = [];
+const NO_ICE_SERVERS: RTCIceServer[] = [];
 
 export interface UseExternalSIPResult extends ExternalSIPSnapshot {
   dial: (input: ExternalSIPDialInput) => Promise<string | null>;
@@ -1029,11 +1029,7 @@ export function useExternalSIP(
 ): UseExternalSIPResult {
   const proxy: SSProxy | null = useSSProxy();
   const iceQuery = useICEServers();
-  const iceServerURLs = iceQuery.data ?? NO_ICE_SERVER_URLS;
-  const iceServers = useMemo<RTCIceServer[]>(
-    () => (iceServerURLs.length === 0 ? [] : [{ urls: iceServerURLs }]),
-    [iceServerURLs],
-  );
+  const iceServers = iceQuery.data ?? NO_ICE_SERVERS;
   const iceServersRef = useRef(iceServers);
   const clientRef = useRef<ExternalSIPClient | null>(null);
   const [snapshotState, setSnapshotState] = useState<{
