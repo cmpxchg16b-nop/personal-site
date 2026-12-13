@@ -1,5 +1,8 @@
 # personal-site
 
+[![Build](https://github.com/cmpxchg16b-nop/personal-site/actions/workflows/build.yml/badge.svg)](https://github.com/cmpxchg16b-nop/personal-site/actions/workflows/build.yml)
+[![coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/cmpxchg16b-nop/personal-site/main/.github/badges/coverage.json)](https://github.com/cmpxchg16b-nop/personal-site/actions/workflows/build.yml)
+
 My personal site and blog, built with simplicity and brevity in mind.
 
 ## What it is
