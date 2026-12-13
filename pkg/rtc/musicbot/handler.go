@@ -295,6 +295,7 @@ func (h *musicHandler) play(ctx context.Context, msg *msg_handler.ChatMessage, w
 	}
 	call, err := h.startCall(ctx, peer, s)
 	if err != nil {
+		h.logger.Warn("musicbot: cannot prepare the track", "peer", peer, "song", s.Name, "err", err)
 		h.say(msg.From, w, "Could not prepare the track — the call is off.")
 		return
 	}

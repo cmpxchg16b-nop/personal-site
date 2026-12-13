@@ -1,10 +1,9 @@
 # Multi-stage build for the personal-site server.
 #
-# The builder always runs on the build host's native platform ($BUILDPLATFORM)
-# and uses Go's built-in cross-compilation — via the TARGETOS/TARGETARCH args
-# that buildx injects — to emit a static binary for each requested target. This
-# means multi-arch builds (linux/amd64 + linux/arm64) need no QEMU emulation:
-# the builder runs natively every time and Go handles the arch.
+# The builder runs on each target platform so cgo can compile and statically
+# link libopus for the music bot's linear PCM path. Buildx uses the host's
+# registered emulation when a target differs from the build host. The resulting
+# Go binary is fully static, so the runtime remains scratch.
 #
 # The web assets (web/site/out) must exist in the build context; they are
 # embedded into the binary at compile time via //go:embed all:web/site/out.
@@ -14,7 +13,11 @@
 #   docker buildx build --platform linux/amd64,linux/arm64 -t personal-site .
 
 # --- Builder -----------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM golang:1.25 AS builder
+FROM golang:1.25 AS builder
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libopus-dev libopusfile-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
 
@@ -34,8 +37,10 @@ COPY . .
 # target architectures.
 ARG TARGETOS
 ARG TARGETARCH
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /personal-site ./cmd/server
+RUN CGO_ENABLED=1 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -tags=netgo,osusergo -trimpath \
+    -ldflags="-s -w -linkmode=external -extldflags '-static -lm -logg -lopus'" \
+    -o /personal-site ./cmd/server
 
 # --- Runtime -----------------------------------------------------------------
 FROM scratch
@@ -48,6 +53,8 @@ WORKDIR /app
 USER 65532:65532
 
 COPY --from=builder /personal-site /usr/local/bin/personal-site
+# HTTPS audio sources need the public CA roots, which scratch does not provide.
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
 EXPOSE 8080
 
