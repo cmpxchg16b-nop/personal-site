@@ -1,7 +1,7 @@
 name: build
 
-# Builds the single-binary personal-site (4 platforms) and a single multi-arch
-# OCI image (linux/amd64 + linux/arm64) whenever code lands on main.
+# Builds the single-binary personal-site (linux/amd64 + linux/arm64) and a
+# single multi-arch OCI image whenever code lands on main.
 #
 # The web assets (Next.js static export) are embedded into the Go binary at
 # compile time via //go:embed, so they are built once and shared with every
@@ -72,6 +72,8 @@ jobs:
       GO_VERSION: "1.25"
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
 
       - name: Download web export
         uses: actions/download-artifact@v4
@@ -138,12 +140,10 @@ jobs:
             goarch: amd64
           - goos: linux
             goarch: arm64
-          - goos: freebsd
-            goarch: amd64
-          - goos: freebsd
-            goarch: arm64
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
 
       - name: Download web export
         uses: actions/download-artifact@v4
@@ -181,6 +181,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
 
       - name: Download web export
         uses: actions/download-artifact@v4
