@@ -55,25 +55,6 @@
           minOccurs="0"
           maxOccurs="unbounded"
         />
-        <!-- An ICE server set for the WebRTC sessions brokered by the
-             signalling server, served by GET /api/iceServers (see
-             pkg/api/iceservers). urls is a comma-separated list of ICE
-             server URLs (e.g. "stun:stun.example.com:3478"); surrounding
-             whitespace is ignored. allowedOrigin restricts the entry to
-             requests whose origin ("scheme://host") matches it exactly;
-             empty (the default) applies the entry to every origin.
-             Specify the element multiple times to bind different server
-             sets to different origins. All matching URLs form one
-             deduplicated flat list; the structured iceServers response
-             additionally preserves each element's credential-sharing group.
-             username, credential and credentialType configure password-based
-             TURN authentication for every URL in the same element. -->
-        <xsd:element
-          name="iceServer"
-          type="iceServerType"
-          minOccurs="0"
-          maxOccurs="unbounded"
-        />
         <!-- The WHEP (WebRTC HTTP Egress Protocol) endpoint of the live
              stream the home page's Live section plays (see
              pkg/api/homelive): the frontend fetches the URL from
@@ -124,11 +105,10 @@
                                automatic assignment range 1000-1999. A
                                fixed id outside that range gives the bot
                                a stable, recognizable address.
-               * iceServer children (not attributes) configure the bot's
-                               peer connections, including optional TURN
-                               credentials. No children means no ICE servers
-                               (host candidates alone). Nested allowedOrigin
-                               values are ignored.
+             The bot runs only through its independent `bot echo`, `bot music`
+             or `bot sip` subcommand, not inside `serve`. Its command-line
+             UDPMux and public-IP flags supply the WebRTC network configuration;
+             ICE server elements and TURN credentials are intentionally absent.
                * visible       whether the bot appears in public channel
                                member listings; default true. False hides
                                the listing entry but direct signalling
@@ -201,30 +181,6 @@
     </xsd:complexType>
   </xsd:element>
 
-  <!-- A single ICE server set; see the iceServer element above. Every URL
-       in one element shares the same optional TURN username and password
-       credential. credentialType currently allows password only and defaults
-       to password. allowedOrigin only filters the browser-facing API; a bot
-       ignores it on its nested iceServer elements. -->
-  <xsd:complexType name="iceServerType">
-    <xsd:attribute name="urls" type="xsd:string" use="required" />
-    <xsd:attribute
-      name="allowedOrigin"
-      type="xsd:string"
-      use="optional"
-      default=""
-    />
-    <xsd:attribute name="credential" type="xsd:string" use="optional" />
-    <xsd:attribute name="credentialType" use="optional" default="password">
-      <xsd:simpleType>
-        <xsd:restriction base="xsd:string">
-          <xsd:enumeration value="password" />
-        </xsd:restriction>
-      </xsd:simpleType>
-    </xsd:attribute>
-    <xsd:attribute name="username" type="xsd:string" use="optional" />
-  </xsd:complexType>
-
   <!-- The home page's live stream WHEP endpoint; see the homeLiveWHEPURL
        element above. -->
   <xsd:complexType name="homeLiveWHEPURLType">
@@ -234,16 +190,6 @@
   <!-- A single bot client configuration (echo, music and sip bots); see
        the echoBot, musicBot and sipBot elements above. -->
   <xsd:complexType name="botClientType">
-    <xsd:sequence>
-      <!-- Zero or more complete ICE server configurations for every peer
-           connection this headless UA creates. allowedOrigin is ignored. -->
-      <xsd:element
-        name="iceServer"
-        type="iceServerType"
-        minOccurs="0"
-        maxOccurs="unbounded"
-      />
-    </xsd:sequence>
     <xsd:attribute name="url" type="xsd:string" use="required" />
     <xsd:attribute name="jwt" type="xsd:string" use="required" />
     <xsd:attribute name="channelId" type="xsd:string" use="optional" />

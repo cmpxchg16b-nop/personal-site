@@ -36,10 +36,6 @@ vi.mock("./react", () => ({
   useSSProxy: () => mocks.proxy.current,
 }));
 
-vi.mock("@/hooks/useICEServers", () => ({
-  useICEServers: () => ({ data: [], isError: false, error: null }),
-}));
-
 vi.mock("@/api/profile", () => ({
   fetchProfile: async () => ({ username: "browser", subject_id: "user" }),
   ProfileApiError: class ProfileApiError extends Error {},

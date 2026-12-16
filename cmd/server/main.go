@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -17,7 +16,6 @@ import (
 	pkgapicomments "personal-site/pkg/api/comments"
 	pkgapidyn "personal-site/pkg/api/dyn"
 	pkgapihomelive "personal-site/pkg/api/homelive"
-	pkgapiiceservers "personal-site/pkg/api/iceservers"
 	pkgapilinks "personal-site/pkg/api/links"
 	pkgapiloginoauth2github "personal-site/pkg/api/login/oauth2/github"
 	pkgapiloginoidcgeneral "personal-site/pkg/api/login/oidc/general"
@@ -59,7 +57,8 @@ type CLI struct {
 	JWTAuthSecretFromFile string `name:"jwt-auth-secret-from-file" help:"Path to the file that contains the JWT secret"`
 	JWTIssuer             string `help:"The issuer of the JWT token" default:"personal-site"`
 
-	Serve ServeCmd `cmd:"" help:"Run the server."`
+	Serve ServeCmd `cmd:"" help:"Run the site and signalling server without embedded bots."`
+	Bot   BotCmd   `cmd:"" help:"Run one independently deployed WebRTC bot."`
 	Sign  SignCmd  `cmd:"" help:"Sign a session JWT with the deployment's secret, print it on stdout, and exit."`
 }
 
@@ -68,6 +67,10 @@ type CLI struct {
 type ServeCmd struct {
 	Addr      string `name:"addr" help:"Listening address." env:"ADDR" default:":8080"`
 	ConfigXML string `name:"config-xml" help:"Path to the server configuration XML document (see serverConfig.xsd)." env:"CONFIG_XML" type:"existingfile"`
+	// The main process uses its own UDPMux only for user SIP answerers in
+	// sipregistration. Bots never inherit it: their subcommands require theirs.
+	WebRTCUDPMuxListenAddress string   `name:"webrtc-udp-mux-listen-address" help:"Fixed dual-stack UDP listen address for user SIP answerer sessions."`
+	WebRTCPublicIPs           []string `name:"webrtc-public-ip" help:"Public IPv4 or IPv6 address advertised for user SIP answerers; repeat for dual stack."`
 	// SSAging is the subscriber aging interval of the in-memory signalling
 	// provider: a registration expires when the subscriber is idle longer
 	// than this.
@@ -203,32 +206,27 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 	}
 	muxHandlerDyn.Handle("/api/ss/ws", ssHandler)
 
-	// The ICE servers endpoint serves the <iceServer/> entries of the
-	// configuration document: visitors need them to establish the WebRTC
-	// sessions the signalling endpoint above brokers. Registered
-	// unconditionally — an empty list when unconfigured — and reachable
-	// without a session (it is on the JWT whitelist below).
-	var iceServerEntries []pkgapiiceservers.IceServerEntry
-	if serverCfg != nil {
-		for _, e := range serverCfg.IceServers {
-			server, err := iceServerOf(e)
-			if err != nil {
-				return fmt.Errorf("iceServer: %w", err)
-			}
-			iceServerEntries = append(iceServerEntries, pkgapiiceservers.IceServerEntry{
-				ICEServer:     server,
-				AllowedOrigin: e.AllowedOrigin,
-			})
+	// User SIP answerers live in this process and share its own UDPMux. No bot
+	// uses this socket. Local servers may leave it unconfigured; production
+	// publishes a fixed hostPort and explicit public host candidates.
+	var sipUDPMux *rtc.UDPMux
+	if cmd.WebRTCUDPMuxListenAddress != "" {
+		mux, err := rtc.NewUDPMux(cmd.WebRTCUDPMuxListenAddress, cmd.WebRTCPublicIPs)
+		if err != nil {
+			return fmt.Errorf("configure user SIP WebRTC UDP mux: %w", err)
 		}
+		sipUDPMux = mux
+		defer mux.Close()
+		logger.Info("user SIP WebRTC UDP mux listening", "addr", mux.LocalAddr(), "publicIPs", cmd.WebRTCPublicIPs)
+	} else if len(cmd.WebRTCPublicIPs) > 0 {
+		return fmt.Errorf("WebRTC public IPs require --webrtc-udp-mux-listen-address")
 	}
-	muxHandlerDyn.Handle("GET /api/iceServers", pkgapiiceservers.NewIceServersHandler(iceServerEntries))
 
 	// Both halves are constructed before the HTTP server accepts requests. The
 	// service owns user SIP calls/messages; the hub only provides bounded event
 	// delivery and never waits for SIP network operations on its own goroutine.
-	// Frontend ICE entries are origin-scoped browser configuration, not a SIP
-	// fallback: SIP uses its default empty ICE list until it gains its own setting.
-	sipService := sipregistration.NewService(sipRegistrations, logger)
+	// Every browser-facing answerer has an empty ICE server list.
+	sipService := sipregistration.NewService(sipRegistrations, logger, sipregistration.WithUDPMux(sipUDPMux))
 	sipService.SetBridge(ssHandler)
 	ssHandler.SetSIPHandler(sipService)
 
@@ -359,43 +357,15 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 
 	jwtValidator := pkgauth.NewStaticKeyJWTValidator(keyProvider, blProvider, cmd.RejectVisitor)
 
-	// The built-in bots: headless RTC peers (pkg/rtc/echobot,
-	// pkg/rtc/musicbot, pkg/rtc/sipbot) living in this process as plain
-	// signalling clients of the WebSocket endpoint their <echoBot/>,
-	// <musicBot/> or <sipBot/>
-	// configuration points at — typically this server's own /api/ss/ws.
-	// Wired only when the element carries a url and a jwt (so a sample
-	// element with empty values can ship in the document unused); the
-	// token doubles as the bot's whole identity: sub/jti become its
-	// signalling address, and the username claim becomes its display name
-	// — the endpoint stamps it onto the bot's registration, like every
-	// client's. The bots live for the process lifetime, re-establishing
-	// the connection when it drops.
-	if serverCfg != nil && serverCfg.EchoBot != nil &&
-		serverCfg.EchoBot.URL != "" && serverCfg.EchoBot.JWT != "" {
-		if err := startEchoBot(ctx, serverCfg.EchoBot); err != nil {
-			return fmt.Errorf("echo bot: %w", err)
-		}
-	}
-	if serverCfg != nil && serverCfg.MusicBot != nil &&
-		serverCfg.MusicBot.URL != "" && serverCfg.MusicBot.JWT != "" {
-		if err := startMusicBot(ctx, serverCfg.MusicBot, filepath.Dir(cmd.ConfigXML)); err != nil {
-			return fmt.Errorf("music bot: %w", err)
-		}
-	}
-	if serverCfg != nil && serverCfg.SipBot != nil &&
-		serverCfg.SipBot.URL != "" && serverCfg.SipBot.JWT != "" {
-		if err := startSipBot(ctx, serverCfg.SipBot); err != nil {
-			return fmt.Errorf("sip bot: %w", err)
-		}
-	}
+	// Bots deliberately do not run in this process. The bot echo/music/sip
+	// subcommands load their own documents, own independent UDPMux sockets and
+	// connect back to this server's signalling endpoint over the cluster Service.
 
 	var authRejectHandler http.Handler = nil
 
 	// The JWT whitelist: paths that must stay reachable without a session.
 	// The login endpoints and logout obviously so; healthz (the container
-	// probe carries no credentials); the ICE server list is public WebRTC
-	// bootstrap data; the public blog data keeps its current
+	// probe carries no credentials); the public blog data keeps its current
 	// unauthenticated behavior. Comments are whitelisted for reads only:
 	// appending one requires a session.
 	whList := []string{
@@ -403,7 +373,6 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 		"/api/login/",
 		"/api/logout",
 		"/api/healthz",
-		"GET /api/iceServers",
 		"GET /api/homeLiveWHEPURL",
 		"/api/dyn",
 		"/api/dyn/",
@@ -476,58 +445,20 @@ func (cli *CLI) getJWTSecret() ([]byte, error) {
 // configuration's bot element says otherwise.
 const defaultBotReconnectInterval = 5 * time.Second
 
-// iceServerOf converts one XML element to the RTCIceServer-shaped Pion value.
-// The URI strings are only split on commas and trimmed; their schemes, hosts,
-// ports, and transport parameters are left for the WebRTC implementation to
-// interpret. credentialType currently supports password credentials only.
-func iceServerOf(x pkgmodelsserverconfig.IceServerXML) (webrtc.ICEServer, error) {
-	if x.CredentialType != "" && x.CredentialType != "password" {
-		return webrtc.ICEServer{}, fmt.Errorf("unsupported credentialType %q", x.CredentialType)
-	}
-	server := webrtc.ICEServer{
-		URLs:           pkgapiiceservers.ParseURLs(x.URLs),
-		Username:       x.Username,
-		CredentialType: webrtc.ICECredentialTypePassword,
-	}
-	if x.Credential != "" {
-		server.Credential = x.Credential
-	}
-	return server, nil
-}
-
-// botICEServers converts the bot's <iceServer/> children. AllowedOrigin is
-// intentionally absent from the conversion: every configured entry applies
-// to the headless bot.
-func botICEServers(cfg *pkgmodelsserverconfig.BotClientXML) ([]webrtc.ICEServer, error) {
-	servers := make([]webrtc.ICEServer, 0, len(cfg.IceServers))
-	for i, entry := range cfg.IceServers {
-		server, err := iceServerOf(entry)
-		if err != nil {
-			return nil, fmt.Errorf("iceServer %d: %w", i+1, err)
-		}
-		servers = append(servers, server)
-	}
-	return servers, nil
-}
-
-// startEchoBot wires the built-in echo bot (pkg/rtc/echobot).
-func startEchoBot(ctx context.Context, cfg *pkgmodelsserverconfig.BotClientXML) error {
-	iceServers, err := botICEServers(cfg)
-	if err != nil {
-		return err
-	}
-	return startBotClient(ctx, "echo bot", cfg, iceServers, nil, func(client *rtc.HeadlessRTCClient) {
+// startEchoBot wires the independent echo-bot process (pkg/rtc/echobot).
+func startEchoBot(ctx context.Context, cfg *pkgmodelsserverconfig.BotClientXML, udpMux *rtc.UDPMux) error {
+	return startBotClient(ctx, "echo bot", cfg, udpMux, nil, func(client *rtc.HeadlessRTCClient) {
 		echobot.New(client, echobot.Configuration{Logger: logger})
 	})
 }
 
-// startMusicBot wires the built-in music bot (pkg/rtc/musicbot). The
+// startMusicBot wires the independent music-bot process (pkg/rtc/musicbot). The
 // element's audioSource children become the bot's songbook: each entry
 // is converted to the audiosource model (configDir is what a relative
 // url resolves against — the configuration document's directory) and
 // validated; an entry the model rejects fails the startup. The sample
 // data itself loads lazily, when a call first plays the song.
-func startMusicBot(ctx context.Context, cfg *pkgmodelsserverconfig.MusicBotXML, configDir string) error {
+func startMusicBot(ctx context.Context, cfg *pkgmodelsserverconfig.MusicBotXML, configDir string, udpMux *rtc.UDPMux) error {
 	sources := make([]*audiosource.AudioSourceData, 0, len(cfg.AudioSources))
 	for _, entry := range cfg.AudioSources {
 		src, err := entry.AudioSourceData(configDir)
@@ -536,16 +467,12 @@ func startMusicBot(ctx context.Context, cfg *pkgmodelsserverconfig.MusicBotXML, 
 		}
 		sources = append(sources, src)
 	}
-	iceServers, err := botICEServers(&cfg.BotClientXML)
-	if err != nil {
-		return err
-	}
-	return startBotClient(ctx, "music bot", &cfg.BotClientXML, iceServers, stereoOpusPCFactory(iceServers, false), func(client *rtc.HeadlessRTCClient) {
+	return startBotClient(ctx, "music bot", &cfg.BotClientXML, udpMux, stereoOpusPCFactory(udpMux, false), func(client *rtc.HeadlessRTCClient) {
 		musicbot.New(client, musicbot.Configuration{Logger: logger, AudioSources: sources})
 	})
 }
 
-// startSipBot wires the built-in sip bot (pkg/rtc/sipbot): the session
+// startSipBot wires the independent sip-bot process (pkg/rtc/sipbot): the session
 // border controller between the chat's WebRTC phone sessions and an
 // external SIP network. Its user sessions (the SIP credentials the chat
 // users /register) live in an on-memory store for the process lifetime;
@@ -570,7 +497,7 @@ func startMusicBot(ctx context.Context, cfg *pkgmodelsserverconfig.MusicBotXML, 
 // codec list (the /video-call offer's vocabulary and the inbound video
 // call's selection order, comma-separated names) — an unknown name
 // fails the startup.
-func startSipBot(ctx context.Context, cfg *pkgmodelsserverconfig.SipBotXML) error {
+func startSipBot(ctx context.Context, cfg *pkgmodelsserverconfig.SipBotXML, udpMux *rtc.UDPMux) error {
 	pool, err := sipCredentialPoolOf(cfg.CredentialPool)
 	if err != nil {
 		return err
@@ -591,11 +518,7 @@ func startSipBot(ctx context.Context, cfg *pkgmodelsserverconfig.SipBotXML) erro
 	if err != nil {
 		return err
 	}
-	iceServers, err := botICEServers(&cfg.BotClientXML)
-	if err != nil {
-		return err
-	}
-	return startBotClient(ctx, "sip bot", &cfg.BotClientXML, iceServers, stereoOpusPCFactory(iceServers, true), func(client *rtc.HeadlessRTCClient) {
+	return startBotClient(ctx, "sip bot", &cfg.BotClientXML, udpMux, stereoOpusPCFactory(udpMux, true), func(client *rtc.HeadlessRTCClient) {
 		sipbot.New(client, sipbot.NewOnMemoryUserSessionStorage(), pool, sipbot.Configuration{Logger: logger, TestSIPContact: cfg.TestSIPContact, YellowPage: yellowPageOf(cfg.YellowPage), WebRTCCodecs: webrtcCodecs, WebRTCVideoCodecs: webrtcVideoCodecs, IPPreference: ipPreference, UpstreamDNSResolver: cfg.UpstreamDNSResolver, MaxMessageBytes: maxMessageBytes})
 	})
 }
@@ -653,7 +576,7 @@ func yellowPageOf(x *pkgmodelsserverconfig.YellowPageXML) []sipbot.YellowPageSec
 // it (its calls face IVRs the user drives with a dial pad), the music
 // bot does not (a music line has no use for one, and a browser seeing
 // the capability would offer the pad).
-func stereoOpusPCFactory(iceServers []webrtc.ICEServer, dtmf bool) func(polite bool) (*webrtc.PeerConnection, error) {
+func stereoOpusPCFactory(udpMux *rtc.UDPMux, dtmf bool) func(polite bool) (*webrtc.PeerConnection, error) {
 	return func(polite bool) (*webrtc.PeerConnection, error) {
 		m := &webrtc.MediaEngine{}
 		// The audio defaults, opus upgraded to stereo; the video defaults
@@ -684,7 +607,7 @@ func stereoOpusPCFactory(iceServers []webrtc.ICEServer, dtmf bool) func(polite b
 		// The answering DTLS role follows the session's politeness (the
 		// polite peer is the initial offerer, hence the DTLS server) —
 		// see rtc.RTCClientConfiguration.NewPeerConnection.
-		settingEngine := webrtc.SettingEngine{}
+		settingEngine := udpMux.SettingEngine()
 		role := webrtc.DTLSRoleClient
 		if polite {
 			role = webrtc.DTLSRoleServer
@@ -693,8 +616,7 @@ func stereoOpusPCFactory(iceServers []webrtc.ICEServer, dtmf bool) func(polite b
 			return nil, err
 		}
 		api := webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(settingEngine))
-		config := webrtc.Configuration{ICEServers: iceServers}
-		return api.NewPeerConnection(config)
+		return api.NewPeerConnection(webrtc.Configuration{})
 	}
 }
 
@@ -707,7 +629,7 @@ func stereoOpusPCFactory(iceServers []webrtc.ICEServer, dtmf bool) func(polite b
 // surfaces as the reconnect loop's logged 401s. The bot runs until ctx
 // is done, re-establishing the signalling connection every
 // reconnectInterval when it drops.
-func startBotClient(ctx context.Context, name string, cfg *pkgmodelsserverconfig.BotClientXML, iceServers []webrtc.ICEServer, pcFactory func(polite bool) (*webrtc.PeerConnection, error), wire func(client *rtc.HeadlessRTCClient)) error {
+func startBotClient(ctx context.Context, name string, cfg *pkgmodelsserverconfig.BotClientXML, udpMux *rtc.UDPMux, pcFactory func(polite bool) (*webrtc.PeerConnection, error), wire func(client *rtc.HeadlessRTCClient)) error {
 	keepAliveInterval, err := pkgmodelsserverconfig.ParseDuration(cfg.KeepAliveInterval, 0)
 	if err != nil {
 		return fmt.Errorf("keepAliveInterval: %w", err)
@@ -734,14 +656,14 @@ func startBotClient(ctx context.Context, name string, cfg *pkgmodelsserverconfig
 	// onto the registration's display name — like every client's. The
 	// bot never inspects the token itself: validating it is the server's
 	// job, and only the server knows how.
-	// An empty ICE list means exactly that: no ICE servers — the bot's peer
-	// connections run on host candidates alone. AllowedOrigin on a bot's
-	// <iceServer/> children never participates in this conversion.
+	// Every Pion configuration has an empty ICE server list. The bot advertises
+	// public host candidates through its own UDPMux and learns the browser's
+	// actual peer-reflexive address from authenticated ICE connectivity checks.
 	client, err := rtc.NewHeadlessRTCClient(rtc.PerfectNegotiatorFactory, rtc.RTCClientConfiguration{
 		ChannelId:          pkgmodelsss.ChannelId(cfg.ChannelId),
 		SubscriberId:       pkgmodelsss.SubscriberId(cfg.SubscriberId),
 		Visible:            &visible,
-		ICEServers:         iceServers,
+		UDPMux:             udpMux,
 		KeepAliveInterval:  keepAliveInterval,
 		MemberListInterval: memberListInterval,
 		ReplyTimeout:       replyTimeout,

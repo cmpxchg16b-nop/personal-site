@@ -37,9 +37,6 @@ type ServerConfigXML struct {
 	// configured redirect URL is relative (see pkg/api/common
 	// ResolveRedirectURL).
 	AllowedOrigins []string `xml:"allowedOrigin"`
-	// IceServers holds every <iceServer/> entry of the document: the ICE
-	// server sets served by GET /api/iceServers (see pkg/api/iceservers).
-	IceServers []IceServerXML `xml:"iceServer"`
 	// HomeLiveWHEPURL is nil when the document has no <homeLiveWHEPURL/>
 	// element; the home page's Live section (GET /api/homeLiveWHEPURL, see
 	// pkg/api/homelive) is served only when the element is present.
@@ -139,10 +136,6 @@ type BotClientXML struct {
 	// Visible is the raw visible attribute; empty selects the default (true)
 	// in VisibleOrDefault.
 	Visible string `xml:"visible,attr"`
-	// IceServers holds the bot's <iceServer/> children. Their AllowedOrigin
-	// values are deliberately ignored: origin selection only applies to the
-	// browser-facing GET /api/iceServers endpoint.
-	IceServers []IceServerXML `xml:"iceServer"`
 	// The duration attributes are Go time.Duration strings, parsed with
 	// ParseDuration; empty selects the wiring's default.
 	KeepAliveInterval  string `xml:"keepAliveInterval,attr"`
@@ -380,20 +373,6 @@ func decodeBase64Text(s string) ([]byte, error) {
 		}
 		return r
 	}, s))
-}
-
-// IceServerXML mirrors a single <iceServer/> entry of serverConfig.xml.
-// URLs is the raw comma-separated urls attribute; split it with
-// iceservers.ParseURLs. All URLs in one element share Username, Credential,
-// and CredentialType, mirroring RTCIceServer. CredentialType defaults to
-// "password". AllowedOrigin restricts the browser-facing API entry to
-// requests whose origin matches it exactly; bot configurations ignore it.
-type IceServerXML struct {
-	URLs           string `xml:"urls,attr"`
-	AllowedOrigin  string `xml:"allowedOrigin,attr"`
-	Credential     string `xml:"credential,attr"`
-	CredentialType string `xml:"credentialType,attr"`
-	Username       string `xml:"username,attr"`
 }
 
 // HomeLiveWHEPURLXML mirrors the <homeLiveWHEPURL/> element of

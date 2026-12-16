@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"personal-site/pkg/rtc"
+
 	"github.com/emiago/diago"
 	"github.com/emiago/diago/media"
 	diagosdp "github.com/emiago/diago/media/sdp"
@@ -288,7 +290,7 @@ func registerBrowserCodec(engine *webrtc.MediaEngine, codec rtpCodec, kind strin
 func newBrowserMedia(
 	offer webrtc.SessionDescription,
 	selection negotiatedSelection,
-	iceServers []string,
+	udpMux *rtc.UDPMux,
 	onCandidate func(webrtc.ICECandidateInit),
 	onTrack func(*webrtc.TrackRemote),
 ) (*browserMedia, error) {
@@ -317,7 +319,7 @@ func newBrowserMedia(
 	if err := webrtc.RegisterDefaultInterceptors(engine, interceptors); err != nil {
 		return nil, fmt.Errorf("register browser interceptors: %w", err)
 	}
-	settings := webrtc.SettingEngine{}
+	settings := udpMux.SettingEngine()
 	// An actpass browser offer receives setup:active, allowing answer and DTLS
 	// handshake to proceed in parallel. Explicit remote roles still take priority.
 	if err := settings.SetAnsweringDTLSRole(webrtc.DTLSRoleClient); err != nil {
@@ -328,11 +330,7 @@ func newBrowserMedia(
 		webrtc.WithInterceptorRegistry(interceptors),
 		webrtc.WithSettingEngine(settings),
 	)
-	configuration := webrtc.Configuration{}
-	if len(iceServers) > 0 {
-		configuration.ICEServers = []webrtc.ICEServer{{URLs: append([]string(nil), iceServers...)}}
-	}
-	pc, err := api.NewPeerConnection(configuration)
+	pc, err := api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return nil, fmt.Errorf("create browser PeerConnection: %w", err)
 	}

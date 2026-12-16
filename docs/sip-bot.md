@@ -978,16 +978,15 @@ nil preferences are today's behavior.
 
 ## 10. Hosting and configuration
 
-- `serverConfig.xsd` / `serverconfig.go`: a `<sipBot/>` element of the
-  existing `botClientType` (url, jwt, channelId, subscriberId, visible,
-  nested iceServer elements, the timing knobs) — identical identity mechanics to the
-  echo/music bots (a static session JWT from the `sign` subcommand,
-  `--sub bot:sip --username "SIP Bot"`). `visible` defaults to true;
-  false hides the bot from public channel member listings without blocking
-  direct signalling. Each nested `<iceServer/>` supplies URLs and optional
-  password credentials to the WebRTC leg; bot-side `allowedOrigin` values
-  are ignored.
-- `cmd/server/main.go`: `startSipBot` on the shared `startBotClient`,
+- `serverConfig.xsd` / `serverconfig.go`: an independent document carries only
+  a `<sipBot/>` element of `botClientType` (url, jwt, channelId, subscriberId,
+  visible, timing knobs). Identity mechanics match the echo/music bots: a static
+  session JWT from `sign --sub bot:sip --username "SIP Bot"`. `visible` defaults
+  to true; false hides public listings without blocking direct signalling.
+- `cmd/server/bot.go`: `bot sip` runs only this bot in its own process, with its
+  own fixed dual-stack UDPMux address and repeated public-IP flags. All WebRTC
+  PeerConnections have empty ICE configuration; there are no ICE server or TURN
+  credential elements. `startSipBot` on the shared `startBotClient`,
   wiring `sipbot.New(client, sipbot.NewOnMemoryUserSessionStorage(),
 pool, cfg)` and reusing `stereoOpusPCFactory` — its MediaEngine (opus
   with the stereo fmtp, G.722, PCMU, PCMA, telephone-event) is exactly

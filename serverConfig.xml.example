@@ -200,22 +200,15 @@
   <allowedOrigin>http://localhost:8080</allowedOrigin>
   -->
 
-  <!-- ICE server sets for the WebRTC sessions brokered by the signalling
-       server (optional), served by GET /api/iceServers (see
-       pkg/api/iceservers). urls is a comma-separated list of ICE server
-       URLs; an entry without allowedOrigin applies to every request
-       origin, otherwise only to that origin. All matching URLs form a
-       deduplicated flat list, while the structured response preserves
-       each element's username/credential group. credentialType currently
-       supports password only and defaults to password.
-  <iceServer urls="stun:stun.l.google.com:19302" />
-  <iceServer
-    urls="turn:turn.example.com:3478?transport=udp"
-    username="turn-user"
-    credential="turn-password"
-    credentialType="password"
-    allowedOrigin="https://www.example.com"
-  />
+  <!-- WebRTC bots use independent processes and configuration documents.
+       Copy only the relevant bot element into that bot's document, then run:
+         personal-site bot echo --config-xml=/path/echo.xml \
+           --webrtc-udp-mux-listen-address=:18973 \
+           --webrtc-public-ip=192.0.2.10 \
+           --webrtc-public-ip=2001:db8::10
+       Use music/18974 or sip/18975 for the other independently deployed bots.
+       No STUN/TURN or other ICE server configuration is used. The fixed UDP
+       port must be published one-to-one on the node with the public addresses.
   -->
 
   <!-- The WHEP (WebRTC HTTP Egress Protocol) endpoint of the live stream
@@ -242,29 +235,21 @@
        Optional attributes (empty selects the default): channelId is the
        main channel; subscriberId asks the SS for an id from the automatic
        assignment range 1000-1999 — set a fixed id outside that range for a
-       stable, recognizable address; zero or more nested iceServer elements
-       configure ICE servers and optional TURN credentials (their
-       allowedOrigin values are ignored). No ICE configuration means host
-       candidates only; visible defaults to true, and false
+       stable, recognizable address; visible defaults to true, and false
        hides the bot from public channel member listings without blocking
        direct signalling; keepAliveInterval, memberListInterval,
        replyTimeout and reconnectInterval are Go duration strings (e.g.
        "5s") with code-side defaults — keep the keepalive well below the
-       server's subscriber aging (the ss-aging flag, default 30s).
+       server's subscriber aging (the ss-aging flag, default 30s). The serve
+       command ignores bot elements; use this element in an independent
+       document passed to the corresponding bot subcommand.
   <echoBot
     url="wss://example.com/api/ss/ws"
     jwt=""
     subscriberId="echobot"
     visible="true"
     keepAliveInterval="5s"
-  >
-    <iceServer
-      urls="turn:turn.example.com:3478?transport=udp"
-      username="turn-user"
-      credential="turn-password"
-      credentialType="password"
-    />
-  </echoBot>
+  />
   -->
 
   <!-- The built-in music bot (optional): a music-purpose headless RTC
@@ -296,11 +281,6 @@
     subscriberId="musicbot"
     keepAliveInterval="5s"
   >
-    <iceServer
-      urls="turn:turn.example.com:3478?transport=udp"
-      username="turn-user"
-      credential="turn-password"
-    />
     <audioSource
       id="chiptune-001"
       name="chiptune"

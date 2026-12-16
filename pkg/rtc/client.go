@@ -208,10 +208,12 @@ type RTCClientConfiguration struct {
 	// by direct signalling.
 	Visible *bool
 
-	// ICEServers holds the complete STUN/TURN server configurations of the
-	// peer connections, including each entry's URLs and TURN credentials.
-	// Empty means no ICE servers: peers on the local network still connect.
-	ICEServers []webrtc.ICEServer
+	// UDPMux shares one fixed, externally published UDP socket across every
+	// peer connection in this process. Nil selects ordinary host gathering for
+	// local-only tests; production bot commands always configure it. ICE server
+	// configuration is deliberately absent: the peer uses this server's public
+	// host candidate, and this server learns the peer's reflexive address.
+	UDPMux *UDPMux
 
 	// NewPeerConnection creates one peer connection per peer session (and
 	// per fresh-PC DTLS recovery). polite says whether this client is the session's
@@ -305,7 +307,7 @@ func NewHeadlessRTCClient(newNegotiator NegotiatorFactory, config RTCClientConfi
 	}
 	newPC := config.NewPeerConnection
 	if newPC == nil {
-		newPC = defaultPeerConnectionFactory(config.ICEServers)
+		newPC = defaultPeerConnectionFactory(config.UDPMux)
 	}
 	logger := config.Logger
 	if logger == nil {
@@ -349,15 +351,14 @@ var TelephoneEventCodec = webrtc.RTPCodecParameters{
 // constant for it (its DTMF support stops at negotiation).
 const MimeTypeTelephoneEvent = "audio/telephone-event"
 
-// defaultPeerConnectionFactory builds the default peer-connection
-// factory: a pion peer connection with the configured ICE servers —
-// mirroring the browser's { iceServers } — and the answering DTLS role the
-// polite peer is the session's initial offerer (it creates the data
-// channels), hence the DTLS server; its answers must say so
-// (setup:passive), which pion's defaults would not do. The media engine
-// is pion's default codecs plus telephone-event, which every browser
-// registers: without it a browser's DTMF capability is answered away.
-func defaultPeerConnectionFactory(iceServers []webrtc.ICEServer) func(polite bool) (*webrtc.PeerConnection, error) {
+// defaultPeerConnectionFactory builds Pion peer connections with no ICE
+// servers and, when configured, the process's shared UDPMux. The answering
+// DTLS role still follows the session's politeness: the polite peer is the
+// initial offerer and must answer with setup:passive, while the impolite peer
+// answers active. The media engine is Pion's defaults plus telephone-event,
+// which every browser registers; without it a browser's DTMF capability is
+// answered away.
+func defaultPeerConnectionFactory(udpMux *UDPMux) func(polite bool) (*webrtc.PeerConnection, error) {
 	return func(polite bool) (*webrtc.PeerConnection, error) {
 		mediaEngine := &webrtc.MediaEngine{}
 		if err := mediaEngine.RegisterDefaultCodecs(); err != nil {
@@ -366,7 +367,7 @@ func defaultPeerConnectionFactory(iceServers []webrtc.ICEServer) func(polite boo
 		if err := mediaEngine.RegisterCodec(TelephoneEventCodec, webrtc.RTPCodecTypeAudio); err != nil {
 			return nil, err
 		}
-		settingEngine := webrtc.SettingEngine{}
+		settingEngine := udpMux.SettingEngine()
 		role := webrtc.DTLSRoleClient
 		if polite {
 			role = webrtc.DTLSRoleServer
@@ -374,11 +375,10 @@ func defaultPeerConnectionFactory(iceServers []webrtc.ICEServer) func(polite boo
 		if err := settingEngine.SetAnsweringDTLSRole(role); err != nil {
 			return nil, err
 		}
-		config := webrtc.Configuration{ICEServers: iceServers}
 		return webrtc.NewAPI(
 			webrtc.WithMediaEngine(mediaEngine),
 			webrtc.WithSettingEngine(settingEngine),
-		).NewPeerConnection(config)
+		).NewPeerConnection(webrtc.Configuration{})
 	}
 }
 

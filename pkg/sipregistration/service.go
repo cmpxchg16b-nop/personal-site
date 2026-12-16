@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"personal-site/pkg/models/ss"
+	"personal-site/pkg/rtc"
 
 	"github.com/emiago/diago"
 	"github.com/emiago/diago/media"
@@ -48,11 +49,11 @@ type Bridge interface {
 // ServiceOption configures a user SIP Service before it starts serving work.
 type ServiceOption func(*Service)
 
-// WithICEServers supplies the aggregate STUN/TURN URLs used by server-side
-// answerer PeerConnections. Each call receives an independent copy.
-func WithICEServers(urls []string) ServiceOption {
+// WithUDPMux supplies the main process's public UDPMux to every server-side
+// answerer PeerConnection. PeerConnections always use an empty ICE server list.
+func WithUDPMux(udpMux *rtc.UDPMux) ServiceOption {
 	return func(service *Service) {
-		service.iceServers = append([]string(nil), urls...)
+		service.udpMux = udpMux
 	}
 }
 
@@ -176,7 +177,7 @@ func (d *inboundRelayDialog) RTPSession() *media.RTPSession {
 
 type outboundInviteFunc func(context.Context, operationRuntime, Credential, sip.Uri, *media.MediaSession, func(int)) (outboundDialog, error)
 type outboundSIPMediaFunc func(net.IP, sdpModel, bool) (*media.MediaSession, error)
-type browserMediaFunc func(webrtc.SessionDescription, negotiatedSelection, []string, func(webrtc.ICECandidateInit), func(*webrtc.TrackRemote)) (browserMediaHandle, error)
+type browserMediaFunc func(webrtc.SessionDescription, negotiatedSelection, *rtc.UDPMux, func(webrtc.ICECandidateInit), func(*webrtc.TrackRemote)) (browserMediaHandle, error)
 type inboundSIPMediaFunc func(inboundDialog, net.IP, negotiatedSelection) (*media.MediaSession, *media.RTPSession, error)
 type mediaRelayFunc func(sipDialog, browserMediaHandle, negotiatedSelection) (mediaRelayHandle, error)
 
@@ -274,7 +275,7 @@ type Service struct {
 	bridge      Bridge
 	calls       map[string]*serviceCall
 	messages    map[string]*outboundMessage
-	iceServers  []string
+	udpMux      *rtc.UDPMux
 	ringTimeout time.Duration
 	now         func() time.Time
 	newUUID     func() string
@@ -315,8 +316,8 @@ func NewService(manager *Manager, logger *slog.Logger, options ...ServiceOption)
 		return &diagoOutboundDialog{DialogClientSession: dialog}, err
 	}
 	service.newOutboundMedia = newOutboundSIPMedia
-	service.newBrowser = func(offer webrtc.SessionDescription, selection negotiatedSelection, iceServers []string, onCandidate func(webrtc.ICECandidateInit), onTrack func(*webrtc.TrackRemote)) (browserMediaHandle, error) {
-		browser, err := newBrowserMedia(offer, selection, iceServers, onCandidate, onTrack)
+	service.newBrowser = func(offer webrtc.SessionDescription, selection negotiatedSelection, udpMux *rtc.UDPMux, onCandidate func(webrtc.ICECandidateInit), onTrack func(*webrtc.TrackRemote)) (browserMediaHandle, error) {
+		browser, err := newBrowserMedia(offer, selection, udpMux, onCandidate, onTrack)
 		if err != nil {
 			return nil, err
 		}
@@ -810,7 +811,7 @@ func (s *Service) runOutbound(call *serviceCall, target sip.Uri, offer webrtc.Se
 	}
 	var browser browserMediaHandle
 	if negotiateErr == nil && call.ctx.Err() == nil {
-		browser, negotiateErr = s.newBrowser(offer, selection, append([]string(nil), s.iceServers...), func(candidate webrtc.ICECandidateInit) {
+		browser, negotiateErr = s.newBrowser(offer, selection, s.udpMux, func(candidate webrtc.ICECandidateInit) {
 			event := s.eventFor(call, "", "")
 			event.RTCICECandidate = &candidate
 			s.sendCall(call.deliveryID, event)
@@ -1513,7 +1514,7 @@ func (s *Service) runInboundAccept(call *serviceCall, deliveryID string, offer w
 		s.requestInboundFailure(call, "SIP media negotiation failed", 488)
 		return
 	}
-	browser, err := s.newBrowser(offer, selection, append([]string(nil), s.iceServers...), func(candidate webrtc.ICECandidateInit) {
+	browser, err := s.newBrowser(offer, selection, s.udpMux, func(candidate webrtc.ICECandidateInit) {
 		event := s.eventFor(call, "", "")
 		event.RTCICECandidate = &candidate
 		s.sendCall(deliveryID, event)

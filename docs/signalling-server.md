@@ -350,9 +350,11 @@ subscriber id, ICE servers, the periodic knobs) map onto
   id and preserves the existing peer connections, tracks, data channels,
   and call state while signalling output waits for registration; see
   [WebSocket and ICE auto-reconnect](webrtc-reconnect.md).
-- **ICE servers** come from `GET /api/iceServers` (the `<iceServer/>`
-  entries of `serverConfig.xml`), so a deployment can steer peers at its
-  own STUN/TURN instance.
+- **ICE uses no server list.** Browser and Pion PeerConnections have empty ICE
+  configuration. Each independently deployed server bot advertises public
+  IPv4/IPv6 host candidates from its fixed UDPMux port; the client connects to
+  one and the server discovers the client's real prflx source from valid
+  connectivity checks. coturn and the former `/api/iceServers` endpoint are gone.
 - **Business echo.** A data channel does not echo; the recipient bounces
   every accepted dcmsg business message with `echo: true`, never bouncing
   an echo again. Call signalling is different: it travels on WS, has no

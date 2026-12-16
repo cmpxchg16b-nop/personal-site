@@ -33,16 +33,13 @@
  * subscribeCall/sendCall path on the same ordered per-peer WS output;
  * they never enter the negotiator or a DataChannel.
  *
- * The ICE servers for the peer connections come from GET
- * /api/iceServers (the <iceServer/> entries of the server configuration
- * document, matched to this origin) via the useICEServers query; peer
- * sessions are not brought up before that query has settled, so every
- * connection negotiates with the configured servers.
+ * Every RTCPeerConnection is created without ICE servers. Server-hosted bots
+ * advertise public host candidates through their fixed UDPMux sockets; ICE
+ * connectivity checks let the bot learn the browser's actual prflx address.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { useICEServers } from "@/hooks/useICEServers";
 import {
   createPeerDiagnostics,
   summarizeSessionDescription,
@@ -446,11 +443,10 @@ function startPeerSession(
   channelId: ChannelId,
   self: SubscriberId,
   peer: SubscriberId,
-  iceServers: RTCIceServer[],
   inbox: PeerInbox,
   hooks: SessionHooks,
 ): PeerSession {
-  let pc = new RTCPeerConnection({ iceServers });
+  let pc = new RTCPeerConnection();
   const sessionId = crypto.randomUUID();
   const localTracks: SessionLocalTrack[] = [];
   const channelLabels = new Set<string>();
@@ -716,7 +712,7 @@ function startPeerSession(
     let fresh: RTCPeerConnection | undefined;
     let adopted = false;
     try {
-      fresh = new RTCPeerConnection({ iceServers });
+      fresh = new RTCPeerConnection();
       const stockedTracks = localTracks.map((local) => ({
         local,
         sender: fresh!.addTrack(local.track, ...local.streams),
@@ -842,10 +838,8 @@ function startPeerSession(
  * reconnects their signalling; an identity change tears every session down
  * and rebuilds from the current listing.
  *
- * The ICE servers are loaded via the useICEServers query; no session is
- * brought up before the query settles, so every peer connection is
- * created with the configured servers (with none when the query fails —
- * local-network peers still connect).
+ * Peer connections never wait for or consume ICE server bootstrap data.
+ * Their creation and transport-rebuild paths both use an empty configuration.
  *
  * `listingRevision` advances after every successful listing, including an
  * unchanged one. `completeMembershipChannelIds` limits omission evidence to
@@ -947,23 +941,6 @@ export function usePeerSessions(
     }),
     [],
   );
-
-  // The ICE servers of the peer connections, cached by react-query; null
-  // until the query settles, holding back every session until then.
-  const iceServersQuery = useICEServers();
-  useEffect(() => {
-    if (iceServersQuery.isError) {
-      console.error(
-        "peersessions: cannot load /api/iceServers, using no ICE servers",
-        iceServersQuery.error,
-      );
-    }
-  }, [iceServersQuery.isError, iceServersQuery.error]);
-  const iceServers: RTCIceServer[] | null = useMemo(() => {
-    const configured = iceServersQuery.data;
-    if (configured !== undefined) return configured;
-    return iceServersQuery.isError ? [] : null;
-  }, [iceServersQuery.data, iceServersQuery.isError]);
 
   // Pre-registration traffic belongs to the endpoint that received it, even
   // though there is no subscriber identity for the lifecycle cleanup below to
@@ -1164,7 +1141,6 @@ export function usePeerSessions(
         pendingCallsRef.current.delete(key);
       }
     }
-    if (iceServers === null) return;
     const want = new Set<string>();
     for (const channel of channels) {
       if (channel.id !== me.channelId) {
@@ -1190,7 +1166,6 @@ export function usePeerSessions(
             channel.id,
             self,
             peer,
-            iceServers,
             inbox,
             sessionHooks,
           );
@@ -1251,7 +1226,6 @@ export function usePeerSessions(
     listingRevision,
     completeMembershipChannelIds,
     registrationReady,
-    iceServers,
     sessionHooks,
   ]);
 

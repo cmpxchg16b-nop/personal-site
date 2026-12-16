@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"personal-site/pkg/rtc"
+
 	"github.com/emiago/diago"
 	"github.com/emiago/diago/media"
 	diagosdp "github.com/emiago/diago/media/sdp"
@@ -956,6 +958,11 @@ func (f relayInterceptorFactory) NewInterceptor(id string) (interceptor.Intercep
 
 func connectPionBrowser(t *testing.T, selection negotiatedSelection, onTrack func(*webrtc.TrackRemote), extraInterceptors ...interceptor.Factory) (*pionBrowserFixture, *browserMedia) {
 	t.Helper()
+	return connectPionBrowserUsingMux(t, selection, onTrack, nil, extraInterceptors...)
+}
+
+func connectPionBrowserUsingMux(t *testing.T, selection negotiatedSelection, onTrack func(*webrtc.TrackRemote), udpMux *rtc.UDPMux, extraInterceptors ...interceptor.Factory) (*pionBrowserFixture, *browserMedia) {
+	t.Helper()
 	fixture := &pionBrowserFixture{received: make(chan observedRTP, 32)}
 	var pc *webrtc.PeerConnection
 	var err error
@@ -1030,7 +1037,7 @@ func connectPionBrowser(t *testing.T, selection negotiatedSelection, onTrack fun
 	if err := pc.SetLocalDescription(offer); err != nil {
 		t.Fatal(err)
 	}
-	browser, err := newBrowserMedia(offer, selection, nil, func(candidate webrtc.ICECandidateInit) {
+	browser, err := newBrowserMedia(offer, selection, udpMux, func(candidate webrtc.ICECandidateInit) {
 		fixture.answerNum.Add(1)
 		if candidate.Candidate == "" {
 			fixture.answerEnd.Store(true)
@@ -1056,6 +1063,33 @@ func connectPionBrowser(t *testing.T, selection negotiatedSelection, onTrack fun
 	waitCandidateForwarding(t, peerDone, candidateErrors)
 	waitCandidateForwarding(t, answerDone, candidateErrors)
 	return fixture, browser
+}
+
+func TestBrowserMediaUsesUDPMuxWithEmptyICE(t *testing.T) {
+	listener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.LocalAddr().(*net.UDPAddr).Port
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mux, err := rtc.NewUDPMux(fmt.Sprintf("127.0.0.1:%d", port), []string{"127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mux.Close() })
+	_, browser := connectPionBrowserUsingMux(t, testRelaySelection(), nil, mux)
+	if got := browser.pc.GetConfiguration().ICEServers; len(got) != 0 {
+		t.Fatalf("answerer ICE servers = %#v, want none", got)
+	}
+	pair, err := browser.pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+	if err != nil || pair == nil {
+		t.Fatalf("selected answerer pair = %#v, err = %v", pair, err)
+	}
+	if pair.Local.Typ != webrtc.ICECandidateTypeHost || pair.Local.Address != "127.0.0.1" || int(pair.Local.Port) != port {
+		t.Fatalf("answerer local candidate = %#v, want UDPMux host 127.0.0.1:%d", pair.Local, port)
+	}
 }
 
 func TestBrowserMediaOfferAnswerWithSelectedCodecsAndCandidates(t *testing.T) {

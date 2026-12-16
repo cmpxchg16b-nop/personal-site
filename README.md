@@ -28,8 +28,8 @@ The backend carries a JWT-based login system: a login endpoint issues a
 signed session token into an HttpOnly cookie, and a whitelist middleware
 (`pkg/auth`) requires a valid token for every `/api/` path except the
 public ones (`/api/login/...`, `/api/logout`, `/api/healthz`, `/api/dyn/`,
-`GET /api/iceServers`, `GET /api/homeLiveWHEPURL`, and
-`GET /api/comments/` — reads are open, appends need a session).
+`GET /api/homeLiveWHEPURL`, and `GET /api/comments/` — reads are open,
+appends need a session).
 
 - **Visitor login.** `GET /api/login/visitor` (`pkg/api/login/visitor`)
   signs an anonymous `visitor:`-prefixed session, paced by a shared ticket
@@ -147,7 +147,8 @@ meant for sharing, so they are served without the `/api` prefix:
 The site also carries a chat subsystem: signed-in visitors discover each
 other in a shared channel on the `/chat` page and then talk
 **peer-to-peer** — text lines, file/image/video attachments with live
-progress, and voice and video calls — with two built-in bots to talk to.
+progress, and voice and video calls — with independently deployed echo,
+music, and SIP bots.
 `docs/signalling-server.md` is the full protocol write-up; the short
 version:
 
@@ -162,9 +163,11 @@ version:
   and session id onto every event and overrides the display name with
   the token's username claim. Registrations live in process memory and
   age out lazily (`--ss-aging`, default `30s`) unless the client keeps
-  them alive. ICE servers come from `GET /api/iceServers` — public
-  bootstrap data serving the `<iceServer/>` entries of
-  `serverConfig.xml`.
+  them alive. Every browser and Pion PeerConnection uses an empty ICE server
+  list. Each server-side bot advertises public IPv4/IPv6 **host** candidates
+  from its own fixed UDPMux socket; the client connects to that candidate and
+  the server learns the client's actual **prflx** address from authenticated
+  connectivity checks. No coturn, STUN, TURN, or Gateway UDP proxy is used.
 - **Perfect negotiation.** Each end runs the MDN perfect-negotiation
   pattern over the relay — `web/site/src/api/ss/negotiate.ts` in the
   browser, `PerfectNegotiator` (`pkg/rtc`, on `pion/webrtc`) in Go —
@@ -184,15 +187,15 @@ version:
   call audio runs through one shared `AudioContext` graph (per-call
   volumes, FFT visualizations); remote videos render in floating,
   draggable cards.
-- **Headless Go bots.** `HeadlessRTCClient` (`pkg/rtc`) is the Go
-  counterpart of the browser client, and the server binary hosts two
-  bots on it as ordinary authenticated clients when the configuration
-  document carries an `<echoBot/>` or `<musicBot/>` element: the echo
-  bot (`pkg/rtc/echobot`) answers text verbatim, declines every call,
-  and reports the running sha256 of any file it receives; the music
-  bot (`pkg/rtc/musicbot`) answers a chat CLI (`/help`, `/list-songs`,
-  `/play <song>`) and voice calls with a song of its configured
-  songbook. A song is an `<audioSource/>` child of `<musicBot/>`,
+- **Independent headless Go bots.** `HeadlessRTCClient` (`pkg/rtc`) is the Go
+  counterpart of the browser client. The same binary exposes `bot echo`,
+  `bot music`, and `bot sip` Kong subcommands, but each bot runs as a separate
+  process with its own XML document, Pod, and fixed dual-stack UDPMux port;
+  `serve` never embeds one. The echo bot (`pkg/rtc/echobot`) answers text
+  verbatim, declines calls, and hashes received files; the music bot
+  (`pkg/rtc/musicbot`) answers its chat CLI and calls with configured songs;
+  the SIP bot (`pkg/rtc/sipbot`) bridges chat calls to an external SIP network.
+  A song is an `<audioSource/>` child of the music bot's independent document,
   modeled by `pkg/models/audiosource`'s `AudioSourceData` — inline
   (base64) or at a url, optionally FLAC compressed or Ogg-framed, with
   three accepted format combinations: μ-law 8 kHz mono (played as PCMU,
@@ -231,8 +234,9 @@ the chat subsystem's peer-to-peer WebRTC.
 - `cmd/server/` — the Go server entrypoint: the `serve` subcommand
   (`main.go`) serves the static export and wires the login/auth stack,
   `/api/profile`, `/api/healthz`, the `/api/dyn/` mount, the `/links/`
-  mount and the signalling endpoint; the `sign` subcommand (`sign.go`)
-  issues session JWTs for machine clients.
+  mount and the signalling endpoint; `bot.go` defines the independent
+  `bot echo` / `bot music` / `bot sip` processes, and the `sign` subcommand
+  (`sign.go`) issues session JWTs for machine clients.
 - `cmd/synthchiptune/` — the one-off synthesizer of the music bot's
   example song: renders the chiptune loop to `assets/chiptune.ulaw`
   (8 kHz mono μ-law, byte-deterministic).
@@ -289,6 +293,19 @@ tokens): export `JWT_SECRET`, or keep it in a gitignored `.env.local` —
 conventional dotenv files are loaded before flag parsing. Then open
 <http://localhost:8080>. `--config-xml` is optional; without it the
 `/api/dyn/` endpoints serve empty lists.
+
+Run each bot in its own terminal or container, with a document containing only
+its corresponding element. For example, a local echo bot can use:
+
+```sh
+go run ./cmd/server bot echo --config-xml=echoBot.xml \
+  --webrtc-udp-mux-listen-address=127.0.0.1:18973 \
+  --webrtc-public-ip=127.0.0.1
+```
+
+Public deployments repeat `--webrtc-public-ip` for IPv4 and IPv6. The address
+must be reachable on the same fixed UDP port through a one-to-one hostPort or
+DNAT; do not place an ICE proxy between the client and bot.
 
 For frontend development with hot reload, run the two side by side:
 

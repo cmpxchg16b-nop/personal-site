@@ -321,8 +321,9 @@ actual `RTCPeerConnection` object are not dumped into the console.
 - Roaming retries transient registration failures without clearing confirmed
   UI state, but it does not hide an explicit id conflict, a real identity
   change, peer departure, or unrecoverable server-side loss of state.
-- ICE recovery cannot manufacture a viable network path. STUN/TURN, firewall,
-  device, and remote-availability failures still require their own resolution.
+- ICE recovery cannot manufacture a viable network path. Public host-candidate
+  reachability, UDP hostPort/firewall, device, and remote-availability failures
+  still require their own resolution; this deployment intentionally has no TURN fallback.
 - The browser's preservation behavior and the Go bot's rebuild behavior are
   intentionally documented separately; do not infer one from the other.
 

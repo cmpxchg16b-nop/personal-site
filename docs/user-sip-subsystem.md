@@ -400,11 +400,12 @@ Current exclusions: outbound SRTP offers, active SRTP video, SIP-side
 DTLS-SRTP/SAVPF, late-offer inbound calls, early-media forwarding,
 SIP-to-browser DTMF forwarding, non-RFC-4733 DTMF translation, re-INVITE/hold
 updates, multiple independent audio/video m-lines, and non-RTP media profiles. Tagged re-INVITE is explicitly answered
-488 so diago cannot silently apply an unsupported media update. The configured
-WebRTC STUN/TURN URLs are used by Pion, and SIP media advertises the runtime's
-route-selected local address while symmetric RTP learns the reachable remote
-source. Explicit public-IP/port mapping may still be required when the runtime
-itself is behind NAT and cannot be reached. STUN/TURN, packet loss/reordering,
+488 so diago cannot silently apply an unsupported media update. Browser and
+Pion PeerConnections use empty ICE server lists. The main process's fixed
+UDPMux publishes its configured public IPv4/IPv6 host candidates for these
+answerers; SIP media separately advertises the runtime's route-selected local
+address while symmetric RTP learns the reachable remote source. The UDP hostPort
+must map one-to-one without an ICE proxy. UDP blocking, packet loss/reordering,
 and every external-PBX interoperability combination are not established by unit
 tests alone.
 

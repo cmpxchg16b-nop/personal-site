@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -60,11 +62,10 @@ func issueEchoBotJWT(t *testing.T) string {
 	return issueSessionToken(t, "bot:echo", echoBotUsername)
 }
 
-// startEchoBotServer launches the server with an <echoBot/> element in
-// its configuration document, pointed at the server's own signalling
-// endpoint with a freshly issued session token. The address is reserved
-// first so the document can carry it; the fast intervals keep the test's
-// discovery and reconnect latencies small.
+// startEchoBotServer launches the real two-process production topology: a
+// bot-free serve process and a separate bot echo process with its own XML and
+// fixed loopback UDPMux port. Fast intervals keep discovery and reconnect
+// latencies small; cleanup stops the bot before the signalling server.
 func startEchoBotServer(t *testing.T) string {
 	t.Helper()
 
@@ -76,6 +77,14 @@ func startEchoBotServer(t *testing.T) string {
 	if err := ln.Close(); err != nil {
 		t.Fatalf("release the reserved port: %v", err)
 	}
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("reserve the bot UDP port: %v", err)
+	}
+	udpPort := udp.LocalAddr().(*net.UDPAddr).Port
+	if err := udp.Close(); err != nil {
+		t.Fatalf("release the bot UDP port: %v", err)
+	}
 
 	cfg := fmt.Sprintf(`<serverConfig>
   <echoBot url="ws://%s/api/ss/ws" jwt="%s"
@@ -84,11 +93,37 @@ func startEchoBotServer(t *testing.T) string {
            replyTimeout="2s" reconnectInterval="1s" />
 </serverConfig>
 `, addr, issueEchoBotJWT(t), echoBotSubscriberId)
-	path := filepath.Join(t.TempDir(), "serverConfig.xml")
+	path := filepath.Join(t.TempDir(), "echoBot.xml")
 	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
-		t.Fatalf("write the server configuration: %v", err)
+		t.Fatalf("write the independent bot configuration: %v", err)
 	}
-	return startServerOnAddr(t, addr, "--config-xml", path)
+	baseURL := startServerOnAddr(t, addr)
+
+	var output bytes.Buffer
+	cmd := exec.Command(serverBin,
+		"bot", "echo",
+		"--config-xml", path,
+		fmt.Sprintf("--webrtc-udp-mux-listen-address=127.0.0.1:%d", udpPort),
+		"--webrtc-public-ip=127.0.0.1",
+	)
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start the independent echo bot: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		<-done
+		if t.Failed() {
+			t.Logf("echo bot output:\n%s", output.String())
+		}
+	})
+	return baseURL
 }
 
 // waitFor polls cond until it holds or the timeout expires.

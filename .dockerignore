@@ -1,6 +1,7 @@
 # The multi-stage Dockerfile needs the Go source and the pre-built web export
 # (web/site/out) for //go:embed. Exclude everything else to shrink context.
 .git
+.ai
 .github
 **/node_modules
 web/site/.next

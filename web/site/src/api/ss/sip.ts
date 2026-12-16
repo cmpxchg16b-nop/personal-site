@@ -4,7 +4,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { AudioGraph } from "@/api/audio/audiograph";
 import type { CameraController } from "@/api/media/camera";
-import { useICEServers } from "@/hooks/useICEServers";
 import { dialerForSender, type DialerHandle } from "../dtmf";
 import { useSSProxy } from "./react";
 import type { SSProxy } from "./proxy";
@@ -232,8 +231,7 @@ export interface ExternalSIPClientOptions {
   transport: ExternalSIPTransport;
   audio?: AudioGraph | null;
   camera?: CameraController | null;
-  iceServers?: RTCIceServer[];
-  createPeerConnection?: (configuration: RTCConfiguration) => RTCPeerConnection;
+  createPeerConnection?: () => RTCPeerConnection;
   randomUUID?: () => string;
   now?: () => number;
 }
@@ -280,12 +278,9 @@ export class ExternalSIPClient {
   private readonly audio: AudioGraph | null;
   private readonly camera: CameraController | null;
   private readonly unsubscribeCamera: (() => void) | null;
-  private readonly createPeerConnection: (
-    configuration: RTCConfiguration,
-  ) => RTCPeerConnection;
+  private readonly createPeerConnection: () => RTCPeerConnection;
   private readonly randomUUID: () => string;
   private readonly now: () => number;
-  private iceServers: RTCIceServer[];
   private state: ExternalSIPState = EMPTY_STATE;
   private snapshot: ExternalSIPSnapshot = EMPTY_EXTERNAL_SIP_SNAPSHOT;
   private readonly runtimes = new Map<string, CallRuntime>();
@@ -301,10 +296,8 @@ export class ExternalSIPClient {
     this.transport = options.transport;
     this.audio = options.audio ?? null;
     this.camera = options.camera ?? null;
-    this.iceServers = [...(options.iceServers ?? [])];
     this.createPeerConnection =
-      options.createPeerConnection ??
-      ((configuration) => new RTCPeerConnection(configuration));
+      options.createPeerConnection ?? (() => new RTCPeerConnection());
     this.randomUUID = options.randomUUID ?? (() => crypto.randomUUID());
     this.now = options.now ?? (() => Date.now());
     this.unsubscribeCamera =
@@ -335,11 +328,6 @@ export class ExternalSIPClient {
       });
     }
     if (changed) this.publish();
-  }
-
-  setICEServers(iceServers: RTCIceServer[]): void {
-    // Existing calls retain the configuration with which they were created.
-    this.iceServers = [...iceServers];
   }
 
   getSnapshot(): ExternalSIPSnapshot {
@@ -453,7 +441,9 @@ export class ExternalSIPClient {
   private createRuntime(call: ExternalSIPCall): CallRuntime {
     const existing = this.runtimes.get(call.callId);
     if (existing !== undefined) return existing;
-    const pc = this.createPeerConnection({ iceServers: this.iceServers });
+    // The server's SIP answerer publishes a public UDPMux host candidate and
+    // learns this browser's prflx address; no ICE server configuration is used.
+    const pc = this.createPeerConnection();
     const audioTransceiver = pc.addTransceiver("audio", {
       direction: "sendrecv",
     });
@@ -1011,8 +1001,6 @@ export class ExternalSIPClient {
   }
 }
 
-const NO_ICE_SERVERS: RTCIceServer[] = [];
-
 export interface UseExternalSIPResult extends ExternalSIPSnapshot {
   dial: (input: ExternalSIPDialInput) => Promise<string | null>;
   accept: (callId: string) => Promise<void>;
@@ -1028,19 +1016,11 @@ export function useExternalSIP(
   camera: CameraController | null = null,
 ): UseExternalSIPResult {
   const proxy: SSProxy | null = useSSProxy();
-  const iceQuery = useICEServers();
-  const iceServers = iceQuery.data ?? NO_ICE_SERVERS;
-  const iceServersRef = useRef(iceServers);
   const clientRef = useRef<ExternalSIPClient | null>(null);
   const [snapshotState, setSnapshotState] = useState<{
     proxy: SSProxy | null;
     value: ExternalSIPSnapshot;
   }>({ proxy: null, value: EMPTY_EXTERNAL_SIP_SNAPSHOT });
-
-  useEffect(() => {
-    iceServersRef.current = iceServers;
-    clientRef.current?.setICEServers(iceServers);
-  }, [iceServers]);
 
   useEffect(() => {
     if (proxy === null) {
@@ -1051,7 +1031,6 @@ export function useExternalSIP(
       transport: proxy,
       audio,
       camera,
-      iceServers: iceServersRef.current,
     });
     clientRef.current = client;
     const unsubscribe = client.subscribe((value) =>

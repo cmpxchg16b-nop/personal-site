@@ -98,14 +98,15 @@ func (h *echoHandler) HandleCalling(_ context.Context, sip *msg_handler.SipMessa
 
 That's the entire call policy. Notably it predates the media API: when the interface was first cut (session 23), `Accept`/`OnTrack` were shaped on `PeerConnection.AddTrack`/`OnTrack` _by user directive_ but inert (`ErrMediaUnsupported`) — the echo bot never needed them, and they only became real in session 24 when the music bot required them. On the browser side, the 603 folds into the caller's phone-session state as `rejected` (precedence maximum), the ring stops, and the log entry shows declined — no media was ever offered, so no renegotiation ever happens.
 
-## 5. Hosting: a machine client of the server itself
+## 5. Hosting: independent processes and machine clients
 
-Both bots are hosted by the server binary as **ordinary authenticated clients** (`cmd/server/main.go`):
+The echo and music bots share `HeadlessRTCClient` and the same server binary,
+but run as **separate processes** through `bot echo` and `bot music` (`cmd/server/bot.go`):
 
-- Configuration: `<echoBot/>` / `<musicBot/>` elements in `serverConfig.xml` (`BotClientXML`: url, jwt, channelId, subscriberId, visible, nested iceServer elements, timing knobs). Present + url + jwt → wired. `visible` defaults to true; false hides the bot from public channel member listings but leaves direct signalling available.
-- Identity: a **static session JWT** issued offline with the `sign` subcommand (e.g. `--sub bot:echo --username "Echo Bot"`). The bot never inspects the token — the SS endpoint validates it and stamps the token's subject/session onto its events and the username claim as display name. A bad token simply surfaces as logged 401s in the reconnect loop. (Known open item from sessions 18–20: the config-file JWT is never refreshed.)
-- `startBotClient` (shared by both bots since session 24) builds the `HeadlessRTCClient`, calls `wire(client)` — `echobot.New` self-registers the `dcmsg`/`dcbin` handlers at construction and "needs no further driving" — then runs the **reconnect loop**: a fresh channel pair per attempt, `transport.Run` (WebSocket, `Authorization: Bearer`) against `client.Run`; when either ends, log and retry after `reconnectInterval` (default 5 s). The loop also absorbs the startup race where the bot's first dial can beat `ListenAndServe`.
-- Zero or more nested `<iceServer/>` elements provide complete RTCIceServer-shaped entries (URLs plus optional password credentials) to every bot PeerConnection; `allowedOrigin` on these children is ignored. No ICE configuration means host candidates only.
+- Each command reads its own `<serverConfig>` document containing only its `<echoBot/>` or `<musicBot/>` element (`BotClientXML`: url, jwt, channelId, subscriberId, visible, timing knobs). `serve` never starts bots. `visible` defaults to true; false hides public listings without blocking direct signalling.
+- Identity remains a **static session JWT** issued offline with `sign` (e.g. `--sub bot:echo --username "Echo Bot"`). The SS endpoint validates it and stamps its subject/session and username onto the registration. A bad token surfaces as logged 401s in the reconnect loop; the config-file JWT is never refreshed.
+- `startBotClient` builds the `HeadlessRTCClient`, attaches the bot, then runs the reconnect loop: a fresh channel pair per attempt, `transport.Run` against `client.Run`, with retry after `reconnectInterval` (default 5 s). The loop absorbs a first dial that loses to the site's listener.
+- Every bot process owns a fixed dual-stack UDPMux configured by `--webrtc-udp-mux-listen-address` and repeated `--webrtc-public-ip`. All PeerConnections use empty ICE configuration; public addresses become host candidates, and inbound connectivity checks discover the remote prflx address. There is no coturn or `<iceServer/>` configuration.
 
 ## 6. Echo bot vs. music bot — the two policies compared
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"personal-site/pkg/models/ss"
+	"personal-site/pkg/rtc"
 
 	"github.com/emiago/diago"
 	"github.com/emiago/diago/media"
@@ -398,7 +399,7 @@ func newServiceForTest(t *testing.T, bridge *serviceFakeBridge, options ...Servi
 	service.newOutboundMedia = func(net.IP, sdpModel, bool) (*media.MediaSession, error) {
 		return &media.MediaSession{}, nil
 	}
-	service.newBrowser = func(webrtc.SessionDescription, negotiatedSelection, []string, func(webrtc.ICECandidateInit), func(*webrtc.TrackRemote)) (browserMediaHandle, error) {
+	service.newBrowser = func(webrtc.SessionDescription, negotiatedSelection, *rtc.UDPMux, func(webrtc.ICECandidateInit), func(*webrtc.TrackRemote)) (browserMediaHandle, error) {
 		return browser, nil
 	}
 	service.newInboundMedia = func(inboundDialog, net.IP, negotiatedSelection) (*media.MediaSession, *media.RTPSession, error) {
@@ -645,7 +646,7 @@ func TestServiceOutboundPost200CancelAcksThenByes(t *testing.T) {
 	}
 	browserStarted := make(chan struct{})
 	browserRelease := make(chan struct{})
-	service.newBrowser = func(webrtc.SessionDescription, negotiatedSelection, []string, func(webrtc.ICECandidateInit), func(*webrtc.TrackRemote)) (browserMediaHandle, error) {
+	service.newBrowser = func(webrtc.SessionDescription, negotiatedSelection, *rtc.UDPMux, func(webrtc.ICECandidateInit), func(*webrtc.TrackRemote)) (browserMediaHandle, error) {
 		close(browserStarted)
 		<-browserRelease
 		return browser, nil
@@ -958,7 +959,7 @@ func TestServiceInboundMediaFailureBeforeAnswerUses488(t *testing.T) {
 					return nil, nil, errors.New("SIP media setup failed")
 				}
 			} else {
-				service.newBrowser = func(webrtc.SessionDescription, negotiatedSelection, []string, func(webrtc.ICECandidateInit), func(*webrtc.TrackRemote)) (browserMediaHandle, error) {
+				service.newBrowser = func(webrtc.SessionDescription, negotiatedSelection, *rtc.UDPMux, func(webrtc.ICECandidateInit), func(*webrtc.TrackRemote)) (browserMediaHandle, error) {
 					return nil, errors.New("browser media setup failed")
 				}
 			}
@@ -1266,7 +1267,7 @@ func TestServiceOutboundInviteOverRealUDPAuthenticatesAcksAndByes(t *testing.T) 
 	service.SetBridge(bridge)
 	browser := newServiceFakeBrowser()
 	relay := &serviceFakeRelay{}
-	service.newBrowser = func(webrtc.SessionDescription, negotiatedSelection, []string, func(webrtc.ICECandidateInit), func(*webrtc.TrackRemote)) (browserMediaHandle, error) {
+	service.newBrowser = func(webrtc.SessionDescription, negotiatedSelection, *rtc.UDPMux, func(webrtc.ICECandidateInit), func(*webrtc.TrackRemote)) (browserMediaHandle, error) {
 		return browser, nil
 	}
 	service.newRelay = func(sipDialog, browserMediaHandle, negotiatedSelection) (mediaRelayHandle, error) {

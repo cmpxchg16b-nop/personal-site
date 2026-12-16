@@ -75,21 +75,14 @@ func TestDefaultPeerConnectionFactoryAnsweringRole(t *testing.T) {
 	}
 }
 
-func TestDefaultPeerConnectionFactoryUsesCompleteICEServers(t *testing.T) {
-	servers := []webrtc.ICEServer{
-		{URLs: []string{"stun:stun.example"}},
-		{URLs: []string{"turn:turn.example?transport=udp"}, Username: "u", Credential: "p"},
-	}
-	pc, err := defaultPeerConnectionFactory(servers)(false)
+func TestDefaultPeerConnectionFactoryUsesEmptyICE(t *testing.T) {
+	pc, err := defaultPeerConnectionFactory(nil)(false)
 	if err != nil {
 		t.Fatalf("defaultPeerConnectionFactory: %v", err)
 	}
 	t.Cleanup(func() { _ = pc.Close() })
-	got := pc.GetConfiguration().ICEServers
-	if len(got) != 2 || !slices.Equal(got[0].URLs, servers[0].URLs) ||
-		!slices.Equal(got[1].URLs, servers[1].URLs) ||
-		got[1].Username != "u" || got[1].Credential != "p" {
-		t.Fatalf("PeerConnection ICE servers = %#v, want %#v", got, servers)
+	if got := pc.GetConfiguration().ICEServers; len(got) != 0 {
+		t.Fatalf("PeerConnection ICE servers = %#v, want none", got)
 	}
 }
 
