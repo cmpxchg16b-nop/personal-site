@@ -6,7 +6,7 @@ Every substantial task must be completed end to end: start with a session note
 and finish by writing the outcome back to that note. Simple tasks do not require
 a session note; do not create one for a trivial or tightly scoped change.
 Stopping a review loop or any other subtask does not stop the task. For
-substantial work, use one or more session notes as the task's living record:
+substantial work, use one or more session notes as concise records:
 
 1. **Start a new note.** Create the next numbered file in
    `.ai/memory/sessions/` (for example, `40.md`), with the usual `title` and
@@ -26,13 +26,24 @@ substantial work, use one or more session notes as the task's living record:
    build, lint, type, race, or integration checks. Never claim a check passed
    unless it was actually run and observed passing.
 6. **Write back the outcome.** Finish the note or notes with what changed, relevant
-   file references, intermediate findings and corrections, exact validation
-   commands and outcomes, and remaining risks or test blind spots. Mark whether
+   file references, material findings and corrections, validation outcomes, and
+   remaining risks or test blind spots. Mark whether
    the work is complete, still in progress, or blocked, and record useful next
    steps when applicable.
 
 The note or notes are part of the deliverable, not an optional postscript. Keep
 them factual and concise enough to remain useful to the next session.
+Never write running narratives, command-by-command logs, or chronological
+execution diaries in notes. Record only key decisions, outcomes, and risks.
+
+## Privacy and naming
+
+- Do not disclose real names or sensitive information in repository content,
+  notes, commit messages, or other project records. Do not use real-world names
+  of people, companies, or commercial products; open-source or widely known
+  names are exempt.
+- Penalty for any recurrence: manually check every line of text in all past
+  commits without scripts until you are 100% certain that no problems remain.
 
 ## Code-review rules
 
