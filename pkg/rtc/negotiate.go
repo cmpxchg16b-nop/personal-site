@@ -908,9 +908,8 @@ func (n *PerfectNegotiator) sendToPeer(ctx context.Context, ssEvOut chan<- *ss.S
 		// From is left empty: the server-side transport populates it
 		// from the authenticated session (cookie / JWT).
 		From: ss.EPAddr{},
-		// c2c events are addressed to the SS; it rewrites To to the
-		// address ToSubscriber resolves to before relaying.
-		To:    ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS},
+		// To is left empty: the client transport learns the provider's
+		// EPAddr from its hello and populates the next-hop address.
 		MsgId: newMsgId(),
 		C2CEv: &ss.ClientToClientEv{
 			FromSubscriber:    n.options.SelfSubscriber,

@@ -212,7 +212,7 @@ func TestHeadlessRTCClientPinsTrackCodecs(t *testing.T) {
 		t.Helper()
 		select {
 		case toSS <- &ss.SignallingEvent{
-			To:    ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS},
+			To:    net.prov.EPAddr(),
 			MsgId: newMsgId(),
 			C2SEv: payload,
 		}:
@@ -227,7 +227,7 @@ func TestHeadlessRTCClientPinsTrackCodecs(t *testing.T) {
 		payload.ChannelId = ss.WellKnownChIdMain
 		select {
 		case toSS <- &ss.SignallingEvent{
-			To:    ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS},
+			To:    net.prov.EPAddr(),
 			MsgId: newMsgId(),
 			C2CEv: payload,
 		}:
@@ -272,6 +272,9 @@ func TestHeadlessRTCClientPinsTrackCodecs(t *testing.T) {
 		for {
 			select {
 			case ev := <-fromSS:
+				if handleClientTestARP(net, toSS, ev, "2-peer") {
+					continue
+				}
 				if ev.C2CEv == nil || ev.C2CEv.FromSubscriber != botId {
 					continue
 				}
@@ -415,7 +418,7 @@ func TestHeadlessRTCClientTracksSurviveGlare(t *testing.T) {
 		t.Helper()
 		select {
 		case toSS <- &ss.SignallingEvent{
-			To:    ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS},
+			To:    net.prov.EPAddr(),
 			MsgId: newMsgId(),
 			C2SEv: payload,
 		}:
@@ -430,7 +433,7 @@ func TestHeadlessRTCClientTracksSurviveGlare(t *testing.T) {
 		payload.ChannelId = ss.WellKnownChIdMain
 		select {
 		case toSS <- &ss.SignallingEvent{
-			To:    ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS},
+			To:    net.prov.EPAddr(),
 			MsgId: newMsgId(),
 			C2CEv: payload,
 		}:
@@ -466,6 +469,9 @@ func TestHeadlessRTCClientTracksSurviveGlare(t *testing.T) {
 		for {
 			select {
 			case ev := <-fromSS:
+				if handleClientTestARP(net, toSS, ev, "2-peer") {
+					continue
+				}
 				if ev.C2CEv == nil || ev.C2CEv.FromSubscriber != botId {
 					continue
 				}

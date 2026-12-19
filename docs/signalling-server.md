@@ -21,17 +21,19 @@ exists, and all state lives in process memory.
 | Bot DC layer     | `pkg/rtc/msg_handler`              | The data-channel layer of a bot: `Server` serves `dcmsg`/`dcbin` (echo rule, transfer reassembly and acks, the call log's status amends) and distills frames into bot messages for a `BotMessageHandler`. |
 | Music bot        | `pkg/rtc/musicbot`                 | A music-purpose `BotMessageHandler`: chat CLI (`/help`, `/list-songs`, `/play`), voice calls answered with a song of the injected songbook (PCMU or opus, see `pkg/models/audiosource`), video declined.  |
 | Transport        | `pkg/api/websocket_ss`             | `WebSocketSSHandler`, an `http.Handler` bridging WebSocket connections to a provider.                                                                                                                     |
+| Switch           | `pkg/api/websocket_ss` (`switch.go`, `port.go`) | Independent generic `Port` attachments, CAM learning, unicast and ARP flooding; WS and Provider Go-channel ports share the public interface. |
 | Wiring           | `cmd/server/main.go`               | Mounts the handler at `/api/ss/ws`, backed by the in-memory provider; when the configuration document carries an `<echoBot/>` or `<musicBot/>` element, also hosts the bots as clients of the endpoint.   |
 | E2E tests        | `e2e/websocket_ss_test.go`         | Drives the real server binary over WebSocket with deliberately independent wire views.                                                                                                                    |
 
 ```mermaid
 graph TD
-    A[browser client A] <-->|WebSocket| H["WebSocketSSHandler: hub goroutine + CAM table"]
+    A[browser client A] <-->|WebSocket| H["WebSocketSSHandler: HTTP/auth/SIP + WS ports"]
     B[browser client B] <-->|WebSocket| H
     C["echo bot (cmd/server, pkg/rtc/echobot)"] <-->|WebSocket| H
     D["music bot (cmd/server, pkg/rtc/musicbot)"] <-->|WebSocket| H
-    H -->|inMsg service channel| P["SimpleOnMemorySSProvider: single Run goroutine owns all state"]
-    P -->|outMsg| H
+    H <-->|WS Port + normalized input| S["Switch: generic Ports + CAM"]
+    S -->|ChannelPort inMsg| P["SimpleOnMemorySSProvider: single Run goroutine owns all state"]
+    P -->|ChannelPort outMsg| S
 ```
 
 ## Wire protocol
@@ -42,17 +44,22 @@ Every message is a single envelope, `SignallingEvent`:
   `userSessionId`, or `serviceId`. A client may leave `from` empty — and
   anything it does send is discarded: the server handler overrides `from`
   with the request's session identity (see _Identity_).
+- **Immutability** — Go components deep-copy an event and every nested mutable
+  field before identity normalization, address stamping, registration, or relay
+  rewriting. Switch forwarding and WS JSON writers treat events as read-only.
 - **`msgId`** — generated uniquely, statelessly, independently per message.
 - **`inReplyTo`** — correlates a reply with the message it answers.
-- **One payload slot**: `c2SEv` (client → SS), `s2CEv` (SS → client), or
-  `c2CEv` (client ↔ client, relayed).
+- **One payload slot**: `c2SEv` (client → SS), `s2CEv` (SS → client),
+  `c2CEv` (client ↔ client, relayed), or `broadcast` (currently ARP).
 
 All identifier types (`UserId`, `UserSessionId`, `ServiceId`,
 `SubscriberId`, `ChannelId`, `MsgId`) are opaque strings: implementations
-must not guess or assume their formation. Two well-known ids exist: the SS
-service itself (`253dc952-a55b-4d01-a885-c5e240e95fdb`) and the main
-channel (`f887f5b0-7b78-4ceb-a051-f42879f9d98e`), the only channel an
-implementation must provide.
+must not guess or assume their formation. Well-known ids include the default
+main SS service (`253dc952-a55b-4d01-a885-c5e240e95fdb`), the external SIP
+service (`6ad2a70f-61e6-4b0b-85a0-e028f8f0a65b`), and the main channel
+(`f887f5b0-7b78-4ceb-a051-f42879f9d98e`), the only channel an implementation
+must provide. The main SS id is only the Provider constructor's default; a
+Provider instance may be constructed with a different `EPAddr`.
 
 ### Client → SS (`c2SEv`)
 
@@ -134,7 +141,7 @@ validate it before registration and then discard c2c/s2c events whose complete
 localStorage value; that value is only a pre-dial hint, and every valid hello
 atomically replaces it. A 401 or explicit logout clears it.
 
-Every ordinary reply comes `from` the well-known SS service id, is addressed
+Every ordinary reply comes `from` the Provider's own configured `EPAddr`, is addressed
 `to` the origin's `from`, and is correlated via `inReplyTo`. Errors pair a well-defined
 `errorCode` with a descriptive `errorMsg`:
 
@@ -178,14 +185,32 @@ alone does not determine an endpoint, only `(channelId, subscriberId)` does.
 There is deliberately a single channel id — no from/to pair — because caller
 and callee are expected to be registered in the same channel.
 
-The sender addresses the event **to the SS**; the SS translates
-`(channel, subscriber)` addressing into an `EPAddr` — learned from each
-subscriber's `from` at registration — and **rewrites the envelope's `to`**
-to the resolved destination. `from` and the payload pass through
-unchanged. An unknown channel yields a `ChannelNotFound` error; an
+The sender addresses the event **to the SS**. The Provider resolves
+`(channel, subscriber)` to an `EPAddr` through its ARP cache and **rewrites the
+envelope's `to`** to the resolved destination. Registration alone does not
+populate that cache. On a miss, the Provider queues the event and emits an ARP
+request; the target endpoint's reply completes resolution and releases the
+queue. During Provider relay, `from` and the payload pass through unchanged. An
+unknown channel yields a `ChannelNotFound` error; an
 unknown subscriber in it yields `SubscriberNotFound`. Public visibility is not
 a routing rule: an invisible subscriber remains reachable by its known
 `(channelId, subscriberId)` address.
+
+### Broadcast ARP (`broadcast`)
+
+`broadcast.arp` resolves a layer-3 `(channelId,subscriberId)` to a layer-2
+`EPAddr`. Requests carry `operation:"request"`, the target `channelId` and
+`subscriberId`, and no `epAddr`. The Switch floods them to every
+current connection but never answers them. Only the endpoint holding the target
+address replies, using `operation:"reply"`, the same target fields, its own
+`epAddr`, outer `to` equal to the request's `from`, and `inReplyTo` equal to the
+request's `msgId`.
+
+Pending requests retry once per second and expire after five seconds; at most
+64 events wait per target address. Overflow and expired pending events are
+dropped without a new error code. Resolved mappings are reused for the live
+registration; a fresh incarnation or expiration removes them. The full design and layer boundaries
+are in [Signalling addressing design](signalling-addressing-design.md).
 
 `sessionDesc`/`rtcICECandidate` traffic is produced and consumed by the
 perfect negotiators on each end (`negotiate.ts` in the browser,
@@ -600,19 +625,23 @@ reconnect; changing the XML requires a process restart.
 
 ## Addressing and routing
 
-- The provider is the **only** component that understands subscriber
-  addressing; it resolves `(channel, subscriberId)` → `EPAddr`.
-- The WebSocket handler **never learns subscriber ids**. It eagerly learns the
-  authenticated `(userId,userSessionId)` pair when the upgraded connection is
-  registered with the hub, before the connection's hello is written, and also
-  retains switch-style source learning from the `from` field of inbound
-  messages (after the identity override).
-- Outbound events are routed by their `to` EPAddr to **every
+- The provider is the server-side component that routes subscriber addresses;
+  it resolves `(channel, subscriberId)` → `EPAddr` through ARP while retaining
+  all existing registration and membership rules.
+- The WebSocket handler **never learns subscriber ids**. It authenticates and
+  normalizes input, including ARP reply `epAddr`, then attaches a WS `Port` to
+  the Switch. The Switch eagerly learns the authenticated
+  `(userId,userSessionId)` pair before the connection's hello is written and
+  retains source learning from subsequent inbound `from` fields.
+- Provider ARP requests are flooded to every connection. The handler never
+  synthesizes an ARP reply; terminal replies return through the normal inbound
+  path to the Provider.
+- The Switch routes outbound events by their `to` EPAddr to **every
   connection the address was learned on** — one address can map to
   several connections (two tabs sharing a session, or a reconnect whose
   old connection has not been noticed closed yet). A disconnect purges the
   closed connection from all of its learned addresses (link-down aging).
-- A complete destination missing from the CAM is **dropped by default**.
+- A complete non-broadcast destination missing from the CAM is **dropped by default**.
   The root configuration attribute `unknownMessageFlood="true"` instead sends
   each such event to every current connection. Known destinations are never
   flooded, and empty, half-empty, and service-only destinations are always
@@ -656,8 +685,8 @@ profile queries answer `SubscriberNotFound`, relays fail, and the
 subscriber id and username are free again. The default leaves room for an
 ordinary WiFi/network switch without a membership flap; its tradeoff is
 that a genuinely departed subscriber can remain listed for that long.
-Expiration is **lazy** —
-there is no timer: the list-members operation does an all-at-once
+Registration expiration is **lazy** — there is no registration-expiry timer:
+the list-members operation does an all-at-once
 mark-and-sweep of a channel's expired entries, while every other
 operation just tests the validity of the specific subscriber before
 using it (evicting that single entry if it has expired).
@@ -668,13 +697,15 @@ Both stateful components follow the CSP pattern — no mutexes on any data
 path:
 
 - **Provider** (`SimpleOnMemorySSProvider`): the single `Run` goroutine
-  owns all state (channels → subscribers) on its own stack and is fed
-  exclusively by `inMsg`, the service channel; replies and relays go to
-  `outMsg`, which `Run` closes on return. `Shutdown` is idempotent
-  (`sync.Once`) and takes priority over buffered input. Buffered channels
-  provide natural backpressure.
-- **Handler** (`WebSocketSSHandler`): one hub goroutine owns the
-  connection set and the CAM table; each connection has a read pump
+  owns all state (channels → subscribers and pending ARP) on its own stack and
+  is fed by `inMsg` plus the ARP retry ticker; replies and relays go to `outMsg`,
+  which `Run` closes on return. `Shutdown` is idempotent (`sync.Once`) and takes
+  priority over buffered input. Buffered channels provide natural backpressure.
+- **Switch** (`Switch`): the Handler serializes calls to its synchronous Port
+  and CAM operations. The Switch owns generic attachments, unicast/flood and
+  slow-port removal; it has no HTTP, authentication, SIP or registration logic.
+- **Handler** (`WebSocketSSHandler`): one protocol-coordination goroutine owns
+  WS lifecycle and SIP delivery and serializes Switch access; each connection has a read pump
   (parse JSON, populate `from`, forward to the hub's ingress channel) and
   a write pump (drain a per-connection queue, write deadline configurable
   via `WriteTimeout`, default 10s). Connection registration is acknowledged
@@ -682,6 +713,9 @@ path:
   the already-queued endpoint hello. A full queue makes a slow consumer get dropped rather than
   stall the hub. The hub exits on context cancellation or provider
   shutdown, closing every queue, which cascades to connection closure.
+  WS connections and the Provider's bidirectional Go channel both implement the
+  independent public `Port` interface; `inMsg`/`outMsg` are the two directions
+  of that `ChannelPort`.
 
 One integration detail: `pkg/log`'s logging `responseWriter` implements
 `Hijack` explicitly, because `gorilla/websocket`'s upgrader type-asserts
@@ -727,10 +761,12 @@ ordinary authenticated sessions.
 - `pkg/models/ss` and `pkg/api/websocket_ss` carry `-race`-clean unit
   suites: registration and its error codes, profile query, c2s ping/pong
   session rules, channel-keepalive renewal and its error codes, relay
-  pass-through with `to` rewriting, member-list paging, shutdown/close
+  ARP resolution and pending release, cached relay with `to` rewriting,
+  member-list paging, shutdown/close
   semantics, handshake rejection when the session carries no identity,
   forged-`from` and forged-username overriding, unicast routing, and
-  address re-learning across reconnects. (The suite drives identity
+  address re-learning across reconnects, ARP broadcast flooding, and forged
+  ARP `epAddr` replacement. (The suite drives identity
   through test-only headers mapped onto the session middleware's context
   values, keeping the dial sites unchanged.)
 - `web/site/src/api/ss/peersessions.test.tsx` covers browser roaming,
@@ -739,7 +775,8 @@ ordinary authenticated sessions.
   `pkg/rtc/ice_restart_test.go` cover the matching ICE recovery state machines,
   restart ownership, pending offers, backoff, and cancellation.
 - `e2e/websocket_ss_test.go` exercises the real built server binary:
-  register + profile, visibility defaults/updates/filtering with direct relay,
+  ARP request/flood/reply and cached resolution, register + profile,
+  visibility defaults/updates/filtering with direct relay,
   a 3-round c2c ping/pong session (seq/ack chaining), RTC payload pass-through,
   the members list, c2s ping before
   registration, and handshake rejection without a session — all dialled

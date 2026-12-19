@@ -48,7 +48,6 @@ import { sameEndpointIdentity, type EndpointIdentity } from "./identity";
 import { PerfectNegotiator } from "./negotiate";
 import type { SSProxy } from "./proxy";
 import { useSSProxy } from "./react";
-import { WELLKNOWN_SVC_ID_SS } from "./types";
 import type {
   ChannelId,
   ChatChannel,
@@ -1312,7 +1311,7 @@ export function usePeerSessions(
       }
       return session.sendSignalling({
         from: {},
-        to: { serviceId: WELLKNOWN_SVC_ID_SS },
+        to: {},
         msgId: crypto.randomUUID(),
         c2CEv: {
           fromSubscriber: self,

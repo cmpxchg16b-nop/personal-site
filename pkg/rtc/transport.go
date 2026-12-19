@@ -138,13 +138,14 @@ func (t *WebSocketSignallingTransport) Run(ctx context.Context, ssEvIn <-chan *s
 	// server has authenticated this exact connection's endpoint. In particular,
 	// an ordinary event before hello must never turn into an unidentified,
 	// fail-open signalling stream.
-	self, err := readEndpointHello(conn)
+	hello, err := readEndpointHello(conn)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		return err
 	}
+	self := hello.endpoint
 
 	// A failed write must close the socket: otherwise this write pump exits
 	// while Run remains blocked in ReadMessage and the caller never reconnects.
@@ -174,7 +175,22 @@ func (t *WebSocketSignallingTransport) Run(ctx context.Context, ssEvIn <-chan *s
 				if !ok {
 					return
 				}
-				data, err := json.Marshal(ev)
+				if ev == nil {
+					continue
+				}
+				out := ev.DeepCopy()
+				if (out.C2SEv != nil || out.C2CEv != nil) && out.To == (ss.EPAddr{}) {
+					out.To = hello.provider
+				}
+				if out.Broadcast != nil && out.Broadcast.ARP != nil &&
+					out.Broadcast.ARP.Operation == ss.ARPOperationReply {
+					if out.To == (ss.EPAddr{}) {
+						out.To = hello.provider
+					}
+					addr := self
+					out.Broadcast.ARP.EPAddr = &addr
+				}
+				data, err := json.Marshal(out)
 				if err != nil {
 					continue
 				}
@@ -225,8 +241,13 @@ func (t *WebSocketSignallingTransport) Run(ctx context.Context, ssEvIn <-chan *s
 	}
 }
 
-func readEndpointHello(conn *websocket.Conn) (ss.EPAddr, error) {
-	var zero ss.EPAddr
+type endpointHello struct {
+	endpoint ss.EPAddr
+	provider ss.EPAddr
+}
+
+func readEndpointHello(conn *websocket.Conn) (endpointHello, error) {
+	var zero endpointHello
 	mt, data, err := conn.ReadMessage()
 	if err != nil {
 		return zero, fmt.Errorf("rtc: signalling endpoint hello read: %w", err)
@@ -241,8 +262,8 @@ func readEndpointHello(conn *websocket.Conn) (ss.EPAddr, error) {
 	if ev.S2CEv == nil || ev.S2CEv.Endpoint == nil {
 		return zero, errors.New("rtc: signalling endpoint hello: first event has no endpoint")
 	}
-	if ev.From.ServiceId != ss.WellKnownSvcIdSS {
-		return zero, fmt.Errorf("rtc: signalling endpoint hello: sender service id = %q, want %q", ev.From.ServiceId, ss.WellKnownSvcIdSS)
+	if ev.From.ServiceId == "" {
+		return zero, errors.New("rtc: signalling endpoint hello: sender has no service id")
 	}
 	if ev.MsgId == "" {
 		return zero, errors.New("rtc: signalling endpoint hello: message id is empty")
@@ -254,7 +275,7 @@ func readEndpointHello(conn *websocket.Conn) (ss.EPAddr, error) {
 	if ev.To != endpoint {
 		return zero, fmt.Errorf("rtc: signalling endpoint hello: destination %+v does not match payload %+v", ev.To, endpoint)
 	}
-	return endpoint, nil
+	return endpointHello{endpoint: endpoint, provider: ev.From}, nil
 }
 
 // writeTimeout resolves the configured WriteTimeout; a non-positive value

@@ -27,7 +27,7 @@ import {
   writeStoredIdentity,
   type EndpointIdentity,
 } from "./identity";
-import { WELLKNOWN_SVC_ID_SS, type SignallingEvent } from "./types";
+import type { EPAddr, SignallingEvent } from "./types";
 
 /**
  * The default signalling server endpoint. A path is resolved against the
@@ -41,6 +41,9 @@ export type SSProxyDisconnectReason = "reconnect" | "shutdown";
 export class SSProxy {
   /** The authoritative, immutable session endpoint from this socket's hello. */
   readonly identity: EndpointIdentity;
+
+  /** The provider endpoint learned from the same authoritative hello. */
+  private readonly provider: EPAddr;
 
   /**
    * Assignable disconnect notification, fired exactly once after teardown.
@@ -69,12 +72,13 @@ export class SSProxy {
    * been validated, taking over its close and message handlers; the proxy owns
    * the socket from here on.
    */
-  constructor(ws: WebSocket, identity: EndpointIdentity) {
+  constructor(ws: WebSocket, identity: EndpointIdentity, provider: EPAddr) {
     this.ws = ws;
     this.identity = Object.freeze({
       userId: identity.userId,
       userSessionId: identity.userSessionId,
     });
+    this.provider = Object.freeze({ ...provider });
 
     ws.onclose = () => this.destroy("reconnect");
     ws.onmessage = (m) => {
@@ -202,6 +206,12 @@ export class SSProxy {
     if (this.destroyedFlag || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error("SSProxy: the connection is not open");
     }
+    if (
+      (ev.c2SEv !== undefined || ev.c2CEv !== undefined) &&
+      isEmptyAddress(ev.to)
+    ) {
+      ev = { ...ev, to: { ...this.provider } };
+    }
     this.ws.send(JSON.stringify(ev));
   }
 
@@ -229,6 +239,13 @@ export class SSProxy {
     }
     this.ondisconnect?.(reason);
   }
+}
+
+function isEmptyAddress(address: EPAddr | null | undefined): boolean {
+  return (
+    address == null ||
+    (!address.userId && !address.userSessionId && !address.serviceId)
+  );
 }
 
 // connectWebSocket opens a WebSocket to url and resolves with it once the
@@ -265,10 +282,16 @@ function connectWebSocket(url: string | URL): Promise<WebSocket> {
 
 const ENDPOINT_HELLO_TIMEOUT_MS = 5000;
 
-// The first frame must prove the exact session bound to this socket. Ordinary
-// events are deliberately not buffered or interpreted before that proof.
-function waitForEndpointHello(ws: WebSocket): Promise<EndpointIdentity> {
-  return new Promise<EndpointIdentity>((resolve, reject) => {
+interface EndpointHello {
+  identity: EndpointIdentity;
+  provider: EPAddr;
+}
+
+// The first frame must prove the exact session bound to this socket and identify
+// its provider. Ordinary events are deliberately not buffered or interpreted
+// before that proof.
+function waitForEndpointHello(ws: WebSocket): Promise<EndpointHello> {
+  return new Promise<EndpointHello>((resolve, reject) => {
     let settled = false;
     const cleanup = () => {
       clearTimeout(timeoutId);
@@ -302,7 +325,8 @@ function waitForEndpointHello(ws: WebSocket): Promise<EndpointIdentity> {
       }
       const endpoint = ev.s2CEv?.endpoint;
       if (
-        ev.from?.serviceId !== WELLKNOWN_SVC_ID_SS ||
+        typeof ev.from?.serviceId !== "string" ||
+        ev.from.serviceId.length === 0 ||
         typeof ev.msgId !== "string" ||
         ev.msgId.length === 0 ||
         !isEndpointIdentity(ev.to) ||
@@ -315,8 +339,11 @@ function waitForEndpointHello(ws: WebSocket): Promise<EndpointIdentity> {
       settled = true;
       cleanup();
       resolve({
-        userId: endpoint.userId,
-        userSessionId: endpoint.userSessionId,
+        identity: {
+          userId: endpoint.userId,
+          userSessionId: endpoint.userSessionId,
+        },
+        provider: { ...ev.from },
       });
     };
     ws.onerror = () => fail("websocket error");
@@ -373,12 +400,12 @@ export function getSSProxy(
   readIdentityHint();
   const promise = connectWebSocket(url)
     .then(async (ws) => {
-      const identity = await waitForEndpointHello(ws);
+      const hello = await waitForEndpointHello(ws);
       // A discarded logout/401 attempt must not repopulate the cleared cache.
       if (current?.promise === promise) {
-        writeStoredIdentity(identity);
+        writeStoredIdentity(hello.identity);
       }
-      return new SSProxy(ws, identity);
+      return new SSProxy(ws, hello.identity, hello.provider);
     })
     .then(
       (proxy) => {

@@ -463,6 +463,20 @@ function c2c(
   };
 }
 
+function arpRequest(
+  requestChannelId: ChannelId = channelId,
+  subscriberId = "1000",
+): SignallingEvent {
+  return {
+    from: { serviceId: "provider" },
+    to: {},
+    msgId: crypto.randomUUID(),
+    broadcast: {
+      arp: { operation: "request", channelId: requestChannelId, subscriberId },
+    },
+  };
+}
+
 function callPayload(
   fromSubscriberId: string,
   toSubscriberId: string,
@@ -1349,6 +1363,50 @@ const faultyListings = [
 ];
 
 describe("useSignalling membership and registration outcomes", () => {
+  it("replies to a matching ARP request with the current endpoint", async () => {
+    prepareProducer({ current: "complete" });
+    await producerAtRevision(1);
+    const request = arpRequest();
+
+    proxy.receive(request);
+    await flushMicrotasks();
+
+    const replies = proxy.outgoing.filter(
+      (event) => event.broadcast?.arp?.operation === "reply",
+    );
+    expect(replies).toHaveLength(1);
+    expect(replies[0]).toEqual({
+      from: {},
+      to: request.from,
+      msgId: expect.any(String),
+      inReplyTo: request.msgId,
+      broadcast: {
+        arp: {
+          operation: "reply",
+          channelId,
+          subscriberId: "1000",
+          epAddr: proxy.identity,
+        },
+      },
+    });
+    expect(replies[0].msgId).not.toBe(request.msgId);
+  });
+
+  it("ignores ARP requests for another channel or subscriber", async () => {
+    prepareProducer({ current: "complete" });
+    await producerAtRevision(1);
+
+    proxy.receive(arpRequest("another-channel"));
+    proxy.receive(arpRequest(channelId, "1001"));
+    await flushMicrotasks();
+
+    expect(
+      proxy.outgoing.filter(
+        (event) => event.broadcast?.arp?.operation === "reply",
+      ),
+    ).toHaveLength(0);
+  });
+
   it("keeps a healthy socket open while pongs are answered every 500ms", async () => {
     prepareProducer({ current: "complete" });
     runtime.renderWithSignalling(actualUseSignalling);

@@ -936,6 +936,31 @@ func (c *HeadlessRTCClient) registerOnce(run *clientRun, id ss.SubscriberId) (as
 // reporting lost membership returns an error so the caller can reconnect and
 // register again; unrelated c2c delivery errors remain non-fatal.
 func (c *HeadlessRTCClient) handleInbound(run *clientRun, ev *ss.SignallingEvent) error {
+	if ev.Broadcast != nil && ev.Broadcast.ARP != nil {
+		arp := ev.Broadcast.ARP
+		if arp.Operation != ss.ARPOperationRequest || run.self == "" ||
+			arp.ChannelId != c.channelId || arp.SubscriberId != run.self {
+			return nil
+		}
+		// Only the endpoint holding the requested layer-3 address answers.
+		// The transport stamps this connection's EPAddr into the reply.
+		inReplyTo := ev.MsgId
+		reply := &ss.SignallingEvent{
+			To:        ev.From,
+			MsgId:     newMsgId(),
+			InReplyTo: &inReplyTo,
+			Broadcast: &ss.BroadcastEv{ARP: &ss.ARPEv{
+				Operation:    ss.ARPOperationReply,
+				ChannelId:    arp.ChannelId,
+				SubscriberId: arp.SubscriberId,
+			}},
+		}
+		select {
+		case run.out <- reply:
+		case <-run.ctx.Done():
+		}
+		return nil
+	}
 	if c2c := ev.C2CEv; c2c != nil {
 		if c2c.ChannelId != c.channelId || c2c.ToSubscriber != run.self || c2c.FromSubscriber == run.self {
 			return nil
@@ -1211,18 +1236,17 @@ func (c *HeadlessRTCClient) handleSendCallNote(run *clientRun, n sendCallNote) {
 		n.reply <- ErrNoPeerSession
 		return
 	}
-	call := *n.call
+	call := n.call.DeepCopy()
 	call.ChannelId = c.channelId
 	call.FromSubscriberId = run.self
 	call.ToSubscriberId = n.peer
 	ev := &ss.SignallingEvent{
-		To:    ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS},
 		MsgId: newMsgId(),
 		C2CEv: &ss.ClientToClientEv{
 			FromSubscriber: run.self,
 			ToSubscriber:   n.peer,
 			ChannelId:      c.channelId,
-			Call:           &call,
+			Call:           call,
 		},
 	}
 	select {
@@ -1471,17 +1495,15 @@ func (c *HeadlessRTCClient) sendKeepAlive(run *clientRun) {
 	}}, msgId)
 }
 
-// sendToSS wraps a c2s payload into the SS envelope — addressed to the
-// well-known SS service, From left empty for the server-side transport to
-// populate from the session — and queues it for sending. It reports false
-// when the run's context is done first.
+// sendToSS wraps a c2s payload into an envelope with To left empty for the
+// transport to populate from the provider's hello. From is populated by the
+// server-side transport. It reports false when the run's context is done first.
 func (c *HeadlessRTCClient) sendToSS(run *clientRun, payload *ss.ClientToSSEv) (ss.MsgId, bool) {
 	return c.sendToSSWithID(run, payload, newMsgId())
 }
 
 func (c *HeadlessRTCClient) sendToSSWithID(run *clientRun, payload *ss.ClientToSSEv, msgId ss.MsgId) (ss.MsgId, bool) {
 	ev := &ss.SignallingEvent{
-		To:    ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS},
 		MsgId: msgId,
 		C2SEv: payload,
 	}

@@ -199,7 +199,7 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 	// development the browser's origin is the frontend dev server proxying
 	// /api/* here, which the default origin check would reject.
 	ssHandler := pkgapiwebsocketss.NewWebSocketSSHandler(
-		context.Background(), pkgmodelsss.NewSimpleOnMemorySSProviderWithAging(cmd.SSAging), sm)
+		context.Background(), pkgmodelsss.NewSimpleOnMemorySSProviderWithAging(pkgmodelsss.EPAddr{}, cmd.SSAging), sm)
 	ssHandler.Upgrader.CheckOrigin = pkgapiwebsocketss.CheckOriginAllowing(allowedOrigins)
 	if serverCfg != nil {
 		ssHandler.UnknownMessageFlood = serverCfg.UnknownMessageFlood

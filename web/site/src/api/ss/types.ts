@@ -407,6 +407,14 @@ export interface SignallingEvent {
   c2SEv?: ClientToSSEv;
   s2CEv?: SSToClientEv;
   c2CEv?: ClientToClientEv;
+  broadcast?: {
+    arp?: {
+      operation: "request" | "reply";
+      channelId: ChannelId;
+      subscriberId: SubscriberId;
+      epAddr?: EPAddr;
+    };
+  };
 }
 
 // ChatUser is the chat UI's view of a user: the app-level identity (id,

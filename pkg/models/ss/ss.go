@@ -55,9 +55,10 @@ type (
 )
 
 const (
-	// WellKnownSvcIdSS is the well-known service id of the signalling
-	// server.
-	WellKnownSvcIdSS ServiceId = "253dc952-a55b-4d01-a885-c5e240e95fdb"
+	// WellKnownSvcId_MAIN_SS is the well-known service id of the main
+	// signalling server. Only the SimpleOnMemorySSProvider constructor may
+	// use it to select the provider's default address.
+	WellKnownSvcId_MAIN_SS ServiceId = "253dc952-a55b-4d01-a885-c5e240e95fdb"
 
 	// WellKnownSvcIdSIP is the well-known service id of the user SIP service.
 	WellKnownSvcIdSIP ServiceId = "6ad2a70f-61e6-4b0b-85a0-e028f8f0a65b"
@@ -354,6 +355,30 @@ type PingPongMsg struct {
 	AckSequenceNumber uint64 `json:"ackSequenceNumber"`
 }
 
+// ARPOperation identifies an address-resolution request or reply.
+type ARPOperation string
+
+const (
+	ARPOperationRequest ARPOperation = "request"
+	ARPOperationReply   ARPOperation = "reply"
+)
+
+// ARPEv resolves a layer-3 (ChannelId, SubscriberId) address to a layer-2
+// EPAddr. Requests omit EPAddr; replies carry the answering endpoint's address.
+type ARPEv struct {
+	Operation    ARPOperation `json:"operation"`
+	ChannelId    ChannelId    `json:"channelId"`
+	SubscriberId SubscriberId `json:"subscriberId"`
+	EPAddr       *EPAddr      `json:"epAddr,omitempty"`
+}
+
+// BroadcastEv is the signalling domain's broadcast payload. The WebSocket
+// handler floods requests but never answers ARP itself; only the endpoint
+// holding the target layer-3 address may reply.
+type BroadcastEv struct {
+	ARP *ARPEv `json:"arp,omitempty"`
+}
+
 // ClientToClientCallSipResponse is a final response to a call INVITE.
 // The supported pairs are 200/OK and 603/Decline.
 type ClientToClientCallSipResponse struct {
@@ -453,6 +478,8 @@ type SignallingEvent struct {
 	C2SEv *ClientToSSEv     `json:"c2SEv,omitempty"`
 	S2CEv *SSToClientEv     `json:"s2CEv,omitempty"`
 	C2CEv *ClientToClientEv `json:"c2CEv,omitempty"`
+
+	Broadcast *BroadcastEv `json:"broadcast,omitempty"`
 }
 
 // SignallingServiceProvider is a signalling server: it consumes parsed
@@ -465,6 +492,8 @@ type SignallingEvent struct {
 // close outMsg themselves. Call Run exactly once per instance.
 type SignallingServiceProvider interface {
 	Run(ctx context.Context, inMsg <-chan *SignallingEvent, outMsg chan<- *SignallingEvent)
+	// EPAddr returns the provider's own immutable layer-2 address.
+	EPAddr() EPAddr
 }
 
 // SimpleOnMemorySSProvider is an in-memory SignallingServiceProvider
@@ -486,9 +515,28 @@ type SignallingServiceProvider interface {
 // entries, while every other operation just tests the validity of the
 // specific subscriber before using it.
 type SimpleOnMemorySSProvider struct {
+	addr         EPAddr
 	aging        time.Duration
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
+}
+
+const (
+	arpRequestRetryInterval = time.Second
+	arpPendingLifetime      = 5 * time.Second
+	maxPendingARPEvents     = 64
+)
+
+type arpKey struct {
+	channelId    ChannelId
+	subscriberId SubscriberId
+}
+
+type pendingARP struct {
+	events      []*SignallingEvent
+	requestId   MsgId
+	lastRequest time.Time
+	expires     time.Time
 }
 
 // DefaultSubscriberAging is the default aging interval of a
@@ -508,20 +556,28 @@ const (
 )
 
 // NewSimpleOnMemorySSProvider constructs a SimpleOnMemorySSProvider with
-// the default subscriber aging. Call Run to start processing events.
-func NewSimpleOnMemorySSProvider() *SimpleOnMemorySSProvider {
-	return NewSimpleOnMemorySSProviderWithAging(DefaultSubscriberAging)
+// the default subscriber aging. A zero addr selects the main SS address.
+// Call Run to start processing events.
+func NewSimpleOnMemorySSProvider(addr EPAddr) *SimpleOnMemorySSProvider {
+	return NewSimpleOnMemorySSProviderWithAging(addr, DefaultSubscriberAging)
 }
 
 // NewSimpleOnMemorySSProviderWithAging constructs a
 // SimpleOnMemorySSProvider whose subscriber registrations expire after
-// aging without activity. A non-positive aging selects the default.
-func NewSimpleOnMemorySSProviderWithAging(aging time.Duration) *SimpleOnMemorySSProvider {
+// aging without activity. A non-positive aging selects the default. A zero
+// addr selects the main SS address; no other code needs the well-known id.
+func NewSimpleOnMemorySSProviderWithAging(addr EPAddr, aging time.Duration) *SimpleOnMemorySSProvider {
+	if addr == (EPAddr{}) {
+		addr = EPAddr{ServiceId: WellKnownSvcId_MAIN_SS}
+	}
 	if aging <= 0 {
 		aging = DefaultSubscriberAging
 	}
-	return &SimpleOnMemorySSProvider{aging: aging, shutdownCh: make(chan struct{})}
+	return &SimpleOnMemorySSProvider{addr: addr, aging: aging, shutdownCh: make(chan struct{})}
 }
+
+// EPAddr returns the provider's own immutable layer-2 address.
+func (p *SimpleOnMemorySSProvider) EPAddr() EPAddr { return p.addr }
 
 // Shutdown asks Run to stop. It is idempotent and safe to call before,
 // during, or after Run; events still buffered in inMsg when Shutdown
@@ -539,6 +595,9 @@ func (p *SimpleOnMemorySSProvider) Run(ctx context.Context, inMsg <-chan *Signal
 	channels := map[ChannelId]*channelState{
 		WellKnownChIdMain: newChannelState(mainChannelName, true),
 	}
+	pending := make(map[arpKey]*pendingARP)
+	arpTicker := time.NewTicker(arpRequestRetryInterval)
+	defer arpTicker.Stop()
 
 	for {
 		// Prioritize termination over pending input so Shutdown takes
@@ -555,6 +614,10 @@ func (p *SimpleOnMemorySSProvider) Run(ctx context.Context, inMsg <-chan *Signal
 			return
 		case <-p.shutdownCh:
 			return
+		case now := <-arpTicker.C:
+			if !p.maintainARP(ctx, channels, pending, now, outMsg) {
+				return
+			}
 		case ev, ok := <-inMsg:
 			if !ok {
 				return
@@ -562,8 +625,9 @@ func (p *SimpleOnMemorySSProvider) Run(ctx context.Context, inMsg <-chan *Signal
 			if ev == nil {
 				continue
 			}
+			ev = ev.DeepCopy()
 			touch(channels, ev, time.Now())
-			if !p.handle(ctx, channels, ev, outMsg) {
+			if !p.handle(ctx, channels, pending, ev, outMsg) {
 				return
 			}
 		}
@@ -572,7 +636,7 @@ func (p *SimpleOnMemorySSProvider) Run(ctx context.Context, inMsg <-chan *Signal
 
 // handle dispatches a single event and reports whether the Run loop
 // should continue (false means the provider is terminating mid-reply).
-func (p *SimpleOnMemorySSProvider) handle(ctx context.Context, channels map[ChannelId]*channelState, ev *SignallingEvent, outMsg chan<- *SignallingEvent) bool {
+func (p *SimpleOnMemorySSProvider) handle(ctx context.Context, channels map[ChannelId]*channelState, pending map[arpKey]*pendingARP, ev *SignallingEvent, outMsg chan<- *SignallingEvent) bool {
 	switch {
 	case ev == nil:
 		return true
@@ -590,8 +654,10 @@ func (p *SimpleOnMemorySSProvider) handle(ctx context.Context, channels map[Chan
 		return p.handleListChannels(ctx, channels, ev, outMsg)
 	case ev.C2SEv != nil && ev.C2SEv.ChannelProfileQuery != nil:
 		return p.handleQueryChannelProfile(ctx, channels, ev, outMsg)
+	case ev.Broadcast != nil && ev.Broadcast.ARP != nil && ev.Broadcast.ARP.Operation == ARPOperationReply:
+		return p.handleARPReply(ctx, channels, pending, ev, outMsg)
 	case ev.C2CEv != nil:
-		return p.handleRelay(ctx, channels, ev, outMsg)
+		return p.handleRelay(ctx, channels, pending, ev, outMsg)
 	default:
 		// The TypeScript prototype defines no error code for malformed
 		// events, so they are dropped silently.
@@ -604,7 +670,7 @@ func (p *SimpleOnMemorySSProvider) handleRegister(ctx context.Context, channels 
 	visible := reg.Visible == nil || *reg.Visible
 	ch, ok := channels[reg.ChannelId]
 	if !ok {
-		return p.send(ctx, outMsg, replyErr(ev, ErrorCodeChannelNotFound,
+		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeChannelNotFound,
 			"channel not found; currently only the main channel is implemented, please specify the correct channel id"))
 	}
 	now := time.Now()
@@ -615,23 +681,13 @@ func (p *SimpleOnMemorySSProvider) handleRegister(ctx context.Context, channels 
 	if reg.SubscriberId == "" {
 		reg.SubscriberId = ch.assignSubscriberId(now, p.aging)
 		if reg.SubscriberId == "" {
-			return p.send(ctx, outMsg, replyErr(ev, ErrorCodeNoSubscriberIdAvailable,
+			return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeNoSubscriberIdAvailable,
 				"no subscriber id is available in the automatic assignment range 1000-1999"))
 		}
 	}
-	// A browser page load mints a fresh subscriber id (a reload is a new
-	// incarnation); same-id refreshes cover roaming and visibility updates.
-	// Any OTHER live registration of the
-	// registrar's own (user id, user session id) tuple is therefore a
-	// previous, now-dead incarnation of the same client, and is evicted
-	// here: the incarnation change becomes immediately visible to member
-	// listings (peers rebuild their stale peer sessions for the old id at
-	// once, not after aging), and the dead registration cannot keep
-	// limping along on its successor's address-matched activity (touch).
-	// The registrar's own id is exempt, so an ordinary same-id refresh —
-	// a roaming reconnect, or a bot re-registering its configured id —
-	// keeps its registration (two tabs of one session do compete; the
-	// later load wins, matching the one-incarnation-per-page model).
+	// Registration identity is already authenticated by the WebSocket
+	// handler. Preserve the existing same-tuple refresh and incarnation
+	// replacement rules.
 	for id, sub := range ch.subscribers {
 		if id != reg.SubscriberId && sameRegistrationTuple(sub.addr, ev.From) {
 			ch.evict(id)
@@ -639,15 +695,13 @@ func (p *SimpleOnMemorySSProvider) handleRegister(ctx context.Context, channels 
 	}
 	if existing := ch.live(reg.SubscriberId, now, p.aging); existing != nil {
 		if !sameRegistrationTuple(existing.addr, ev.From) {
-			return p.send(ctx, outMsg, replyErr(ev, ErrorCodeSubscriberIdIsRegistered,
+			return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeSubscriberIdIsRegistered,
 				"subscriber id has already been registered by another (user id, user session id, channel id) tuple"))
 		}
-		// Re-registration by the same tuple is a refresh: renew
-		// lastActive, update public visibility, and update the username if changed.
 		if reg.Username != existing.username {
-			if owner, taken := ch.idsByUsername[reg.Username]; taken &&
-				ch.live(owner, now, p.aging) != nil {
-				return p.send(ctx, outMsg, replyErr(ev, ErrorCodeUsernameTaken,
+			if existingId, taken := ch.idsByUsername[reg.Username]; taken &&
+				ch.live(existingId, now, p.aging) != nil {
+				return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeUsernameTaken,
 					"the requested username has already been taken by someone else"))
 			}
 			delete(ch.idsByUsername, existing.username)
@@ -656,15 +710,15 @@ func (p *SimpleOnMemorySSProvider) handleRegister(ctx context.Context, channels 
 		}
 		existing.visible = visible
 		existing.lastActive = now
-		return p.send(ctx, outMsg, reply(ev, &SSToClientEv{RegisterResult: &RegisterResult{
+		return p.send(ctx, outMsg, p.reply(ev, &SSToClientEv{RegisterResult: &RegisterResult{
 			ChannelId:    reg.ChannelId,
 			SubscriberId: reg.SubscriberId,
 			Visible:      &visible,
 		}}))
 	}
-	if owner, taken := ch.idsByUsername[reg.Username]; taken &&
-		ch.live(owner, now, p.aging) != nil {
-		return p.send(ctx, outMsg, replyErr(ev, ErrorCodeUsernameTaken,
+	if existingId, taken := ch.idsByUsername[reg.Username]; taken &&
+		ch.live(existingId, now, p.aging) != nil {
+		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeUsernameTaken,
 			"the requested username has already been taken by someone else"))
 	}
 	ch.subscribers[reg.SubscriberId] = &subscriberState{
@@ -675,43 +729,35 @@ func (p *SimpleOnMemorySSProvider) handleRegister(ctx context.Context, channels 
 		lastActive: now,
 	}
 	ch.idsByUsername[reg.Username] = reg.SubscriberId
-	return p.send(ctx, outMsg, reply(ev, &SSToClientEv{RegisterResult: &RegisterResult{
+	return p.send(ctx, outMsg, p.reply(ev, &SSToClientEv{RegisterResult: &RegisterResult{
 		ChannelId:    reg.ChannelId,
 		SubscriberId: reg.SubscriberId,
 		Visible:      &visible,
 	}}))
 }
 
-// handleChannelKeepAlive renews the caller's membership of the channel:
-// the named subscriber's lastActive is refreshed, silently — a success
-// is answered with nothing. Only the registration's own (user id, user
-// session id) tuple may renew it: a keepalive for an unknown channel,
-// an unknown or expired subscriber, or a mismatched identity is
-// rejected (ChannelNotFound / SubscriberNotFound), so the caller learns
-// its membership is gone and can re-register.
+// handleChannelKeepAlive renews the named subscriber's membership. Only the
+// authenticated registration tuple may renew it; unknown or mismatched
+// registrations tell the caller that it must register again.
 func (p *SimpleOnMemorySSProvider) handleChannelKeepAlive(ctx context.Context, channels map[ChannelId]*channelState, ev *SignallingEvent, outMsg chan<- *SignallingEvent) bool {
 	ka := ev.C2SEv.ChannelKeepAlive
 	ch, ok := channels[ka.ChannelId]
 	if !ok {
-		return p.send(ctx, outMsg, replyErr(ev, ErrorCodeChannelNotFound, "channel not found"))
+		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeChannelNotFound, "channel not found"))
 	}
 	sub := ch.live(ka.SubscriberId, time.Now(), p.aging)
 	if sub == nil {
-		return p.send(ctx, outMsg, replyErr(ev, ErrorCodeSubscriberNotFound,
+		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeSubscriberNotFound,
 			"subscriber not found in the given channel"))
 	}
 	if !sameRegistrationTuple(sub.addr, ev.From) {
-		return p.send(ctx, outMsg, replyErr(ev, ErrorCodeSubscriberNotFound,
+		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeSubscriberNotFound,
 			"the subscriber's registration is bound to another (user id, user session id) tuple"))
 	}
 	sub.lastActive = time.Now()
 	return true
 }
 
-// sameRegistrationTuple reports whether from is the non-empty (user id,
-// user session id) identity a subscriber registered with. The channel id
-// of the tuple is equal by construction: both resolved to the same
-// channel.
 func sameRegistrationTuple(registered, from EPAddr) bool {
 	return from.UserId != "" && from.UserSessionId != "" &&
 		registered.UserId == from.UserId && registered.UserSessionId == from.UserSessionId
@@ -721,14 +767,14 @@ func (p *SimpleOnMemorySSProvider) handleQueryProfile(ctx context.Context, chann
 	query := ev.C2SEv.UserProfileQuery
 	ch, ok := channels[query.ChannelId]
 	if !ok {
-		return p.send(ctx, outMsg, replyErr(ev, ErrorCodeChannelNotFound, "channel not found"))
+		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeChannelNotFound, "channel not found"))
 	}
 	sub := ch.live(query.SubscriberId, time.Now(), p.aging)
 	if sub == nil {
-		return p.send(ctx, outMsg, replyErr(ev, ErrorCodeSubscriberNotFound,
+		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeSubscriberNotFound,
 			"subscriber not found in the given channel"))
 	}
-	return p.send(ctx, outMsg, reply(ev, &SSToClientEv{Profile: &UserProfile{
+	return p.send(ctx, outMsg, p.reply(ev, &SSToClientEv{Profile: &UserProfile{
 		SubscriberId: sub.id,
 		ChannelId:    query.ChannelId,
 		Username:     sub.username,
@@ -743,9 +789,9 @@ func (p *SimpleOnMemorySSProvider) handleQueryChannelProfile(ctx context.Context
 	query := ev.C2SEv.ChannelProfileQuery
 	ch, ok := channels[query.ChannelId]
 	if !ok {
-		return p.send(ctx, outMsg, replyErr(ev, ErrorCodeChannelNotFound, "channel not found"))
+		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeChannelNotFound, "channel not found"))
 	}
-	return p.send(ctx, outMsg, reply(ev, &SSToClientEv{ChannelProfile: &ChannelProfile{
+	return p.send(ctx, outMsg, p.reply(ev, &SSToClientEv{ChannelProfile: &ChannelProfile{
 		ChannelId:   query.ChannelId,
 		ChannelName: ch.name,
 		Visible:     ch.visible,
@@ -759,7 +805,7 @@ func (p *SimpleOnMemorySSProvider) handleQueryChannelProfile(ctx context.Context
 // the subscriber does not need to be registered first.
 func (p *SimpleOnMemorySSProvider) handlePing(ctx context.Context, ev *SignallingEvent, outMsg chan<- *SignallingEvent) bool {
 	ping := ev.C2SEv.Ping
-	return p.send(ctx, outMsg, reply(ev, &SSToClientEv{Pong: &PingPongMsg{
+	return p.send(ctx, outMsg, p.reply(ev, &SSToClientEv{Pong: &PingPongMsg{
 		PingId:            ping.PingId,
 		AckSequenceNumber: ping.SequenceNumber + 1,
 	}}))
@@ -781,7 +827,7 @@ func (p *SimpleOnMemorySSProvider) handleListChannelMembers(ctx context.Context,
 	req := ev.C2SEv.ListChannelMembers
 	ch, ok := channels[req.ChannelId]
 	if !ok {
-		return p.send(ctx, outMsg, replyErr(ev, ErrorCodeChannelNotFound, "channel not found"))
+		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeChannelNotFound, "channel not found"))
 	}
 	ch.sweep(time.Now(), p.aging)
 	members := make([]SubscriberId, 0, len(ch.subscribers))
@@ -796,7 +842,7 @@ func (p *SimpleOnMemorySSProvider) handleListChannelMembers(ctx context.Context,
 	for start := 0; ; start += channelMembersPageSize {
 		end := min(start+channelMembersPageSize, len(members))
 		hasMore := end < len(members)
-		if !p.send(ctx, outMsg, reply(ev, &SSToClientEv{ChannelMbsListResult: &SSToClientChannelMbsListResult{
+		if !p.send(ctx, outMsg, p.reply(ev, &SSToClientEv{ChannelMbsListResult: &SSToClientChannelMbsListResult{
 			ChannelId: req.ChannelId,
 			Members:   members[start:end],
 			HasMore:   hasMore,
@@ -832,7 +878,7 @@ func (p *SimpleOnMemorySSProvider) handleListChannels(ctx context.Context, chann
 	for start := 0; ; start += channelListPageSize {
 		end := min(start+channelListPageSize, len(ids))
 		hasMore := end < len(ids)
-		if !p.send(ctx, outMsg, reply(ev, &SSToClientEv{ChannelListResult: &SSToClientChannelListResult{
+		if !p.send(ctx, outMsg, p.reply(ev, &SSToClientEv{ChannelListResult: &SSToClientChannelListResult{
 			Channels: ids[start:end],
 			HasMore:  hasMore,
 		}})) {
@@ -844,32 +890,109 @@ func (p *SimpleOnMemorySSProvider) handleListChannels(ctx context.Context, chann
 	}
 }
 
-func (p *SimpleOnMemorySSProvider) handleRelay(ctx context.Context, channels map[ChannelId]*channelState, ev *SignallingEvent, outMsg chan<- *SignallingEvent) bool {
+func (p *SimpleOnMemorySSProvider) handleRelay(ctx context.Context, channels map[ChannelId]*channelState, pending map[arpKey]*pendingARP, ev *SignallingEvent, outMsg chan<- *SignallingEvent) bool {
 	c2c := ev.C2CEv
 	// Both subscribers are resolved in the event's channel: a subscriber
 	// id is only meaningful within its channel.
 	ch, ok := channels[c2c.ChannelId]
 	if !ok {
-		return p.send(ctx, outMsg, replyErr(ev, ErrorCodeChannelNotFound,
+		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeChannelNotFound,
 			"channel not found; currently only the main channel is implemented, please specify the correct channel id"))
 	}
 	now := time.Now()
 	if ch.live(c2c.FromSubscriber, now, p.aging) == nil {
-		return p.send(ctx, outMsg, replyErr(ev, ErrorCodeSubscriberNotFound,
+		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeSubscriberNotFound,
 			"from subscriber not found in the given channel"))
 	}
 	to := ch.live(c2c.ToSubscriber, now, p.aging)
 	if to == nil {
-		return p.send(ctx, outMsg, replyErr(ev, ErrorCodeSubscriberNotFound,
+		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeSubscriberNotFound,
 			"to subscriber not found in the given channel"))
 	}
-	// The SS translates (channel, subscriber) addressing into an EPAddr:
-	// rewrite the destination (addressed to the SS on the way in) to the
-	// address ToSubscriber was learned with, so transports can route the
-	// event without knowing subscriber addressing. From is left
-	// untouched; the rest of the event passes through unchanged.
-	ev.To = to.addr
+	if to.arpAddr == (EPAddr{}) {
+		key := arpKey{channelId: c2c.ChannelId, subscriberId: c2c.ToSubscriber}
+		entry := pending[key]
+		if entry == nil {
+			entry = &pendingARP{expires: now.Add(arpPendingLifetime)}
+			pending[key] = entry
+		}
+		if len(entry.events) >= maxPendingARPEvents {
+			return true
+		}
+		entry.events = append(entry.events, ev)
+		if entry.requestId != "" {
+			return true
+		}
+		return p.sendARPRequest(ctx, key, entry, now, outMsg)
+	}
+	// ARP has resolved the layer-3 destination to its layer-2 EPAddr.
+	// Rewrite only the outer destination; the switch's CAM performs the
+	// separate layer-2 → layer-1 forwarding step.
+	ev.To = to.arpAddr
 	return p.send(ctx, outMsg, ev)
+}
+
+func (p *SimpleOnMemorySSProvider) sendARPRequest(ctx context.Context, key arpKey, entry *pendingARP, now time.Time, outMsg chan<- *SignallingEvent) bool {
+	request := &SignallingEvent{
+		From:  p.addr,
+		MsgId: newMsgId(),
+		Broadcast: &BroadcastEv{ARP: &ARPEv{
+			Operation:    ARPOperationRequest,
+			ChannelId:    key.channelId,
+			SubscriberId: key.subscriberId,
+		}},
+	}
+	entry.requestId = request.MsgId
+	entry.lastRequest = now
+	return p.send(ctx, outMsg, request)
+}
+
+func (p *SimpleOnMemorySSProvider) handleARPReply(ctx context.Context, channels map[ChannelId]*channelState, pending map[arpKey]*pendingARP, ev *SignallingEvent, outMsg chan<- *SignallingEvent) bool {
+	arp := ev.Broadcast.ARP
+	key := arpKey{channelId: arp.ChannelId, subscriberId: arp.SubscriberId}
+	entry := pending[key]
+	if entry == nil || ev.InReplyTo == nil || *ev.InReplyTo != entry.requestId ||
+		arp.EPAddr == nil || *arp.EPAddr != ev.From {
+		return true
+	}
+	ch, ok := channels[key.channelId]
+	if !ok {
+		return true
+	}
+	to := ch.live(key.subscriberId, time.Now(), p.aging)
+	if to == nil || !sameRegistrationTuple(to.addr, ev.From) {
+		return true
+	}
+	to.arpAddr = *arp.EPAddr
+	to.lastActive = time.Now()
+	events := entry.events
+	delete(pending, key)
+	for _, queued := range events {
+		if !p.handleRelay(ctx, channels, pending, queued, outMsg) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *SimpleOnMemorySSProvider) maintainARP(ctx context.Context, channels map[ChannelId]*channelState, pending map[arpKey]*pendingARP, now time.Time, outMsg chan<- *SignallingEvent) bool {
+	for key, entry := range pending {
+		ch, channelOK := channels[key.channelId]
+		var to *subscriberState
+		if channelOK {
+			to = ch.live(key.subscriberId, now, p.aging)
+		}
+		if !channelOK || to == nil || !now.Before(entry.expires) {
+			delete(pending, key)
+			continue
+		}
+		if now.Sub(entry.lastRequest) >= arpRequestRetryInterval {
+			if !p.sendARPRequest(ctx, key, entry, now, outMsg) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // send emits ev on outMsg, applying backpressure. It returns false when
@@ -886,12 +1009,12 @@ func (p *SimpleOnMemorySSProvider) send(ctx context.Context, outMsg chan<- *Sign
 	}
 }
 
-// reply builds the SS's answer to ev: From the well-known SS service,
-// To the event's origin, correlated via InReplyTo.
-func reply(ev *SignallingEvent, s2c *SSToClientEv) *SignallingEvent {
+// reply builds the provider's answer to ev: From its own address, To the
+// event's origin, correlated via InReplyTo.
+func (p *SimpleOnMemorySSProvider) reply(ev *SignallingEvent, s2c *SSToClientEv) *SignallingEvent {
 	inReplyTo := ev.MsgId
 	return &SignallingEvent{
-		From:      EPAddr{ServiceId: WellKnownSvcIdSS},
+		From:      p.addr,
 		To:        ev.From,
 		MsgId:     newMsgId(),
 		InReplyTo: &inReplyTo,
@@ -899,8 +1022,8 @@ func reply(ev *SignallingEvent, s2c *SSToClientEv) *SignallingEvent {
 	}
 }
 
-func replyErr(ev *SignallingEvent, code ErrorCode, msg string) *SignallingEvent {
-	return reply(ev, &SSToClientEv{Err: &SSToClientErrEv{ErrorCode: code, ErrorMsg: msg}})
+func (p *SimpleOnMemorySSProvider) replyErr(ev *SignallingEvent, code ErrorCode, msg string) *SignallingEvent {
+	return p.reply(ev, &SSToClientEv{Err: &SSToClientErrEv{ErrorCode: code, ErrorMsg: msg}})
 }
 
 // newMsgId generates a message id uniquely, statelessly, independently.
@@ -915,8 +1038,13 @@ type subscriberState struct {
 	username string
 	visible  bool
 
-	// addr is the EPAddr the subscriber registered with, learned from
-	// the From field of the registration event.
+	// arpAddr is the learned layer-3 → layer-2 resolution. Its zero value
+	// is unresolved; registration alone does not populate it.
+	arpAddr EPAddr
+
+	// addr is the authenticated registration EPAddr supplied by the
+	// WebSocket handler. It is used only for registration rules, not as a
+	// substitute for an ARP resolution.
 	addr EPAddr
 
 	// lastActive is the last time the subscriber did anything — any

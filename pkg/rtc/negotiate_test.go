@@ -217,7 +217,7 @@ func newSSTestNet(t *testing.T, subA, subB ss.SubscriberId) *ssTestNet {
 		provOut: make(chan *ss.SignallingEvent, 16),
 	}
 
-	provider := ss.NewSimpleOnMemorySSProvider()
+	provider := ss.NewSimpleOnMemorySSProvider(ss.EPAddr{})
 	go provider.Run(ctx, net.provIn, net.provOut)
 	t.Cleanup(provider.Shutdown)
 	t.Cleanup(cancel)
@@ -225,8 +225,35 @@ func newSSTestNet(t *testing.T, subA, subB ss.SubscriberId) *ssTestNet {
 	// Provider outbound → the addressed client. Both clients exist
 	// before this goroutine starts, so the map need not be guarded.
 	byUser := map[ss.UserId]*testClient{net.a.addr.UserId: net.a, net.b.addr.UserId: net.b}
+	bySubscriber := map[ss.SubscriberId]*testClient{net.a.sub: net.a, net.b.sub: net.b}
 	go func() {
 		for ev := range net.provOut {
+			if ev.Broadcast != nil && ev.Broadcast.ARP != nil {
+				arp := ev.Broadcast.ARP
+				target := bySubscriber[arp.SubscriberId]
+				if arp.Operation != ss.ARPOperationRequest || target == nil {
+					continue
+				}
+				inReplyTo := ev.MsgId
+				addr := target.addr
+				select {
+				case net.provIn <- &ss.SignallingEvent{
+					From:      addr,
+					To:        ev.From,
+					MsgId:     newMsgId(),
+					InReplyTo: &inReplyTo,
+					Broadcast: &ss.BroadcastEv{ARP: &ss.ARPEv{
+						Operation:    ss.ARPOperationReply,
+						ChannelId:    arp.ChannelId,
+						SubscriberId: arp.SubscriberId,
+						EPAddr:       &addr,
+					}},
+				}:
+				case <-ctx.Done():
+					return
+				}
+				continue
+			}
 			c, ok := byUser[ev.To.UserId]
 			if !ok {
 				continue
@@ -244,6 +271,7 @@ func newSSTestNet(t *testing.T, subA, subB ss.SubscriberId) *ssTestNet {
 	for _, c := range []*testClient{net.a, net.b} {
 		go func(c *testClient) {
 			for ev := range c.toSS {
+				ev = ev.DeepCopy()
 				ev.From = c.addr
 				select {
 				case net.provIn <- ev:

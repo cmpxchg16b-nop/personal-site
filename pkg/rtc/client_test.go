@@ -86,6 +86,55 @@ func TestDefaultPeerConnectionFactoryUsesEmptyICE(t *testing.T) {
 	}
 }
 
+func TestHeadlessRTCClientAnswersOnlyMatchingARP(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := &HeadlessRTCClient{channelId: ss.WellKnownChIdMain}
+	out := make(chan *ss.SignallingEvent, 1)
+	run := &clientRun{ctx: ctx, self: "self", out: out}
+	provider := ss.EPAddr{ServiceId: "test-provider"}
+	request := &ss.SignallingEvent{
+		From: provider, MsgId: "arp-request",
+		Broadcast: &ss.BroadcastEv{ARP: &ss.ARPEv{
+			Operation: ss.ARPOperationRequest, ChannelId: ss.WellKnownChIdMain, SubscriberId: "self",
+		}},
+	}
+	if err := client.handleInbound(run, request); err != nil {
+		t.Fatalf("handleInbound: %v", err)
+	}
+	reply := <-out
+	if reply.To != provider || reply.InReplyTo == nil || *reply.InReplyTo != request.MsgId ||
+		reply.Broadcast == nil || reply.Broadcast.ARP == nil {
+		t.Fatalf("ARP reply = %+v", reply)
+	}
+	arp := reply.Broadcast.ARP
+	if arp.Operation != ss.ARPOperationReply || arp.ChannelId != ss.WellKnownChIdMain ||
+		arp.SubscriberId != "self" || arp.EPAddr != nil {
+		t.Fatalf("ARP reply payload = %+v; transport must stamp epAddr", arp)
+	}
+
+	for _, mutate := range []func(*ss.SignallingEvent){
+		func(ev *ss.SignallingEvent) { ev.Broadcast.ARP.SubscriberId = "other" },
+		func(ev *ss.SignallingEvent) { ev.Broadcast.ARP.ChannelId = "other-channel" },
+		func(ev *ss.SignallingEvent) { ev.Broadcast.ARP.Operation = ss.ARPOperationReply },
+	} {
+		copy := *request
+		broadcast := *request.Broadcast
+		arpCopy := *request.Broadcast.ARP
+		broadcast.ARP = &arpCopy
+		copy.Broadcast = &broadcast
+		mutate(&copy)
+		if err := client.handleInbound(run, &copy); err != nil {
+			t.Fatalf("handleInbound non-target: %v", err)
+		}
+		select {
+		case unexpected := <-out:
+			t.Fatalf("non-target ARP produced %+v", unexpected)
+		default:
+		}
+	}
+}
+
 // clientTestNet routes between any number of clients and one
 // SimpleOnMemorySSProvider, the way the real transport does: each
 // client's outbound events are stamped with its address and forwarded to
@@ -108,7 +157,7 @@ func newClientTestNet(t *testing.T, aging time.Duration) *clientTestNet {
 	ctx, cancel := context.WithCancel(context.Background())
 	net := &clientTestNet{
 		ctx:     ctx,
-		prov:    ss.NewSimpleOnMemorySSProviderWithAging(aging),
+		prov:    ss.NewSimpleOnMemorySSProviderWithAging(ss.EPAddr{}, aging),
 		provIn:  make(chan *ss.SignallingEvent, 64),
 		provOut: make(chan *ss.SignallingEvent, 64),
 		routes:  map[ss.UserId]chan *ss.SignallingEvent{},
@@ -118,6 +167,22 @@ func newClientTestNet(t *testing.T, aging time.Duration) *clientTestNet {
 	t.Cleanup(cancel)
 	go func() {
 		for ev := range net.provOut {
+			if ev.Broadcast != nil {
+				net.mu.Lock()
+				routes := make([]chan *ss.SignallingEvent, 0, len(net.routes))
+				for _, route := range net.routes {
+					routes = append(routes, route)
+				}
+				net.mu.Unlock()
+				for _, route := range routes {
+					select {
+					case route <- ev:
+					case <-ctx.Done():
+						return
+					}
+				}
+				continue
+			}
 			net.mu.Lock()
 			route := net.routes[ev.To.UserId]
 			net.mu.Unlock()
@@ -156,7 +221,15 @@ func (net *clientTestNet) connect(name string) (toSS chan<- *ss.SignallingEvent,
 				if !ok {
 					return
 				}
+				ev = ev.DeepCopy()
 				ev.From = addr // populated server-side on the real transport
+				if (ev.C2SEv != nil || ev.C2CEv != nil) && ev.To == (ss.EPAddr{}) {
+					ev.To = net.prov.EPAddr()
+				}
+				if ev.Broadcast != nil && ev.Broadcast.ARP != nil &&
+					ev.Broadcast.ARP.Operation == ss.ARPOperationReply {
+					ev.Broadcast.ARP.EPAddr = &addr
+				}
 				if ev.C2SEv != nil && ev.C2SEv.Register != nil {
 					// ...and so is the registration's username: the
 					// session's, here the client's name.
@@ -173,6 +246,33 @@ func (net *clientTestNet) connect(name string) (toSS chan<- *ss.SignallingEvent,
 		}
 	}()
 	return to, from
+}
+
+// handleClientTestARP is the raw test terminal's ARP responder. Production
+// HeadlessRTCClient instances answer themselves in handleInbound.
+func handleClientTestARP(net *clientTestNet, toSS chan<- *ss.SignallingEvent, ev *ss.SignallingEvent, self ss.SubscriberId) bool {
+	if ev.Broadcast == nil || ev.Broadcast.ARP == nil {
+		return false
+	}
+	arp := ev.Broadcast.ARP
+	if arp.Operation == ss.ARPOperationRequest && arp.ChannelId == ss.WellKnownChIdMain && arp.SubscriberId == self {
+		inReplyTo := ev.MsgId
+		reply := &ss.SignallingEvent{
+			To:        ev.From,
+			MsgId:     newMsgId(),
+			InReplyTo: &inReplyTo,
+			Broadcast: &ss.BroadcastEv{ARP: &ss.ARPEv{
+				Operation:    ss.ARPOperationReply,
+				ChannelId:    arp.ChannelId,
+				SubscriberId: arp.SubscriberId,
+			}},
+		}
+		select {
+		case toSS <- reply:
+		case <-net.ctx.Done():
+		}
+	}
+	return true
 }
 
 // startTestClient builds a HeadlessRTCClient, connects it to the net,
@@ -976,7 +1076,7 @@ func TestHeadlessRTCClientSurvivesGlare(t *testing.T) {
 		t.Helper()
 		select {
 		case toSS <- &ss.SignallingEvent{
-			To:    ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS},
+			To:    net.prov.EPAddr(),
 			MsgId: newMsgId(),
 			C2SEv: payload,
 		}:
@@ -991,7 +1091,7 @@ func TestHeadlessRTCClientSurvivesGlare(t *testing.T) {
 		payload.ChannelId = ss.WellKnownChIdMain
 		select {
 		case toSS <- &ss.SignallingEvent{
-			To:    ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS},
+			To:    net.prov.EPAddr(),
 			MsgId: newMsgId(),
 			C2CEv: payload,
 		}:
@@ -1029,6 +1129,9 @@ func TestHeadlessRTCClientSurvivesGlare(t *testing.T) {
 		for {
 			select {
 			case ev := <-fromSS:
+				if handleClientTestARP(net, toSS, ev, "2-peer") {
+					continue
+				}
 				if ev.C2CEv == nil || ev.C2CEv.FromSubscriber != botId {
 					continue
 				}

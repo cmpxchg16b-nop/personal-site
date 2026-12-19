@@ -129,9 +129,14 @@ async function openAttempt() {
   return { promise, ws };
 }
 
-async function connect(endpoint: EndpointIdentity = identity) {
+async function connect(
+  endpoint: EndpointIdentity = identity,
+  from?: EPAddr,
+) {
   const attempt = await openAttempt();
-  attempt.ws.receiveJSON(hello(endpoint));
+  attempt.ws.receiveJSON(
+    from === undefined ? hello(endpoint) : { ...hello(endpoint), from },
+  );
   const proxy = await attempt.promise;
   return { ...attempt, proxy };
 }
@@ -171,6 +176,13 @@ describe("endpoint hello", () => {
     expect(await getSSProxy()).toBe(proxy);
   });
 
+  it("accepts a custom provider with a non-empty service id", async () => {
+    const { proxy } = await connect(identity, { serviceId: "custom-provider" });
+
+    expect(proxy.identity).toEqual(identity);
+    expect(proxy.destroyed).toBe(false);
+  });
+
   it("reports close reasons and reconnects after disconnect and explicit close", async () => {
     const first = await connect();
     const firstDisconnect = vi.fn();
@@ -207,10 +219,8 @@ describe("endpoint hello", () => {
   });
 
   const invalidHellos: Array<[string, () => unknown]> = [
-    [
-      "wrong source service",
-      () => ({ ...hello(), from: { serviceId: "not-ss" } }),
-    ],
+    ["missing source service", () => ({ ...hello(), from: {} })],
+    ["empty source service", () => ({ ...hello(), from: { serviceId: "" } })],
     ["empty message id", () => ({ ...hello(), msgId: "" })],
     ["missing endpoint", () => ({ ...hello(), s2CEv: {} })],
     [
@@ -263,6 +273,63 @@ describe("endpoint hello", () => {
 
     expect(proxy.destroyed).toBe(true);
     expect(storage.values.has(SS_IDENTITY_STORAGE_KEY)).toBe(false);
+  });
+});
+
+describe("learned provider routing", () => {
+  it("fills empty c2s and c2c destinations with the hello source", async () => {
+    const provider = { serviceId: "custom-provider" };
+    const { ws, proxy } = await connect(identity, provider);
+    const writer = proxy.getWriteStream().getWriter();
+    const c2sEvent: SignallingEvent = {
+      from: {},
+      to: {},
+      msgId: "c2s",
+      c2SEv: {
+        ping: { pingId: "ping", sequenceNumber: 1, ackSequenceNumber: 0 },
+      },
+    };
+    const c2cEvent: SignallingEvent = {
+      from: {},
+      to: {},
+      msgId: "c2c",
+      c2CEv: {
+        channelId: "channel",
+        fromSubscriber: "1000",
+        toSubscriber: "1001",
+      },
+    };
+
+    await writer.write(c2sEvent);
+    await writer.write(c2cEvent);
+
+    expect(ws.sent.map((frame) => JSON.parse(frame).to)).toEqual([
+      provider,
+      provider,
+    ]);
+    expect(c2sEvent.to).toEqual({});
+    expect(c2cEvent.to).toEqual({});
+    writer.releaseLock();
+  });
+
+  it("preserves an explicit SIP destination", async () => {
+    const { ws, proxy } = await connect(identity, {
+      serviceId: "custom-provider",
+    });
+    const writer = proxy.getWriteStream().getWriter();
+    const event: SignallingEvent = {
+      from: {},
+      to: { serviceId: "explicit-sip-provider" },
+      msgId: "sip",
+      c2SEv: {
+        sipCall: { callId: "call", action: "dial", target: "destination" },
+      },
+    };
+
+    await writer.write(event);
+
+    expect(JSON.parse(ws.sent[0])).toEqual(event);
+    writer.releaseLock();
   });
 });
 

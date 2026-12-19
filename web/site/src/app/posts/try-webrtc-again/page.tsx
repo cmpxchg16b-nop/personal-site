@@ -96,12 +96,10 @@ export default function TryWebRTCAgain() {
       </P>
       <P>
         嗯，那既然有了「路由器」，「交换机」又是什么呢？刚才我们说了其实并不是严格地按照MVC的模式分工，也就是说
-        handler 其实是有参与一些工作的，SS服务类会根据 subscriber id 到 endpoint
-        addr 的对应关系，改写 SS 信令报文的 DA 字段，然后 SS
-        实现类就把这个改写了 DA 地址的 SS 信令报文送到只写 channel，然后 handler
-        从这里拿到 SS 信令报文，它就会查找自己的 CAM 表，找到 endpoint address
-        到 websocket 的 ip:addr 的对应关系，把 SS 信令报文送到正确的 websocket
-        连接。所以，这里，实际上 handler 就是那台「交换机」。
+        Handler 只负责 WebSocket 接入、身份规范化和改包，再把 WS Port 接到 Switch。
+        SS 服务类作为三层路由器，通过 ARP 把 (channelId, subscriberId) 解析为 EPAddr，
+        改写外层目的地址后经 ChannelPort 交给 Switch。Switch 查 CAM，
+        把 EPAddr 映射到一层 Port，再把报文送到正确的 WebSocket 连接。
       </P>
       <P>
         channel id 是信令系统内层地址的 prefix，与 subscriber id 组合成完整的内层地址；

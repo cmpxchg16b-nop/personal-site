@@ -1,0 +1,41 @@
+package websocket_ss
+
+import (
+	"context"
+
+	"personal-site/pkg/models/ss"
+)
+
+// Port is the signalling switch's uniform egress interface. Implementations
+// attach to the switch after their transport-specific input has been parsed
+// and normalized; Port itself performs no addressing or business processing.
+type Port interface {
+	Send(context.Context, *ss.SignallingEvent) bool
+}
+
+// ChannelPort is a full-duplex Go-channel attachment to a Provider. Tx is the
+// Switch-to-Provider (inMsg) direction; Rx is the Provider-to-Switch (outMsg)
+// direction.
+type ChannelPort struct {
+	tx chan<- *ss.SignallingEvent
+	rx <-chan *ss.SignallingEvent
+}
+
+func NewChannelPort(tx chan<- *ss.SignallingEvent, rx <-chan *ss.SignallingEvent) *ChannelPort {
+	return &ChannelPort{tx: tx, rx: rx}
+}
+
+// Receive returns the Provider-to-Switch direction for the switch read loop.
+func (p *ChannelPort) Receive() <-chan *ss.SignallingEvent { return p.rx }
+
+// Send preserves Go-channel backpressure until the switch context ends.
+func (p *ChannelPort) Send(ctx context.Context, ev *ss.SignallingEvent) bool {
+	select {
+	case p.tx <- ev:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+var _ Port = (*ChannelPort)(nil)

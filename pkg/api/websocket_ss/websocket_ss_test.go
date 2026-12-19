@@ -28,9 +28,11 @@ const (
 	testUsernameHeader      = "X-Test-Username"
 )
 
+var testProviderAddr = ss.EPAddr{ServiceId: "test-provider"}
+
 func startTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
-	return startTestServerWithProvider(t, ss.NewSimpleOnMemorySSProvider(), false)
+	return startTestServerWithProvider(t, ss.NewSimpleOnMemorySSProvider(testProviderAddr), false)
 }
 
 func startTestServerWithProvider(t *testing.T, provider ss.SignallingServiceProvider, unknownMessageFlood bool) *httptest.Server {
@@ -78,6 +80,8 @@ type injectedProvider struct {
 	emit     chan *ss.SignallingEvent
 	received chan *ss.SignallingEvent
 }
+
+func (p *injectedProvider) EPAddr() ss.EPAddr { return testProviderAddr }
 
 func (p *injectedProvider) Run(ctx context.Context, inMsg <-chan *ss.SignallingEvent, outMsg chan<- *ss.SignallingEvent) {
 	defer close(outMsg)
@@ -138,7 +142,7 @@ func readHello(t *testing.T, c *websocket.Conn, userId, sessionId string) *ss.Si
 	t.Helper()
 	hello := readEvent(t, c)
 	wantEndpoint := ss.EPAddr{UserId: ss.UserId(userId), UserSessionId: ss.UserSessionId(sessionId)}
-	if hello.From != (ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS}) {
+	if hello.From != testProviderAddr {
 		t.Fatalf("hello.From = %+v, want the SS service", hello.From)
 	}
 	if hello.To != wantEndpoint {
@@ -179,6 +183,41 @@ func readEvent(t *testing.T, c *websocket.Conn) *ss.SignallingEvent {
 		t.Fatalf("Unmarshal(%q): %v", data, err)
 	}
 	return &ev
+}
+
+// resolveARP verifies that the switch floods the request to every connection
+// without answering, then sends one target reply. An optional claimed address
+// exercises the handler's anti-spoofing overwrite.
+func resolveARP(t *testing.T, all []*websocket.Conn, target *websocket.Conn, targetAddr ss.EPAddr, claimed ...ss.EPAddr) {
+	t.Helper()
+	var request *ss.SignallingEvent
+	for _, c := range all {
+		ev := readEvent(t, c)
+		if ev.Broadcast == nil || ev.Broadcast.ARP == nil ||
+			ev.Broadcast.ARP.Operation != ss.ARPOperationRequest || ev.From != testProviderAddr {
+			t.Fatalf("broadcast = %+v, want the provider's ARP request", ev)
+		}
+		if request == nil {
+			request = ev
+		} else if ev.MsgId != request.MsgId || *ev.Broadcast.ARP != *request.Broadcast.ARP {
+			t.Fatalf("flooded ARP requests differ: %+v vs %+v", ev, request)
+		}
+	}
+	replyAddr := targetAddr
+	if len(claimed) > 0 {
+		replyAddr = claimed[0]
+	}
+	arp := *request.Broadcast.ARP
+	arp.Operation = ss.ARPOperationReply
+	arp.EPAddr = &replyAddr
+	inReplyTo := request.MsgId
+	writeEvent(t, target, &ss.SignallingEvent{
+		From:      targetAddr,
+		To:        request.From,
+		MsgId:     ss.MsgId("arp-reply-" + string(arp.SubscriberId)),
+		InReplyTo: &inReplyTo,
+		Broadcast: &ss.BroadcastEv{ARP: &arp},
+	})
 }
 
 // expectNoEvent asserts nothing arrives within a short window. Note that
@@ -261,7 +300,7 @@ func TestHelloMeansEagerCAMLearningCompleted(t *testing.T) {
 	silent := dial(t, srv, "u-silent", "s-silent", "silent")
 
 	provider.emit <- &ss.SignallingEvent{
-		From:  ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS},
+		From:  testProviderAddr,
 		To:    ss.EPAddr{UserId: "u-silent", UserSessionId: "s-silent"},
 		MsgId: "provider-to-silent",
 		S2CEv: &ss.SSToClientEv{Pong: &ss.PingPongMsg{PingId: "eager-cam"}},
@@ -296,8 +335,8 @@ func TestRegisterAckPopulatedFromHeaders(t *testing.T) {
 	if ack.To != wantTo {
 		t.Fatalf("ack.To = %+v, want %+v", ack.To, wantTo)
 	}
-	if ack.From.ServiceId != ss.WellKnownSvcIdSS {
-		t.Fatalf("ack.From.ServiceId = %q, want %q", ack.From.ServiceId, ss.WellKnownSvcIdSS)
+	if ack.From != testProviderAddr {
+		t.Fatalf("ack.From = %+v, want %+v", ack.From, testProviderAddr)
 	}
 	if ack.InReplyTo == nil || *ack.InReplyTo != "m-reg-alice" {
 		t.Fatalf("ack.InReplyTo = %v, want %q", ack.InReplyTo, "m-reg-alice")
@@ -318,7 +357,7 @@ func TestRelayUnicastNoFlood(t *testing.T) {
 			MsgId: ss.MsgId(msgId),
 			// Addressed to the SS, as the prototype prescribes; the
 			// provider rewrites To to the resolved subscriber address.
-			To: ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS},
+			To: testProviderAddr,
 			C2CEv: &ss.ClientToClientEv{
 				FromSubscriber: "alice",
 				ToSubscriber:   to,
@@ -345,6 +384,8 @@ func TestRelayUnicastNoFlood(t *testing.T) {
 	// Relay to bob: delivered to bob only, with To rewritten to bob's
 	// (user id, user session id) by the provider.
 	writeEvent(t, alice, ping("bob", "m-ping"))
+	bobAddr := ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
+	resolveARP(t, []*websocket.Conn{alice, bob, carol}, bob, bobAddr)
 	got := readEvent(t, bob)
 	if got.C2CEv == nil || got.C2CEv.Ping == nil || got.C2CEv.Ping.PingId != "p1" {
 		t.Fatalf("bob got %+v, want the relayed ping", got)
@@ -373,7 +414,7 @@ func TestForgedFromOverridden(t *testing.T) {
 	// alice sends a ping to bob carrying a forged From.
 	writeEvent(t, alice, &ss.SignallingEvent{
 		From:  ss.EPAddr{UserId: "u-mallory", UserSessionId: "s-mallory"},
-		To:    ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS},
+		To:    testProviderAddr,
 		MsgId: "m-forged",
 		C2CEv: &ss.ClientToClientEv{
 			FromSubscriber: "alice",
@@ -383,9 +424,15 @@ func TestForgedFromOverridden(t *testing.T) {
 		},
 	})
 
+	forgedAddr := ss.EPAddr{UserId: "u-mallory", UserSessionId: "s-mallory"}
+	bobAddr := ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
+	resolveARP(t, []*websocket.Conn{alice, bob}, bob, bobAddr, forgedAddr)
 	got := readEvent(t, bob)
 	if got.From.UserId != "u-alice" || got.From.UserSessionId != "s-alice" {
 		t.Fatalf("relayed From = %+v, want alice's session identity, not the forged one", got.From)
+	}
+	if got.To != bobAddr {
+		t.Fatalf("relayed To = %+v, want bob's authenticated address, not forged ARP address", got.To)
 	}
 }
 
@@ -458,18 +505,43 @@ func TestForwardKnownDeliversToAllMappedConnectionsOnly(t *testing.T) {
 	alice1 := newForwardTestConn(key)
 	alice2 := newForwardTestConn(key)
 	bob := newForwardTestConn(camKey{userId: "u-bob", sessionId: "s-bob"})
-	table := newCamTable()
-	table.learn(key, alice1)
-	table.learn(key, alice2)
-	table.learn(bob.camKey, bob)
-	conns := map[*wsConn]struct{}{alice1: {}, alice2: {}, bob: {}}
-	h := &WebSocketSSHandler{UnknownMessageFlood: true}
+	sw := NewSwitch(nil)
+	sw.UnknownMessageFlood = true
+	sw.Attach(ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId}, alice1)
+	sw.Attach(ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId}, alice2)
+	sw.Attach(ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}, bob)
 	ev := &ss.SignallingEvent{To: ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId}}
 
-	h.forward(table, conns, ev)
+	if removed := sw.Forward(context.Background(), ev); len(removed) != 0 {
+		t.Fatalf("unexpected removed ports: %v", removed)
+	}
 	requireForwardedEvent(t, alice1, ev)
 	requireForwardedEvent(t, alice2, ev)
 	requireNoForwardedEvent(t, bob)
+}
+
+func TestSwitchPortImplementations(t *testing.T) {
+	ctx := context.Background()
+	channel := make(chan *ss.SignallingEvent, 1)
+	var channelEgress Port = NewChannelPort(channel, nil)
+	if !channelEgress.Send(ctx, &ss.SignallingEvent{MsgId: "channel"}) {
+		t.Fatal("channel port rejected an available send")
+	}
+	if got := <-channel; got.MsgId != "channel" {
+		t.Fatalf("channel port delivered %+v", got)
+	}
+
+	ws := newForwardTestConn(camKey{userId: "u-alice", sessionId: "s-alice"})
+	var wsEgress Port = ws
+	if !wsEgress.Send(ctx, &ss.SignallingEvent{MsgId: "ws"}) {
+		t.Fatal("WebSocket port rejected an available send")
+	}
+	if wsEgress.Send(ctx, &ss.SignallingEvent{MsgId: "overflow"}) {
+		t.Fatal("WebSocket port accepted a send with a full queue")
+	}
+	if got := <-ws.queue; got.MsgId != "ws" {
+		t.Fatalf("WebSocket port delivered %+v", got)
+	}
 }
 
 func TestForwardUnknownMessageFlood(t *testing.T) {
@@ -483,13 +555,13 @@ func TestForwardUnknownMessageFlood(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			alice := newForwardTestConn(camKey{userId: "u-alice", sessionId: "s-alice"})
 			bob := newForwardTestConn(camKey{userId: "u-bob", sessionId: "s-bob"})
-			table := newCamTable()
-			table.learn(alice.camKey, alice)
-			conns := map[*wsConn]struct{}{alice: {}, bob: {}}
-			h := &WebSocketSSHandler{UnknownMessageFlood: tc.flood}
+			sw := NewSwitch(nil)
+			sw.UnknownMessageFlood = tc.flood
+			sw.Attach(ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}, alice)
+			sw.Attach(ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}, bob)
 			ev := &ss.SignallingEvent{To: ss.EPAddr{UserId: "u-unknown", UserSessionId: "s-unknown"}}
 
-			h.forward(table, conns, ev)
+			sw.Forward(context.Background(), ev)
 			for _, c := range []*wsConn{alice, bob} {
 				if tc.flood {
 					requireForwardedEvent(t, c, ev)
@@ -509,17 +581,16 @@ func TestForwardAlwaysDropsIncompleteDestinations(t *testing.T) {
 		{name: "empty"},
 		{name: "user only", to: ss.EPAddr{UserId: "u"}},
 		{name: "session only", to: ss.EPAddr{UserSessionId: "s"}},
-		{name: "service only", to: ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS}},
-		{name: "user and service", to: ss.EPAddr{UserId: "u", ServiceId: ss.WellKnownSvcIdSS}},
-		{name: "session and service", to: ss.EPAddr{UserSessionId: "s", ServiceId: ss.WellKnownSvcIdSS}},
+		{name: "service only", to: testProviderAddr},
+		{name: "user and service", to: ss.EPAddr{UserId: "u", ServiceId: testProviderAddr.ServiceId}},
+		{name: "session and service", to: ss.EPAddr{UserSessionId: "s", ServiceId: testProviderAddr.ServiceId}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newForwardTestConn(camKey{userId: "u-alice", sessionId: "s-alice"})
-			table := newCamTable()
-			table.learn(c.camKey, c)
-			conns := map[*wsConn]struct{}{c: {}}
-			h := &WebSocketSSHandler{UnknownMessageFlood: true}
-			h.forward(table, conns, &ss.SignallingEvent{To: tc.to})
+			sw := NewSwitch(nil)
+			sw.UnknownMessageFlood = true
+			sw.Attach(ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}, c)
+			sw.Forward(context.Background(), &ss.SignallingEvent{To: tc.to})
 			requireNoForwardedEvent(t, c)
 		})
 	}
@@ -530,46 +601,41 @@ func TestForwardKnownFailureDoesNotFallbackToFlood(t *testing.T) {
 	alice := newForwardTestConn(key)
 	alice.queue <- &ss.SignallingEvent{MsgId: "already-full"}
 	bob := newForwardTestConn(camKey{userId: "u-bob", sessionId: "s-bob"})
-	table := newCamTable()
-	table.learn(key, alice)
-	conns := map[*wsConn]struct{}{alice: {}, bob: {}}
-	h := &WebSocketSSHandler{UnknownMessageFlood: true}
+	sw := NewSwitch(nil)
+	sw.UnknownMessageFlood = true
+	sw.Attach(ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId}, alice)
+	sw.Attach(ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}, bob)
 
-	h.forward(table, conns, &ss.SignallingEvent{To: ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId}})
+	removed := sw.Forward(context.Background(), &ss.SignallingEvent{To: ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId}})
 	requireNoForwardedEvent(t, bob)
-	if _, ok := conns[alice]; ok {
+	if len(removed) != 1 || removed[0] != alice || sw.Attached(alice) {
 		t.Fatal("slow known consumer remains in the connection set")
 	}
-	if _, ok := table.byAddr[key]; ok {
+	if _, ok := sw.table.byAddr[key]; ok {
 		t.Fatal("slow known consumer remains in the CAM table")
 	}
 }
 
-func TestDropConnPurgesAllLearnedAddresses(t *testing.T) {
+func TestSwitchDetachPurgesAllLearnedAddresses(t *testing.T) {
 	key := camKey{userId: "u-alice", sessionId: "s-alice"}
 	otherKey := camKey{userId: "u-other", sessionId: "s-other"}
 	c := newForwardTestConn(key)
 	sibling := newForwardTestConn(key)
-	table := newCamTable()
-	table.learn(key, c)
-	table.learn(otherKey, c) // retain noteMessage's additional source learning
-	table.learn(key, sibling)
-	conns := map[*wsConn]struct{}{c: {}, sibling: {}}
+	sw := NewSwitch(nil)
+	sw.Attach(ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId}, c)
+	sw.Learn(c, ss.EPAddr{UserId: otherKey.userId, UserSessionId: otherKey.sessionId})
+	sw.Attach(ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId}, sibling)
 
-	dropConn(table, conns, c)
-	if _, ok := <-c.queue; ok {
-		t.Fatal("dropped connection queue remains open")
-	}
-	if _, ok := conns[c]; ok {
+	if !sw.Detach(c) {
 		t.Fatal("dropped connection remains registered")
 	}
-	if _, ok := table.byConn[c]; ok {
+	if _, ok := sw.table.byConn[c]; ok {
 		t.Fatal("dropped connection retains reverse CAM entries")
 	}
-	if _, ok := table.byAddr[otherKey]; ok {
+	if _, ok := sw.table.byAddr[otherKey]; ok {
 		t.Fatal("address learned only by the dropped connection was not purged")
 	}
-	if got := table.byAddr[key]; len(got) != 1 {
+	if got := sw.table.byAddr[key]; len(got) != 1 {
 		t.Fatalf("shared address has %d connections, want only its sibling", len(got))
 	} else if _, ok := got[sibling]; !ok {
 		t.Fatal("shared address lost its surviving sibling")

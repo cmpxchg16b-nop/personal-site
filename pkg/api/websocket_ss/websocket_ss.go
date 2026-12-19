@@ -15,18 +15,10 @@
 // with the session's username (the JWT's username claim), so a client
 // never picks its own display name — it may send the field empty.
 //
-// Like a learning switch, the handler builds the association between a
-// connection and its authenticated (user id, user session id) pair as soon
-// as the connection is registered, and retains source-address learning from
-// inbound messages. It never learns — and never needs — the association
-// between a subscriber id and a connection: the SS provider translates
-// (channel, subscriber) addressing into an EPAddr, so every outbound event
-// is routed by its To EPAddr alone. One EPAddr can map to several
-// connections — two tabs sharing one session, or a reconnect whose old
-// connection has not been noticed closed yet — so the event is delivered to
-// every connection the address was learned on. Events with a complete but
-// unknown destination are dropped unless UnknownMessageFlood is enabled;
-// incomplete destinations are always dropped.
+// The independent Switch owns CAM learning and forwarding. The handler only
+// normalizes authenticated input and attaches WS ports; neither component
+// learns subscriber registrations. The Provider resolves layer-3 subscriber
+// addresses through ARP, and the Switch maps the resulting EPAddr to ports.
 package websocket_ss
 
 import (
@@ -75,9 +67,9 @@ type SIPHandler interface {
 // connections to WebSocket and bridges them to a
 // SignallingServiceProvider.
 //
-// A single hub goroutine owns the connection set and the learned address
-// table; connection goroutines talk to it exclusively through the
-// ingress channel, so no mutex is needed anywhere.
+// A single handler goroutine coordinates SIP deliveries with port lifecycle;
+// connection goroutines talk to it exclusively through the ingress channel.
+// The independent Switch owns generic ports and the learned address table.
 type WebSocketSSHandler struct {
 	// Upgrader performs the HTTP→WebSocket upgrade. Customize it (e.g.
 	// CheckOrigin) before serving the first request.
@@ -97,13 +89,16 @@ type WebSocketSSHandler struct {
 	// dropped, and known destinations are never flooded.
 	UnknownMessageFlood bool
 
-	sm         pkgsession.SessionManager
-	sipHandler SIPHandler
-	ctx        context.Context
-	inMsg      chan *ss.SignallingEvent // events from all connections, to the provider
-	outMsg     chan *ss.SignallingEvent // events emitted by the provider
-	ingress    chan hubNote             // notes from connection goroutines to the hub
-	hubDone    chan struct{}            // closed when the hub returns
+	sm           pkgsession.SessionManager
+	sipHandler   SIPHandler
+	providerAddr ss.EPAddr
+	sw           *Switch
+	sipConns     map[*wsConn]struct{}
+	ctx          context.Context
+	inMsg        chan *ss.SignallingEvent // events from all connections, to the provider
+	outMsg       chan *ss.SignallingEvent // events emitted by the provider
+	ingress      chan hubNote             // notes from connection goroutines to the hub
+	hubDone      chan struct{}            // closed when the hub returns
 }
 
 // NewWebSocketSSHandler constructs a WebSocketSSHandler bridging to
@@ -114,14 +109,17 @@ type WebSocketSSHandler struct {
 // connections still open then are closed.
 func NewWebSocketSSHandler(ctx context.Context, provider ss.SignallingServiceProvider, sm pkgsession.SessionManager) *WebSocketSSHandler {
 	h := &WebSocketSSHandler{
-		Upgrader: websocket.Upgrader{ReadBufferSize: 4096, WriteBufferSize: 4096},
-		sm:       sm,
-		ctx:      ctx,
-		inMsg:    make(chan *ss.SignallingEvent, inMsgBufferSize),
-		outMsg:   make(chan *ss.SignallingEvent, outMsgBufferSize),
-		ingress:  make(chan hubNote, ingressBufferSize),
-		hubDone:  make(chan struct{}),
+		Upgrader:     websocket.Upgrader{ReadBufferSize: 4096, WriteBufferSize: 4096},
+		sm:           sm,
+		providerAddr: provider.EPAddr(),
+		sipConns:     make(map[*wsConn]struct{}),
+		ctx:          ctx,
+		inMsg:        make(chan *ss.SignallingEvent, inMsgBufferSize),
+		outMsg:       make(chan *ss.SignallingEvent, outMsgBufferSize),
+		ingress:      make(chan hubNote, ingressBufferSize),
+		hubDone:      make(chan struct{}),
 	}
+	h.sw = NewSwitch(NewChannelPort(h.inMsg, h.outMsg))
 	go provider.Run(ctx, h.inMsg, h.outMsg)
 	go h.hub()
 	return h
@@ -226,7 +224,7 @@ func (h *WebSocketSSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The hello is connection-local and is queued before registration can
 	// make any provider event eligible for delivery, so it is always first.
 	c.queue <- &ss.SignallingEvent{
-		From:  ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS},
+		From:  h.providerAddr,
 		To:    endpoint,
 		MsgId: ss.MsgId(uuid.NewString()),
 		S2CEv: &ss.SSToClientEv{Endpoint: &endpoint},
@@ -241,106 +239,81 @@ func (h *WebSocketSSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	go h.readPump(c, username)
 }
 
-// hub is the single goroutine owning the connection set and the learned
-// address table. It forwards ordinary inbound events to the provider, handles
-// SIP interception and delivery requests, and routes outbound events to their
-// destination connection. It returns when ctx
-// is done or the provider closes outMsg, closing every connection's
+// hub coordinates protocol-specific work with the independent Switch. The
+// Switch performs all ordinary CAM learning and forwarding; the handler keeps
+// SIP interception, delivery selection, and WebSocket cleanup here. It returns
+// when ctx is done or the provider closes outMsg, closing every connection's
 // queue (which makes the write pumps close the connections).
 func (h *WebSocketSSHandler) hub() {
 	defer close(h.hubDone)
-	table := newCamTable()
-	conns := make(map[*wsConn]struct{})
+	if h.sw == nil {
+		h.sw = NewSwitch(NewChannelPort(h.inMsg, h.outMsg))
+	}
+	if h.sipConns == nil {
+		h.sipConns = make(map[*wsConn]struct{})
+	}
 	defer func() {
-		for c := range conns {
-			h.dropConn(table, conns, c)
+		for c := range h.sipConns {
+			h.dropConn(c)
 		}
 	}()
+	providerEvents := h.sw.ProviderEvents()
 
 	for {
 		select {
 		case <-h.ctx.Done():
 			return
-		case ev, ok := <-h.outMsg:
+		case ev, ok := <-providerEvents:
 			if !ok {
 				return // the provider stopped
 			}
-			h.forward(table, conns, ev)
+			// Keep the original Handler configuration field effective while the
+			// actual policy lives on the independent Switch.
+			h.sw.UnknownMessageFlood = h.UnknownMessageFlood
+			h.cleanupRemoved(h.sw.Forward(h.ctx, ev))
 		case n := <-h.ingress:
 			switch n.kind {
 			case noteRegister:
-				conns[n.conn] = struct{}{}
-				table.learn(n.conn.camKey, n.conn)
+				h.sipConns[n.conn] = struct{}{}
+				h.sw.Attach(ss.EPAddr{UserId: n.conn.camKey.userId, UserSessionId: n.conn.camKey.sessionId}, n.conn)
 				close(n.done)
 			case noteClosed:
-				if _, ok := conns[n.conn]; ok {
-					h.dropConn(table, conns, n.conn)
+				if _, ok := h.sipConns[n.conn]; ok {
+					h.dropConn(n.conn)
 				}
 			case noteMessage:
-				if _, ok := conns[n.conn]; !ok {
+				if _, ok := h.sipConns[n.conn]; !ok {
 					continue
 				}
 				if n.ev.C2SEv != nil && (n.ev.C2SEv.SIPCall != nil || n.ev.C2SEv.SIPMessage != nil) {
 					// Intercept SIP before the ordinary provider and replace the
-					// complete source address, including any spoofed ServiceId.
+					// complete source address on a private packet copy.
+					n.ev = n.ev.DeepCopy()
 					n.ev.From = ss.EPAddr{UserId: n.conn.camKey.userId, UserSessionId: n.conn.camKey.sessionId}
-					table.learn(camKeyOf(n.ev.From), n.conn)
+					h.sw.Learn(n.conn, n.ev.From)
 					if h.sipHandler != nil {
 						h.sipHandler.HandleSIP(n.conn.camKey.userId, n.conn.deliveryID, n.ev.C2SEv.SIPCall, n.ev.C2SEv.SIPMessage)
 					}
 					continue
 				}
-				// Source address learning, switch-style: remember
-				// this connection serves the From address (one address
-				// may be served by several connections).
-				table.learn(camKeyOf(n.ev.From), n.conn)
-				select {
-				case h.inMsg <- n.ev:
-				case <-h.ctx.Done():
+				if !h.sw.Input(h.ctx, n.conn, n.ev) {
 					return
 				}
 			case noteFanoutSIP:
-				n.ack <- sipResult{deliveryIDs: h.fanoutSIP(table, conns, n.userID, n.call, n.message)}
+				n.ack <- sipResult{deliveryIDs: h.fanoutSIP(n.userID, n.call, n.message)}
 			case noteSendSIP:
-				n.ack <- sipResult{delivered: h.sendSIP(table, conns, n.deliveryID, n.call, n.message)}
+				n.ack <- sipResult{delivered: h.sendSIP(n.deliveryID, n.call, n.message)}
 			}
-		}
-	}
-}
-
-// forward routes an outbound event to every connection its complete To
-// EPAddr was learned on — one address may map to several connections (e.g.
-// two tabs sharing one session). A complete unknown destination is flooded
-// only when configured; an incomplete destination is always dropped.
-func (h *WebSocketSSHandler) forward(table *camTable, conns map[*wsConn]struct{}, ev *ss.SignallingEvent) {
-	key := camKeyOf(ev.To)
-	if key.empty() {
-		return
-	}
-	targets, known := table.byAddr[key]
-	if !known {
-		if !h.UnknownMessageFlood {
-			return
-		}
-		targets = conns
-	}
-	for c := range targets {
-		select {
-		case c.queue <- ev:
-		default:
-			// Slow consumer: drop the connection rather than stall the hub.
-			// A failed known delivery never falls back to flooding.
-			h.dropConn(table, conns, c)
 		}
 	}
 }
 
 // fanoutSIP delivers to every active socket of userID. The hub owns conns, so
 // scanning it cannot race connection registration or removal.
-func (h *WebSocketSSHandler) fanoutSIP(table *camTable, conns map[*wsConn]struct{}, userID ss.UserId, call *ss.SIPCallEvent, message *ss.SIPMessageEvent) []string {
+func (h *WebSocketSSHandler) fanoutSIP(userID ss.UserId, call *ss.SIPCallEvent, message *ss.SIPMessageEvent) []string {
 	deliveryIDs := make([]string, 0)
-	for c := range conns {
-		if c.camKey.userId == userID && h.enqueueSIP(table, conns, c, call, message) {
+	for c := range h.sipConns {
+		if c.camKey.userId == userID && h.enqueueSIP(c, call, message) {
 			deliveryIDs = append(deliveryIDs, c.deliveryID)
 		}
 	}
@@ -349,26 +322,24 @@ func (h *WebSocketSSHandler) fanoutSIP(table *camTable, conns map[*wsConn]struct
 
 // sendSIP delivers only to the exact current delivery ID, never to a newer
 // socket that happens to have the same authenticated endpoint.
-func (h *WebSocketSSHandler) sendSIP(table *camTable, conns map[*wsConn]struct{}, deliveryID string, call *ss.SIPCallEvent, message *ss.SIPMessageEvent) bool {
+func (h *WebSocketSSHandler) sendSIP(deliveryID string, call *ss.SIPCallEvent, message *ss.SIPMessageEvent) bool {
 	if deliveryID == "" {
 		return false
 	}
-	for c := range conns {
+	for c := range h.sipConns {
 		if c.deliveryID == deliveryID {
-			return h.enqueueSIP(table, conns, c, call, message)
+			return h.enqueueSIP(c, call, message)
 		}
 	}
 	return false
 }
 
-func (h *WebSocketSSHandler) enqueueSIP(table *camTable, conns map[*wsConn]struct{}, c *wsConn, call *ss.SIPCallEvent, message *ss.SIPMessageEvent) bool {
-	select {
-	case c.queue <- newSIPEvent(c.camKey, call, message):
+func (h *WebSocketSSHandler) enqueueSIP(c *wsConn, call *ss.SIPCallEvent, message *ss.SIPMessageEvent) bool {
+	if c.Send(h.ctx, newSIPEvent(c.camKey, call, message)) {
 		return true
-	default:
-		h.dropConn(table, conns, c)
-		return false
 	}
+	h.dropConn(c)
+	return false
 }
 
 func newSIPEvent(key camKey, call *ss.SIPCallEvent, message *ss.SIPMessageEvent) *ss.SignallingEvent {
@@ -391,19 +362,26 @@ func newSIPEvent(key camKey, call *ss.SIPCallEvent, message *ss.SIPMessageEvent)
 
 // dropConn removes c before notifying the SIP service, so a disconnect
 // callback can never observe that delivery as still active.
-func (h *WebSocketSSHandler) dropConn(table *camTable, conns map[*wsConn]struct{}, c *wsConn) {
-	dropConn(table, conns, c)
+func (h *WebSocketSSHandler) dropConn(c *wsConn) {
+	delete(h.sipConns, c)
+	h.sw.Detach(c)
+	close(c.queue)
 	if h.sipHandler != nil {
 		h.sipHandler.SIPDisconnected(c.deliveryID)
 	}
 }
 
-// dropConn forgets c and every address learned on it; closing its queue
-// makes the write pump close the websocket connection.
-func dropConn(table *camTable, conns map[*wsConn]struct{}, c *wsConn) {
-	delete(conns, c)
-	table.purge(c)
-	close(c.queue)
+// cleanupRemoved finishes transport and SIP cleanup after Switch has removed
+// slow ports. It runs before the next hub request, so stale SIP deliveries can
+// never observe a closed queue as active.
+func (h *WebSocketSSHandler) cleanupRemoved(ports []Port) {
+	for _, p := range ports {
+		if c, ok := p.(*wsConn); ok {
+			if _, active := h.sipConns[c]; active {
+				h.dropConn(c)
+			}
+		}
+	}
 }
 
 // note posts n to the hub, reporting false while the handler is
@@ -453,16 +431,28 @@ func (h *WebSocketSSHandler) readPump(c *wsConn, username string) {
 		if mt != websocket.TextMessage {
 			continue
 		}
-		var ev ss.SignallingEvent
-		if err := json.Unmarshal(data, &ev); err != nil {
+		var parsed ss.SignallingEvent
+		if err := json.Unmarshal(data, &parsed); err != nil {
 			continue
 		}
+		ev := parsed.DeepCopy()
 		ev.From = ss.EPAddr{UserId: c.camKey.userId, UserSessionId: c.camKey.sessionId}
+		if ev.Broadcast != nil && ev.Broadcast.ARP != nil {
+			switch ev.Broadcast.ARP.Operation {
+			case ss.ARPOperationRequest:
+				ev.Broadcast.ARP.EPAddr = nil
+			case ss.ARPOperationReply:
+				// Anti-ARP-spoofing at the authenticated layer-2 boundary:
+				// the claimed reply address is always the token's identity.
+				addr := ev.From
+				ev.Broadcast.ARP.EPAddr = &addr
+			}
+		}
 		ev.S2CEv = nil
 		if ev.C2SEv != nil && ev.C2SEv.Register != nil {
 			ev.C2SEv.Register.Username = username
 		}
-		if !h.note(hubNote{kind: noteMessage, conn: c, ev: &ev}) {
+		if !h.note(hubNote{kind: noteMessage, conn: c, ev: ev}) {
 			return
 		}
 	}
@@ -513,6 +503,21 @@ type wsConn struct {
 	deliveryID string
 }
 
+// Send implements Port. WebSocket egress is deliberately non-blocking: a full
+// per-connection queue reports failure so the switch can drop the slow port.
+func (c *wsConn) Send(_ context.Context, ev *ss.SignallingEvent) bool {
+	select {
+	case c.queue <- ev:
+		return true
+	default:
+		return false
+	}
+}
+
+var (
+	_ Port = (*wsConn)(nil)
+)
+
 type noteKind int
 
 const (
@@ -544,66 +549,6 @@ type hubNote struct {
 type sipResult struct {
 	deliveryIDs []string
 	delivered   bool
-}
-
-// camKey is the (user id, user session id) pair a connection is learned
-// under, mirroring a switch's CAM table entry.
-type camKey struct {
-	userId    ss.UserId
-	sessionId ss.UserSessionId
-}
-
-func camKeyOf(addr ss.EPAddr) camKey {
-	return camKey{userId: addr.UserId, sessionId: addr.UserSessionId}
-}
-
-func (k camKey) empty() bool { return k.userId == "" || k.sessionId == "" }
-
-// camTable holds the learned (user id, user session id) → connections
-// associations — one address can map to several connections (e.g. two
-// tabs sharing one session, or a reconnect whose old connection has not
-// been noticed closed yet) — with a reverse index for fast aging on
-// link-down. It is owned by the hub goroutine and needs no locking.
-type camTable struct {
-	byAddr map[camKey]map[*wsConn]struct{}
-	byConn map[*wsConn][]camKey
-}
-
-func newCamTable() *camTable {
-	return &camTable{
-		byAddr: make(map[camKey]map[*wsConn]struct{}),
-		byConn: make(map[*wsConn][]camKey),
-	}
-}
-
-// learn records that addr is reachable via c, keeping any connections
-// the address was already learned on.
-func (t *camTable) learn(addr camKey, c *wsConn) {
-	if addr.empty() {
-		return
-	}
-	set, ok := t.byAddr[addr]
-	if !ok {
-		set = make(map[*wsConn]struct{})
-		t.byAddr[addr] = set
-	} else if _, dup := set[c]; dup {
-		return
-	}
-	set[c] = struct{}{}
-	t.byConn[c] = append(t.byConn[c], addr)
-}
-
-// purge forgets every address learned on c.
-func (t *camTable) purge(c *wsConn) {
-	for _, addr := range t.byConn[c] {
-		if set, ok := t.byAddr[addr]; ok {
-			delete(set, c)
-			if len(set) == 0 {
-				delete(t.byAddr, addr)
-			}
-		}
-	}
-	delete(t.byConn, c)
 }
 
 var _ http.Handler = (*WebSocketSSHandler)(nil)

@@ -80,7 +80,7 @@ func newClientTestNet(t *testing.T, aging time.Duration) *clientTestNet {
 	ctx, cancel := context.WithCancel(context.Background())
 	net := &clientTestNet{
 		ctx:     ctx,
-		prov:    ss.NewSimpleOnMemorySSProviderWithAging(aging),
+		prov:    ss.NewSimpleOnMemorySSProviderWithAging(ss.EPAddr{}, aging),
 		provIn:  make(chan *ss.SignallingEvent, 64),
 		provOut: make(chan *ss.SignallingEvent, 64),
 		routes:  map[ss.UserId]chan *ss.SignallingEvent{},
@@ -90,6 +90,22 @@ func newClientTestNet(t *testing.T, aging time.Duration) *clientTestNet {
 	t.Cleanup(cancel)
 	go func() {
 		for ev := range net.provOut {
+			if ev.Broadcast != nil {
+				net.mu.Lock()
+				routes := make([]chan *ss.SignallingEvent, 0, len(net.routes))
+				for _, route := range net.routes {
+					routes = append(routes, route)
+				}
+				net.mu.Unlock()
+				for _, route := range routes {
+					select {
+					case route <- ev:
+					case <-ctx.Done():
+						return
+					}
+				}
+				continue
+			}
 			net.mu.Lock()
 			route := net.routes[ev.To.UserId]
 			net.mu.Unlock()
@@ -128,7 +144,15 @@ func (net *clientTestNet) connect(name string) (toSS chan<- *ss.SignallingEvent,
 				if !ok {
 					return
 				}
+				ev = ev.DeepCopy()
 				ev.From = addr // populated server-side on the real transport
+				if (ev.C2SEv != nil || ev.C2CEv != nil) && ev.To == (ss.EPAddr{}) {
+					ev.To = net.prov.EPAddr()
+				}
+				if ev.Broadcast != nil && ev.Broadcast.ARP != nil &&
+					ev.Broadcast.ARP.Operation == ss.ARPOperationReply {
+					ev.Broadcast.ARP.EPAddr = &addr
+				}
 				if ev.C2SEv != nil && ev.C2SEv.Register != nil {
 					// ...and so is the registration's username: the
 					// session's, here the client's name.

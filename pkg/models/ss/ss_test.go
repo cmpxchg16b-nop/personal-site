@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"testing"
@@ -19,6 +20,8 @@ type harness struct {
 	out chan *SignallingEvent
 }
 
+var testProviderAddr = EPAddr{ServiceId: "test-provider"}
+
 func startProvider(t *testing.T) *harness {
 	t.Helper()
 	return startProviderWithAging(t, DefaultSubscriberAging)
@@ -27,7 +30,7 @@ func startProvider(t *testing.T) *harness {
 func startProviderWithAging(t *testing.T, aging time.Duration) *harness {
 	t.Helper()
 	h := &harness{
-		p:   NewSimpleOnMemorySSProviderWithAging(aging),
+		p:   NewSimpleOnMemorySSProviderWithAging(testProviderAddr, aging),
 		in:  make(chan *SignallingEvent, 8),
 		out: make(chan *SignallingEvent, 8),
 	}
@@ -59,6 +62,34 @@ func (h *harness) expectNoOut(t *testing.T) {
 		t.Fatalf("unexpected event on outMsg: %+v", ev)
 	case <-time.After(100 * time.Millisecond):
 	}
+}
+
+// recvRelayed completes ARP when the destination has not been resolved yet,
+// then returns the relayed event. Subsequent events use the learned cache.
+func (h *harness) recvRelayed(t *testing.T, target EPAddr) *SignallingEvent {
+	t.Helper()
+	ev := h.recvOut(t)
+	if ev.Broadcast == nil {
+		return ev
+	}
+	arp := ev.Broadcast.ARP
+	if arp == nil || arp.Operation != ARPOperationRequest || arp.EPAddr != nil || ev.From != testProviderAddr {
+		t.Fatalf("ARP request = %+v, want a request from the provider", ev)
+	}
+	inReplyTo := ev.MsgId
+	h.in <- &SignallingEvent{
+		From:      target,
+		To:        ev.From,
+		MsgId:     MsgId("arp-reply-" + string(arp.SubscriberId)),
+		InReplyTo: &inReplyTo,
+		Broadcast: &BroadcastEv{ARP: &ARPEv{
+			Operation:    ARPOperationReply,
+			ChannelId:    arp.ChannelId,
+			SubscriberId: arp.SubscriberId,
+			EPAddr:       &target,
+		}},
+	}
+	return h.recvOut(t)
 }
 
 // mustRegister registers sub with username on the default address
@@ -118,8 +149,8 @@ func TestRegisterAck(t *testing.T) {
 		ack.S2CEv.RegisterResult.SubscriberId != "alice" {
 		t.Fatalf("ack registerResult = %+v, want alice in the main channel", ack.S2CEv.RegisterResult)
 	}
-	if ack.From.ServiceId != WellKnownSvcIdSS {
-		t.Fatalf("ack.From.ServiceId = %q, want %q", ack.From.ServiceId, WellKnownSvcIdSS)
+	if ack.From != testProviderAddr {
+		t.Fatalf("ack.From = %+v, want %+v", ack.From, testProviderAddr)
 	}
 	if ack.To != ev.From {
 		t.Fatalf("ack.To = %+v, want %+v", ack.To, ev.From)
@@ -464,16 +495,86 @@ func TestRelayPassesC2CThrough(t *testing.T) {
 		}()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			before := tc.ev.DeepCopy()
 			h.in <- tc.ev
-			got := h.recvOut(t)
-			if got != tc.ev {
-				t.Fatalf("relayed event = %+v, want the same event passed through", got)
-			}
+			got := h.recvRelayed(t, EPAddr{UserId: "u-bob", UserSessionId: "s-bob"})
 			wantTo := EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
-			if got.To != wantTo {
-				t.Fatalf("relayed event To = %+v, want %+v (resolved subscriber address)", got.To, wantTo)
+			want := tc.ev.DeepCopy()
+			want.To = wantTo
+			if got == tc.ev || !reflect.DeepEqual(got, want) {
+				t.Fatalf("relayed event = %+v, want an independent copy %+v", got, want)
+			}
+			if !reflect.DeepEqual(tc.ev, before) {
+				t.Fatalf("relay mutated its input: got %+v, want %+v", tc.ev, before)
 			}
 		})
+	}
+}
+
+func TestRelayWaitsForARPAndReusesResolution(t *testing.T) {
+	h := startProvider(t)
+	h.mustRegister(t, "alice", "alice")
+	h.mustRegister(t, "bob", "bob")
+	alice := EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}
+	bob := EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
+	event := func(id MsgId) *SignallingEvent {
+		return &SignallingEvent{From: alice, MsgId: id, C2CEv: &ClientToClientEv{
+			ChannelId: WellKnownChIdMain, FromSubscriber: "alice", ToSubscriber: "bob",
+			Ping: &PingPongMsg{PingId: string(id), SequenceNumber: 1},
+		}}
+	}
+	first := event("first")
+	h.in <- first
+	request := h.recvOut(t)
+	if request.From != testProviderAddr || request.Broadcast == nil || request.Broadcast.ARP == nil {
+		t.Fatalf("first relay produced %+v, want ARP request", request)
+	}
+	arp := request.Broadcast.ARP
+	if arp.Operation != ARPOperationRequest || arp.ChannelId != WellKnownChIdMain ||
+		arp.SubscriberId != "bob" || arp.EPAddr != nil {
+		t.Fatalf("ARP request payload = %+v", arp)
+	}
+
+	second := event("second")
+	h.in <- second
+	h.expectNoOut(t) // the same pending resolution coalesces requests
+	inReplyTo := request.MsgId
+	h.in <- &SignallingEvent{
+		From: bob, To: request.From, MsgId: "bob-arp-reply", InReplyTo: &inReplyTo,
+		Broadcast: &BroadcastEv{ARP: &ARPEv{
+			Operation: ARPOperationReply, ChannelId: arp.ChannelId, SubscriberId: arp.SubscriberId, EPAddr: &bob,
+		}},
+	}
+	if got := h.recvOut(t); got == first || got.MsgId != first.MsgId || got.To != bob ||
+		!reflect.DeepEqual(got.C2CEv, first.C2CEv) || first.To != (EPAddr{}) {
+		t.Fatalf("first pending event = %+v, want original event addressed to bob", got)
+	}
+	if got := h.recvOut(t); got == second || got.MsgId != second.MsgId || got.To != bob ||
+		!reflect.DeepEqual(got.C2CEv, second.C2CEv) || second.To != (EPAddr{}) {
+		t.Fatalf("second pending event = %+v, want original event addressed to bob", got)
+	}
+
+	third := event("third")
+	h.in <- third
+	if got := h.recvOut(t); got == third || got.MsgId != third.MsgId || got.To != bob ||
+		!reflect.DeepEqual(got.C2CEv, third.C2CEv) || third.To != (EPAddr{}) {
+		t.Fatalf("cached relay = %+v, want direct delivery without another ARP request", got)
+	}
+}
+
+func TestARPWireJSONShape(t *testing.T) {
+	data, err := json.Marshal(&SignallingEvent{
+		From: testProviderAddr, MsgId: "arp-request",
+		Broadcast: &BroadcastEv{ARP: &ARPEv{
+			Operation: ARPOperationRequest, ChannelId: WellKnownChIdMain, SubscriberId: "bob",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	want := `{"from":{"serviceId":"test-provider"},"to":{},"msgId":"arp-request","broadcast":{"arp":{"operation":"request","channelId":"f887f5b0-7b78-4ceb-a051-f42879f9d98e","subscriberId":"bob"}}}`
+	if string(data) != want {
+		t.Fatalf("ARP wire shape = %s, want %s", data, want)
 	}
 }
 
@@ -567,7 +668,7 @@ func TestPingPongWithServer(t *testing.T) {
 	for round := 1; round <= 3; round++ {
 		ev := &SignallingEvent{
 			From:  from,
-			To:    EPAddr{ServiceId: WellKnownSvcIdSS},
+			To:    testProviderAddr,
 			MsgId: MsgId("m-c2s-ping-" + string(rune('0'+round))),
 			C2SEv: &ClientToSSEv{Ping: &PingPongMsg{PingId: "s-ping", SequenceNumber: seq}},
 		}
@@ -583,8 +684,8 @@ func TestPingPongWithServer(t *testing.T) {
 		if pong.S2CEv.Pong.PingId != "s-ping" {
 			t.Errorf("round %d: pong ping id = %q, want %q", round, pong.S2CEv.Pong.PingId, "s-ping")
 		}
-		if pong.From.ServiceId != WellKnownSvcIdSS {
-			t.Errorf("round %d: pong From.ServiceId = %q, want %q", round, pong.From.ServiceId, WellKnownSvcIdSS)
+		if pong.From != testProviderAddr {
+			t.Errorf("round %d: pong From = %+v, want %+v", round, pong.From, testProviderAddr)
 		}
 		if pong.To != from {
 			t.Errorf("round %d: pong To = %+v, want %+v", round, pong.To, from)
@@ -754,7 +855,7 @@ func TestSubscriberVisibility(t *testing.T) {
 			Ping: &PingPongMsg{PingId: "p-invisible", SequenceNumber: 1},
 		},
 	}
-	relayed := h.recvOut(t)
+	relayed := h.recvRelayed(t, EPAddr{UserId: "u-bob", UserSessionId: "s-bob"})
 	if relayed.C2CEv == nil || relayed.C2CEv.Ping == nil || relayed.To.UserId != "u-bob" || relayed.To.UserSessionId != "s-bob" {
 		t.Fatalf("relay to invisible bob = %+v, want direct delivery", relayed)
 	}
@@ -779,7 +880,7 @@ func TestSubscriberVisibility(t *testing.T) {
 }
 
 func TestChannelVisibilityFiltersPublicListings(t *testing.T) {
-	p := NewSimpleOnMemorySSProvider()
+	p := NewSimpleOnMemorySSProvider(EPAddr{})
 	now := time.Now()
 	main := newChannelState(mainChannelName, true)
 	main.subscribers["alice"] = &subscriberState{id: "alice", username: "alice", visible: true, lastActive: now}
@@ -835,7 +936,7 @@ func TestChannelVisibilityFiltersPublicListings(t *testing.T) {
 func keepAliveEventFrom(from EPAddr, sub SubscriberId, ch ChannelId, msgId string) *SignallingEvent {
 	return &SignallingEvent{
 		From:  from,
-		To:    EPAddr{ServiceId: WellKnownSvcIdSS},
+		To:    testProviderAddr,
 		MsgId: MsgId(msgId),
 		C2SEv: &ClientToSSEv{ChannelKeepAlive: &ClientToSSChannelKeepAlive{
 			ChannelId:    ch,
@@ -994,7 +1095,7 @@ func TestSubscriberAging(t *testing.T) {
 		time.Sleep(aging / 4)
 		h.in <- &SignallingEvent{
 			From:  EPAddr{UserId: "u-bob", UserSessionId: "s-bob"},
-			To:    EPAddr{ServiceId: WellKnownSvcIdSS},
+			To:    testProviderAddr,
 			MsgId: MsgId(fmt.Sprintf("m-keepalive-%d", i)),
 			C2SEv: &ClientToSSEv{Ping: &PingPongMsg{PingId: "keepalive", SequenceNumber: uint64(i)}},
 		}
@@ -1025,7 +1126,7 @@ func TestMalformedEventDropped(t *testing.T) {
 }
 
 func TestShutdownStopsRun(t *testing.T) {
-	p := NewSimpleOnMemorySSProvider()
+	p := NewSimpleOnMemorySSProvider(EPAddr{})
 	in := make(chan *SignallingEvent)
 	out := make(chan *SignallingEvent, 1)
 	done := make(chan struct{})
@@ -1047,7 +1148,7 @@ func TestShutdownStopsRun(t *testing.T) {
 }
 
 func TestClosedInMsgStopsRun(t *testing.T) {
-	p := NewSimpleOnMemorySSProvider()
+	p := NewSimpleOnMemorySSProvider(EPAddr{})
 	in := make(chan *SignallingEvent)
 	out := make(chan *SignallingEvent)
 	done := make(chan struct{})

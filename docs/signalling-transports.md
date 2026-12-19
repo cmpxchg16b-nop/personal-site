@@ -10,6 +10,7 @@ signalling; business payloads and their direct flow control are not.
 | Exchange                               | Path                                                   | Current use                                                                                                             |
 | -------------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
 | Browser ↔ signalling server            | WebSocket `/api/ss/ws`, JSON `SignallingEvent`         | Registration, roaming, member/channel discovery, keepalive, SS ping/pong                                                |
+| Provider ↔ terminals                   | `broadcast.arp` on the same WS path                    | Layer-3 `(channelId,subscriberId)` → layer-2 `EPAddr`; the Switch floods requests and never answers                      |
 | Browser ↔ browser                      | The same SS WebSocket relay, `c2CEv`                   | SDP offer/answer, Trickle ICE, ICE-restart request, SIP-subset call dialog, call-status amendments                      |
 | Browser ↔ echo/music/SIP bot           | Exactly the same WS c2c relay                          | The bot is an ordinary authenticated `HeadlessRTCClient`, not an in-process signalling shortcut                         |
 | Go UA / test UA ↔ bot or another Go UA | `WebSocketSignallingTransport` + the same SS c2c relay | Same wire types and negotiation rules as the browser                                                                    |
@@ -23,7 +24,7 @@ signalling; business payloads and their direct flow control are not.
 ## WebSocket wire protocol
 
 Every SS message is a JSON `SignallingEvent` with `from`, `to`, `msgId`,
-optional `inReplyTo`, and one of `c2SEv`, `s2CEv`, `c2CEv`.
+optional `inReplyTo`, and one of `c2SEv`, `s2CEv`, `c2CEv`, `broadcast`.
 
 The first server frame on every connection is an endpoint hello:
 `s2CEv.endpoint` and the envelope `to` both carry the authenticated
@@ -33,7 +34,16 @@ envelope's complete destination pair matches; this is mandatory when the
 server's opt-in `unknownMessageFlood` mode lets a CAM miss reach every
 connection. Browser identity is also cached in localStorage as a non-
 authoritative pre-dial hint, replaced by every valid hello and cleared on
-401/logout. Go transports learn afresh from every connection's hello.
+401/logout. Both transports also learn the Provider's own address from hello's
+`from`; ordinary outbound events with an empty `to` use that learned address.
+Go transports learn afresh from every connection's hello.
+
+ARP uses the top-level `broadcast` slot. On a layer-3 destination cache miss,
+the Provider emits `broadcast.arp {operation:"request",channelId,subscriberId}`.
+The Switch floods it without answering. Only the matching terminal replies
+with the same tuple, `operation:"reply"`, and its `epAddr`; the Provider then
+learns the mapping and releases queued c2c events. See
+[Signalling addressing design](signalling-addressing-design.md).
 
 The WebRTC/call `c2CEv` addressing fields are `channelId`, `fromSubscriber`
 and `toSubscriber`. Its payload alternatives include:
@@ -95,7 +105,8 @@ must be deployed together. Chat/file compatibility is unaffected.
 ## Implementation references
 
 - Wire types: `web/site/src/api/ss/types.ts`, `pkg/models/ss/ss.go`
-- WS endpoint/relay: `pkg/api/websocket_ss/websocket_ss.go`, `pkg/models/ss/ss.go`
+- WS endpoint/identity/SIP adaptation: `pkg/api/websocket_ss/websocket_ss.go`
+- Switch and Port/CAM relay: `pkg/api/websocket_ss/switch.go`, `pkg/api/websocket_ss/port.go`, `pkg/models/ss/ss.go`
 - Browser demux/output: `web/site/src/api/ss/peersessions.tsx`
 - Browser call store/dialog: `web/site/src/api/ss/datachannel.tsx`,
   `web/site/src/components/chat/usePhoneCalls.ts`

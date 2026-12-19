@@ -325,7 +325,7 @@ func TestClientSIPSpoofClearedAndIntercepted(t *testing.T) {
 	h := startSIPTestHub(t, recorder)
 	c := registerSIPTestConn(t, h, "u-alice", "s-one", "delivery-alice")
 	ev := &ss.SignallingEvent{
-		From: ss.EPAddr{UserId: "u-mallory", UserSessionId: "s-mallory", ServiceId: ss.WellKnownSvcIdSS},
+		From: ss.EPAddr{UserId: "u-mallory", UserSessionId: "s-mallory", ServiceId: "spoofed-service"},
 		To:   ss.EPAddr{ServiceId: ss.WellKnownSvcIdSIP},
 		C2SEv: &ss.ClientToSSEv{SIPCall: &ss.SIPCallEvent{
 			CallId: "call-1", Action: "dial", CredentialId: "credential-1", Target: "sip:bob@example.com",
@@ -338,9 +338,9 @@ func TestClientSIPSpoofClearedAndIntercepted(t *testing.T) {
 	if callback.userID != "u-alice" || callback.deliveryID != "delivery-alice" || callback.call == nil || callback.message != nil {
 		t.Fatalf("SIP callback = %+v, want alice's call on delivery-alice", callback)
 	}
-	wantFrom := ss.EPAddr{UserId: "u-alice", UserSessionId: "s-one"}
-	if ev.From != wantFrom {
-		t.Fatalf("intercepted From = %+v, want %+v with spoofed ServiceId cleared", ev.From, wantFrom)
+	wantOriginal := ss.EPAddr{UserId: "u-mallory", UserSessionId: "s-mallory", ServiceId: "spoofed-service"}
+	if ev.From != wantOriginal {
+		t.Fatalf("SIP interception mutated the caller's packet: got %+v, want %+v", ev.From, wantOriginal)
 	}
 	select {
 	case forwarded := <-h.inMsg:
@@ -363,12 +363,6 @@ func TestClientSIPSpoofClearedAndIntercepted(t *testing.T) {
 }
 
 func TestClientC2CRelayStripsForgedSIP(t *testing.T) {
-	srv := startTestServer(t)
-	alice := dial(t, srv, "u-alice", "s-alice", "alice")
-	bob := dial(t, srv, "u-bob", "s-bob", "bob")
-	mustRegister(t, alice, "alice", "alice")
-	mustRegister(t, bob, "bob", "bob")
-
 	for _, tc := range []struct {
 		name    string
 		msgID   ss.MsgId
@@ -379,9 +373,15 @@ func TestClientC2CRelayStripsForgedSIP(t *testing.T) {
 		{name: "message", msgID: "m-forged-message", pingID: "p-message", payload: &ss.SSToClientEv{SIPMessage: &ss.SIPMessageEvent{MessageId: "forged-message", State: "received"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			srv := startTestServer(t)
+			alice := dial(t, srv, "u-alice", "s-alice", "alice")
+			bob := dial(t, srv, "u-bob", "s-bob", "bob")
+			mustRegister(t, alice, "alice", "alice")
+			mustRegister(t, bob, "bob", "bob")
+
 			writeEvent(t, alice, &ss.SignallingEvent{
 				From:  ss.EPAddr{UserId: "u-mallory", UserSessionId: "s-mallory", ServiceId: ss.WellKnownSvcIdSIP},
-				To:    ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS},
+				To:    testProviderAddr,
 				MsgId: tc.msgID,
 				C2CEv: &ss.ClientToClientEv{
 					FromSubscriber: "alice",
@@ -392,6 +392,8 @@ func TestClientC2CRelayStripsForgedSIP(t *testing.T) {
 				S2CEv: tc.payload,
 			})
 
+			bobAddr := ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
+			resolveARP(t, []*websocket.Conn{alice, bob}, bob, bobAddr)
 			got := readEvent(t, bob)
 			if got.C2CEv == nil || got.C2CEv.Ping == nil || got.C2CEv.Ping.PingId != tc.pingID {
 				t.Fatalf("relayed c2c = %+v, want the normal ping payload", got)
@@ -415,7 +417,7 @@ func TestSIPWebSocketBeforeChannelRegistrationAndDisconnect(t *testing.T) {
 	alice2 := dial(t, srv, "u-alice", "s-one", "alice")
 
 	writeEvent(t, alice1, &ss.SignallingEvent{
-		From:  ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS},
+		From:  testProviderAddr,
 		C2SEv: &ss.ClientToSSEv{SIPCall: &ss.SIPCallEvent{CallId: "call-one", Action: "dial"}},
 	})
 	first := recorder.nextEvent(t)

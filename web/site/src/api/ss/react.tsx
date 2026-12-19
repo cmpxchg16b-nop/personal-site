@@ -47,7 +47,6 @@ import {
 import {
   ErrorCode,
   WELLKNOWN_CH_ID_MAIN,
-  WELLKNOWN_SVC_ID_SS,
   type ChannelId,
   type ChatChannel,
   type ChatUser,
@@ -372,7 +371,7 @@ async function registerSubscriber(
     // `from` is populated server-side from the caller's session; so is
     // the registration's username — the wire value is ignored.
     from: {},
-    to: { serviceId: WELLKNOWN_SVC_ID_SS },
+    to: {},
     msgId,
     c2SEv: {
       register: {
@@ -441,7 +440,7 @@ async function listChannels(
   await send({
     // `from` is populated server-side from the caller's session.
     from: {},
-    to: { serviceId: WELLKNOWN_SVC_ID_SS },
+    to: {},
     msgId: listMsgId,
     c2SEv: { listChannels: {} },
   });
@@ -490,7 +489,7 @@ async function listChannel(
   );
   await send({
     from: {},
-    to: { serviceId: WELLKNOWN_SVC_ID_SS },
+    to: {},
     msgId: profileMsgId,
     c2SEv: { channelProfileQuery: { channelId } },
   });
@@ -510,7 +509,7 @@ async function listChannel(
   );
   await send({
     from: {},
-    to: { serviceId: WELLKNOWN_SVC_ID_SS },
+    to: {},
     msgId: mbsMsgId,
     c2SEv: { listChannelMembers: { channelId } },
   });
@@ -527,7 +526,7 @@ async function listChannel(
       const replyPromise = awaitReplyOn(read(), msgId, CHANNEL_LIST_TIMEOUT_MS);
       await send({
         from: {},
-        to: { serviceId: WELLKNOWN_SVC_ID_SS },
+        to: {},
         msgId,
         c2SEv: { userProfileQuery: { subscriberId, channelId } },
       });
@@ -714,6 +713,13 @@ export function useSignalling(): SignallingState {
     // The ping loop's own stream; registration reads another one.
     const reader = proxy.getReadStream().getReader();
     const writer = proxy.getWriteStream().getWriter();
+    // Set only after this proxy's registration succeeds. A retained registration
+    // from an older socket must not answer requests flooded on the replacement.
+    let subscription: {
+      channelId: ChannelId;
+      subscriberId: SubscriberId;
+    } | null = null;
+    const getSubscription = () => subscription;
 
     const pingId = crypto.randomUUID();
     let nextSeq = 1;
@@ -732,7 +738,7 @@ export function useSignalling(): SignallingState {
       const ping: SignallingEvent = {
         // `from` is populated server-side from the caller's session.
         from: {},
-        to: { serviceId: WELLKNOWN_SVC_ID_SS },
+        to: {},
         msgId,
         c2SEv: { ping: { pingId, sequenceNumber: seq, ackSequenceNumber: 0 } },
       };
@@ -759,6 +765,32 @@ export function useSignalling(): SignallingState {
         for (;;) {
           const { done, value: ev } = await reader.read();
           if (done || !live) return;
+          const arp = ev.broadcast?.arp;
+          const currentSubscription = getSubscription();
+          if (
+            arp?.operation === "request" &&
+            currentSubscription !== null &&
+            arp.channelId === currentSubscription.channelId &&
+            arp.subscriberId === currentSubscription.subscriberId
+          ) {
+            const reply: SignallingEvent = {
+              from: {},
+              to: ev.from,
+              msgId: crypto.randomUUID(),
+              inReplyTo: ev.msgId,
+              broadcast: {
+                arp: {
+                  operation: "reply",
+                  channelId: arp.channelId,
+                  subscriberId: arp.subscriberId,
+                  epAddr: { ...proxy.identity },
+                },
+              },
+            };
+            void writer.write(reply).catch((err) => {
+              if (live) console.error("signalling: ARP reply write failed", err);
+            });
+          }
           const pong = ev.s2CEv?.pong;
           const p = getPending();
           if (
@@ -829,6 +861,10 @@ export function useSignalling(): SignallingState {
             );
             const reg = attempt.registration;
             if (live && !proxy.destroyed && reg !== null) {
+              subscription = {
+                channelId: WELLKNOWN_CH_ID_MAIN,
+                subscriberId: reg.subscriberId,
+              };
               if (reg.visible !== visible) {
                 // A pre-visibility SS accepts but ignores visible=false. Reflect
                 // its actual behavior instead of claiming invisible is confirmed.
@@ -900,7 +936,7 @@ export function useSignalling(): SignallingState {
           .write({
             // `from` is populated server-side from the caller's session.
             from: {},
-            to: { serviceId: WELLKNOWN_SVC_ID_SS },
+            to: {},
             msgId,
             c2SEv: {
               channelKeepAlive: {

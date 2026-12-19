@@ -22,9 +22,11 @@ var transportTestEndpoint = ss.EPAddr{
 	UserSessionId: "alice-session",
 }
 
+var transportTestProvider = ss.EPAddr{ServiceId: "test-provider"}
+
 func transportTestHello(endpoint ss.EPAddr) *ss.SignallingEvent {
 	return &ss.SignallingEvent{
-		From:  ss.EPAddr{ServiceId: ss.WellKnownSvcIdSS},
+		From:  transportTestProvider,
 		To:    endpoint,
 		MsgId: "endpoint-hello",
 		S2CEv: &ss.SSToClientEv{Endpoint: &endpoint},
@@ -249,6 +251,60 @@ func TestWebSocketSignallingTransportSkipsBinaryAndMalformedFramesAfterHello(t *
 	assertTransportTestMessageOrder(t, got, "self-after-noise")
 }
 
+func TestWebSocketSignallingTransportLearnsProviderAndStampsARP(t *testing.T) {
+	received := make(chan *ss.SignallingEvent, 2)
+	url, _ := startTransportTestServerWithHandler(t, false, func(conn *websocket.Conn) error {
+		if err := writeTransportTestEvent(conn, transportTestHello(transportTestEndpoint)); err != nil {
+			return err
+		}
+		for range 2 {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return err
+			}
+			var ev ss.SignallingEvent
+			if err := json.Unmarshal(data, &ev); err != nil {
+				return err
+			}
+			received <- &ev
+		}
+		return nil
+	})
+	transport := &WebSocketSignallingTransport{URL: url, PingInterval: time.Hour, PongTimeout: time.Second}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	toSS := make(chan *ss.SignallingEvent, 2)
+	fromSS := make(chan *ss.SignallingEvent)
+	done := make(chan error, 1)
+	go func() { done <- transport.Run(ctx, toSS, fromSS) }()
+
+	plain := &ss.SignallingEvent{MsgId: "empty-to", C2SEv: &ss.ClientToSSEv{Ping: &ss.PingPongMsg{PingId: "p"}}}
+	arpReply := &ss.SignallingEvent{MsgId: "arp-reply", Broadcast: &ss.BroadcastEv{ARP: &ss.ARPEv{
+		Operation: ss.ARPOperationReply, ChannelId: ss.WellKnownChIdMain, SubscriberId: "alice",
+	}}}
+	toSS <- plain
+	toSS <- arpReply
+	for i := range 2 {
+		select {
+		case ev := <-received:
+			if ev.To != transportTestProvider {
+				t.Fatalf("event %d To = %+v, want learned provider %+v", i, ev.To, transportTestProvider)
+			}
+			if i == 1 && (ev.Broadcast == nil || ev.Broadcast.ARP == nil ||
+				ev.Broadcast.ARP.EPAddr == nil || *ev.Broadcast.ARP.EPAddr != transportTestEndpoint) {
+				t.Fatalf("ARP reply did not acquire the authenticated endpoint: %+v", ev)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for outbound event %d", i)
+		}
+	}
+	if plain.To != (ss.EPAddr{}) || arpReply.To != (ss.EPAddr{}) || arpReply.Broadcast.ARP.EPAddr != nil {
+		t.Fatal("transport mutated the caller's events while stamping addresses")
+	}
+	cancel()
+	<-done
+}
+
 func TestWebSocketSignallingTransportRejectsInvalidEndpointHello(t *testing.T) {
 	self := transportTestEndpoint
 	tests := []struct {
@@ -284,10 +340,10 @@ func TestWebSocketSignallingTransportRejectsInvalidEndpointHello(t *testing.T) {
 			},
 		},
 		{
-			name: "sender is not signalling server",
+			name: "sender has no service id",
 			write: func(conn *websocket.Conn) error {
 				ev := transportTestHello(self)
-				ev.From.ServiceId = "not-ss"
+				ev.From.ServiceId = ""
 				return writeTransportTestEvent(conn, ev)
 			},
 		},

@@ -151,6 +151,17 @@ type clientToClientEvView struct {
 	Pong            *pingPongView     `json:"pong,omitempty"`
 }
 
+type arpEvView struct {
+	Operation    string      `json:"operation"`
+	ChannelId    string      `json:"channelId"`
+	SubscriberId string      `json:"subscriberId"`
+	EPAddr       *epAddrView `json:"epAddr,omitempty"`
+}
+
+type broadcastEvView struct {
+	ARP *arpEvView `json:"arp,omitempty"`
+}
+
 type signallingEventView struct {
 	From      epAddrView            `json:"from"`
 	To        epAddrView            `json:"to"`
@@ -159,6 +170,7 @@ type signallingEventView struct {
 	C2SEv     *clientToSSEvView     `json:"c2SEv,omitempty"`
 	S2CEv     *ssToClientEvView     `json:"s2CEv,omitempty"`
 	C2CEv     *clientToClientEvView `json:"c2CEv,omitempty"`
+	Broadcast *broadcastEvView      `json:"broadcast,omitempty"`
 }
 
 // ssWSClient is a websocket client of the signalling endpoint, speaking
@@ -173,9 +185,10 @@ type ssWSClient struct {
 	jwtCookie string
 	// bearerToken, when set, authenticates the dial with an Authorization
 	// header instead of the session cookie.
-	bearerToken string
-	userId      string
-	sessionId   string
+	bearerToken  string
+	userId       string
+	sessionId    string
+	subscriberId string
 	// username is the session's username (the JWT's username claim) — what
 	// the endpoint stamps onto the client's registrations regardless of
 	// the wire value.
@@ -235,7 +248,7 @@ func (c *ssWSClient) redial() {
 	if hello.From != (epAddrView{ServiceId: ssServiceId}) {
 		c.t.Fatalf("hello from = %+v, want the SS service", hello.From)
 	}
-	if hello.MsgId == "" || hello.InReplyTo != "" || hello.C2SEv != nil || hello.C2CEv != nil {
+	if hello.MsgId == "" || hello.InReplyTo != "" || hello.C2SEv != nil || hello.C2CEv != nil || hello.Broadcast != nil {
 		c.t.Fatalf("invalid hello envelope: %+v", hello)
 	}
 	if hello.S2CEv == nil || hello.S2CEv.Endpoint == nil {
@@ -267,9 +280,8 @@ func (c *ssWSClient) send(ev *signallingEventView) {
 	}
 }
 
-// recv reads the next event, whatever it is. The read deadline is the
-// test's timeout: every await is bounded by it.
-func (c *ssWSClient) recv() *signallingEventView {
+// recvRaw reads the next event without terminal processing.
+func (c *ssWSClient) recvRaw() *signallingEventView {
 	c.t.Helper()
 	c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	_, data, err := c.conn.ReadMessage()
@@ -281,6 +293,40 @@ func (c *ssWSClient) recv() *signallingEventView {
 		c.t.Fatalf("unmarshal event %q: %v", data, err)
 	}
 	return &ev
+}
+
+func (c *ssWSClient) answerARP(ev *signallingEventView) {
+	c.t.Helper()
+	if ev.Broadcast == nil || ev.Broadcast.ARP == nil {
+		return
+	}
+	arp := ev.Broadcast.ARP
+	if arp.Operation != "request" || arp.ChannelId != ssMainChannelId || arp.SubscriberId != c.subscriberId {
+		return
+	}
+	addr := epAddrView{UserId: c.userId, UserSessionId: c.sessionId}
+	c.send(&signallingEventView{
+		To:        ev.From,
+		MsgId:     "e2e-arp-reply-" + ev.MsgId,
+		InReplyTo: ev.MsgId,
+		Broadcast: &broadcastEvView{ARP: &arpEvView{
+			Operation: "reply", ChannelId: arp.ChannelId, SubscriberId: arp.SubscriberId, EPAddr: &addr,
+		}},
+	})
+}
+
+// recv models an ordinary terminal: it answers matching ARP requests itself,
+// ignores other broadcasts, and returns the next non-broadcast event.
+func (c *ssWSClient) recv() *signallingEventView {
+	c.t.Helper()
+	for {
+		ev := c.recvRaw()
+		if ev.Broadcast != nil {
+			c.answerARP(ev)
+			continue
+		}
+		return ev
+	}
 }
 
 // recvReply awaits the response to the request msgId: request and
@@ -303,8 +349,17 @@ func (c *ssWSClient) recvReply(msgId string) *signallingEventView {
 // operation on the client.
 func (c *ssWSClient) expectSilent() {
 	c.t.Helper()
-	c.conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-	if _, _, err := c.conn.ReadMessage(); err == nil {
+	for {
+		c.conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		_, data, err := c.conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var ev signallingEventView
+		if err := json.Unmarshal(data, &ev); err == nil && ev.Broadcast != nil {
+			c.answerARP(&ev)
+			continue
+		}
 		c.t.Fatal("unexpected event")
 	}
 }
@@ -346,6 +401,7 @@ func (c *ssWSClient) registerVisible(msgId, sub, username string, visible *bool)
 	if ack.S2CEv.RegisterResult.ChannelId != ssMainChannelId {
 		c.t.Fatalf("registerResult channelId = %q, want %q", ack.S2CEv.RegisterResult.ChannelId, ssMainChannelId)
 	}
+	c.subscriberId = ack.S2CEv.RegisterResult.SubscriberId
 	if sub != "" && ack.S2CEv.RegisterResult.SubscriberId != sub {
 		c.t.Fatalf("registerResult subscriberId = %q, want %q", ack.S2CEv.RegisterResult.SubscriberId, sub)
 	}
@@ -495,6 +551,70 @@ func TestSSRegisterAutoAssign(t *testing.T) {
 	if reply.S2CEv == nil || reply.S2CEv.Profile == nil || reply.S2CEv.Profile.Username != alice.username {
 		t.Fatalf("profile of auto-assigned id = %+v, want alice's session username %q", reply, alice.username)
 	}
+}
+
+func TestSSARPResolution(t *testing.T) {
+	baseURL := startServer(t)
+	alice := dialSS(t, baseURL)
+	bob := dialSS(t, baseURL)
+	carol := dialSS(t, baseURL)
+	alice.register("e2e-arp-alice", "alice", "alice")
+	bob.register("e2e-arp-bob", "bob", "bob")
+	carol.register("e2e-arp-carol", "carol", "carol")
+
+	sendPing := func(id string) {
+		t.Helper()
+		alice.send(&signallingEventView{
+			To: epAddrView{ServiceId: ssServiceId}, MsgId: id,
+			C2CEv: &clientToClientEvView{
+				FromSubscriber: "alice", ToSubscriber: "bob", ChannelId: ssMainChannelId,
+				Ping: &pingPongView{PingId: id, SequenceNumber: 1},
+			},
+		})
+	}
+	sendPing("e2e-arp-first")
+
+	var request *signallingEventView
+	for _, client := range []*ssWSClient{alice, bob, carol} {
+		ev := client.recvRaw()
+		if ev.From.ServiceId != ssServiceId || ev.Broadcast == nil || ev.Broadcast.ARP == nil {
+			t.Fatalf("broadcast = %+v, want SS ARP request", ev)
+		}
+		arp := ev.Broadcast.ARP
+		if arp.Operation != "request" || arp.ChannelId != ssMainChannelId ||
+			arp.SubscriberId != "bob" || arp.EPAddr != nil {
+			t.Fatalf("ARP request payload = %+v", arp)
+		}
+		if request == nil {
+			request = ev
+		} else if ev.MsgId != request.MsgId {
+			t.Fatalf("ARP flood msgIds differ: %q vs %q", ev.MsgId, request.MsgId)
+		}
+	}
+
+	bobAddr := epAddrView{UserId: bob.userId, UserSessionId: bob.sessionId}
+	bob.send(&signallingEventView{
+		To: request.From, MsgId: "e2e-arp-bob-reply", InReplyTo: request.MsgId,
+		Broadcast: &broadcastEvView{ARP: &arpEvView{
+			Operation: "reply", ChannelId: ssMainChannelId, SubscriberId: "bob", EPAddr: &bobAddr,
+		}},
+	})
+	relayed := bob.recvRaw()
+	if relayed.C2CEv == nil || relayed.C2CEv.Ping == nil || relayed.C2CEv.Ping.PingId != "e2e-arp-first" ||
+		relayed.To.UserId != bob.userId || relayed.To.UserSessionId != bob.sessionId {
+		t.Fatalf("resolved relay = %+v, want first ping addressed to bob", relayed)
+	}
+
+	sendPing("e2e-arp-cached")
+	cached := bob.recvRaw()
+	if cached.Broadcast != nil || cached.C2CEv == nil || cached.C2CEv.Ping == nil ||
+		cached.C2CEv.Ping.PingId != "e2e-arp-cached" {
+		t.Fatalf("cached relay = %+v, want direct ping without another ARP request", cached)
+	}
+
+	carol.expectSilent()
+	alice.expectSilent()
+	bob.expectSilent()
 }
 
 // TestSSPingPongRelay drives an out-of-band ping session between two

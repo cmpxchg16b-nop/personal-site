@@ -1,41 +1,12 @@
+> 当前实现的三层定址、ARP、Port 和 Switch/Handler 职责以
+> [信令定址系统拨乱反正专题设计](signalling-addressing-design.md) 为准。
+
 ## User
 
 你给我讲一下这个项目的 WebRTC 子系统的 "subscriber" 和 "channel" 这两个概念
 
 ## Assistant
 
-<thinking>
-I can respond now. Should source refs clickable with line numbers? Project paths plus :line typical. Respond Chinese concise but sufficiently thorough. No need validation or session note because explanation only, no code. I should perhaps mention read sources at end.
-
-Structure:
-"一句话：channel 是信令层的成员命名空间/发现范围；subscriber 是某客户端在某个 channel 中的一次注册身份。二者属于 SS 信令层，不是 WebRTC 标准里的发布/订阅或 RTCDataChannel。"
-Address structure: channelId is the inner signalling address prefix; subscriberId identifies a member under that prefix. Full address (channelId, subscriberId).
-Detailed:
-1 subscriber:
-
-- registered with register {subscriberId, channelId, username}; empty auto assign.
-- member state id username addr lastActive.
-- not userId: user identity from JWT; bound to (user id, user session id, channel id). A subscriber closer "登录会话里的一个客户端 incarnation" not account. Browser reload new id; same page WS reconnect reuse.
-- not PeerConnection: peer discovery then one PC per pair.
-- expiration default 30s, keepalive.
-  2 channel:
-- globally unique id, metadata name + member maps.
-- member discovery and signalling relay scope; c2c single channel; both sender and receiver resolved there.
-- current only main.
-- no media mixing/routing/broadcast.
-  Flow example A 1001 B1002 main:
-  register -> list -> create sessions keyed composite -> SDP/ICE through WS/SS -> direct P2P carrying dcmsg/dcbin/media. channel not involved after actual P2P except membership and signalling.
-  Potential nuance actual SS handles calls over WS, but okay.
-  "为什么需要两个 ID" composite uniqueness allows same subscriber id across channels and prevents cross-channel misrouting.
-  "术语防混淆" table Signal channel vs RTCDataChannel vs Go channel perhaps user likely confused. Could include small table with 3 rows. `PeerSession.channels` is RTCDataChannel, not signalling channel. "subscriber" not subscriber in pub/sub.
-  Reference files exact:
-- `web/site/src/api/ss/types.ts:15` etc
-- `pkg/models/ss/ss.go:536`, `:766`, `:830`
-- `web/site/src/api/ss/peersessions.tsx:3`, `:776`
-- docs.
-  No mermaid needed perhaps simple text flow.
-  Should avoid claim subscriber id globally can repeat across
-  </thinking>
 
 一句话概括：
 
@@ -71,6 +42,7 @@ type subscriberState struct {
     username   string
     visible    bool
     addr       EPAddr
+    arpAddr    EPAddr
     lastActive time.Time
 }
 ```
@@ -164,9 +136,9 @@ type channelState struct {
 ```text
 (channelId, toSubscriber)
            ↓
-接收方注册时使用的 EPAddr
+ARP 解析得到接收方的 EPAddr
            ↓
-对应的 WebSocket 连接
+Switch 查 CAM，得到对应的 WebSocket 连接
 ```
 
 所以 subscriber ID 只需要在 channel 内唯一。`channelId` 在这里只是信令系统内层地址的 prefix：不同 prefix 下，即使 subscriber ID 相同，组成的完整地址也不同。
@@ -221,56 +193,12 @@ channels: Map<string, RTCDataChannel>;
 
 ## Assistant
 
-<thinking>
-I need respond Chinese based code. Already context. Should explain EPAddr packed transport routable address vs subscriber logical channel local. Should verify nuances perhaps read websocket handler to be accurate about addressing mapping and semantics. I have docs exact. Should have no tools? I can respond from verified. But perhaps should inspect ws implementation to explain endpoints and service id. Already read docs lines 555 etc. Should enough. EPAddr contains optional userId userSessionId serviceId. It is packed address of envelope from/to, not IP/port, not subscriber. `from` server overwritten JWT; subscriber registration learns `ev.From` into subscriberState.addr. Provider maps (channel, sub)->EPAddr. WS handler CAM maps EPAddr to websockets by sniffing from. Address may match multiple connections (tabs or reconnect old). User/session pair as unit? EPAddr optional fields; a client endpoint uses both. Service address uses serviceId. Routing to every connection address learned on. Distinguish From C2C payload remains subscriber ids while outer from EPAddr auth identity. Could show example:
-```
-from: {userId:"u42",userSessionId:"s7"}
-to:{serviceId:WELLKNOWN...}
-```
-registration. SS stores sub 1000 -> EPAddr. A sends c2c to SS with payload toSubscriber 1001; SS rewrites outer ev.To = B EPAddr. WS handler then routes. No sensitive values actual example clearly hypothetical.
 
-"EP" endpoint packed address likely "endpoint address". Does code define full name? Type comment "A packed address struct type". EPAddr likely Endpoint Address. Can say "可以理解为 endpoint/packed address" not assert acronym expansion? Could say "`EPAddr` 是消息信封上的端点地址（packed address）". Good.
-
-Why two addressing systems:
-
-- c2s/s2c and WS transport know authenticated user/session/service, no channels.
-- c2c application uses channel+subscriber, SS translates.
-- avoids exposing user identity? Does not need claim security.
-- Decoupling transport from subscriber: provider only understands subscriber; WS handler never learns sub IDs. Actually docs says provider only component understands subscriber addressing; WS handler never learns. Good.
-- `EPAddr` not physical network address, no IP port, and not WebRTC ICE address.
-- Registration can outlive connection, EPAddr remains logical identity address; handler learns connections dynamically.
-- optional union semantics? Struct has three optional fields not formally oneof? In practice either service or user pair. Should phrase "通常表示两类端点" rather than strict validation union. Server identity requires both user fields for auth. Service uses serviceId. `from` for browser left empty; server populates. `to` when client to SS uses service id; after relay target user/session.
-- subscriber has `addr EPAddr`, so relation diagram:
-
-```
-(channelId, subscriberId) --SS registration table--> EPAddr --WS handler CAM--> 0..n WS conns
-```
-
-This crisp addresses follow-up.
-
-Should have no preamble for response direct. No session note. Cite paths.
-Could mention example outer and inner address:
-
-```
-SignallingEvent {
- from: EPAddr...
- to: EPAddr...
- c2CEv: { channelId, fromSubscriber, toSubscriber }
-}
-```
-
-Two layers often confusing. Explain c2c sender outer to SS, c2c inner to target. SS rewrites outer to. `from` untouched after authentication, c2c fields unchanged. `fromSubscriber` potential forged? WS handler override? docs tests forged from overridden perhaps websocket_ss sets C2C FromSubscriber? Should inspect? Wait docs says from and payload pass unchanged, but test `TestForgedFromOverridden` perhaps refers outer From not c2c FromSubscriber. Likely yes. Don't dive.
-
-One nuance listChannels registration? irrelevant.
-
-I can provide ~700 Chinese chars? Good.
-</thinking>
-
-`EPAddr` 是 **`SignallingEvent` 信封上的端点地址**，用于让信令服务器和 WebSocket 传输层把一条消息送到正确的接收端。
+`EPAddr` 是 **`SignallingEvent` 信封上的二层端点地址**，Switch 用它查 CAM，把消息送到正确的一层 Port。
 
 它和你刚问的 `SubscriberId` 是两层不同的地址：
 
-> **`(channelId, subscriberId)` 是信令业务层的地址；`EPAddr` 是传输路由层使用的地址。**
+> **`(channelId, subscriberId)` 是三层地址；`EPAddr` 是二层地址；WS 是一层连接。**
 
 ## EPAddr 长什么样？
 
@@ -328,10 +256,10 @@ interface EPAddr {
 
 ## 它和 Subscriber 是怎么关联的？
 
-客户端注册 subscriber 时，SS 会同时记住：
+客户端注册 subscriber 时，SS 会根据 Handler 已认证的外层 `from` 保存注册绑定：
 
 ```text
-(channelId, subscriberId) → 注册消息的 from EPAddr
+(channelId, subscriberId) → registration EPAddr（用于注册规则）
 ```
 
 例如：
@@ -341,7 +269,7 @@ interface EPAddr {
 (main, "1001") → { userId: "bob",   userSessionId: "session-B" }
 ```
 
-因此，subscriber 的注册信息里才会有这个字段：
+这个 registration EPAddr 不直接充当 relay 的 ARP 解析结果。subscriber 状态分别保存注册地址和 ARP 学到的地址：
 
 ```go
 type subscriberState struct {
@@ -349,6 +277,7 @@ type subscriberState struct {
     username   string
     visible    bool
     addr       EPAddr
+    arpAddr    EPAddr
     lastActive time.Time
 }
 ```
@@ -384,11 +313,11 @@ type subscriberState struct {
   ▼
 Signalling Server
   │ 根据 c2CEv 中的 (channelId, toSubscriber)
-  │ 查出接收方的 EPAddr
+  │ 查 ARP 缓存；未命中则广播查询，由接收方终端应答
   │
   │ 把外层 to 改写成接收方的 EPAddr
   ▼
-WebSocketSSHandler
+Switch
   │ 根据 EPAddr 找到对应 WebSocket 连接
   ▼
 接收方
@@ -399,12 +328,12 @@ WebSocketSSHandler
 这样分层的好处是：
 
 - **SS provider** 理解 channel 和 subscriber，负责解析业务地址。
-- **WebSocket handler** 不需要理解 subscriber，只根据 `EPAddr` 路由。
+- **Switch** 不需要理解 subscriber，只根据 `EPAddr` 查 CAM；ARP 请求则泛洪。
 - WebRTC negotiator 只关心自己与对方的 `(channelId, subscriberId)`。
 
 ## EPAddr 也不是 IP 地址或 WebSocket 连接
 
-它不保存 IP、端口或 socket，而是保存逻辑身份。WebSocket handler 另外维护：
+它不保存 IP、端口或 socket，而是保存逻辑身份。Switch 另外维护：
 
 ```text
 EPAddr → 当前学到的一个或多个 WebSocket 连接
@@ -421,11 +350,11 @@ EPAddr → 当前学到的一个或多个 WebSocket 连接
 ```text
 (channelId, subscriberId)
           │
-          │ SS 注册表解析
+          │ Provider ARP 解析
           ▼
         EPAddr
           │
-          │ WebSocket handler 动态路由
+          │ Switch 查 CAM
           ▼
    当前的一个或多个 WebSocket 连接
 ```
@@ -438,70 +367,6 @@ EPAddr → 当前学到的一个或多个 WebSocket 连接
 
 ## Assistant
 
-<thinking>
-I need respond Chinese describe c2CEv and c2SEv and specifically if client doesn't know EPAddr how send via WS regardless reasons. Already know answer: c2c uses channelId/fromSubscriber/toSubscriber, outer to SS service EPAddr; provider resolves target registration addr and rewrites outer To. WebSocket handler routes based on EPAddr CAM. Sender never needs target EPAddr. Should explain c2SEv client-to-SS requests register, keepalive, profile queries, channel list, ping. c2CEv client-to-client payload relayed by SS sessionDesc, ICE candidate, iceRestartRequest, call, ping/pong. Names casing actual `c2SEv`, `c2CEv` (user c2CEV). Envelope exactly one payload slot c2SEv/s2CEv/c2CEv. Should clarify no direct WebSocket between clients: each connected to server; sender write its server WS, server forwards to receiver server WS. `WebSocketSSHandler` routes EPAddr after SS resolves. Client can send c2c if knows target `(channelId,subscriberId)`, discovered listChannelMembers. If doesn't know EPAddr fine. If doesn't know subscriber id? Could list members. "不管出于何种理由" likely challenges previous description and wants exact mechanism. Should explicitly distinguish knowing EPAddr not required by design, not fallback. Full step.
-
-Potential subtlety: c2c outer To initially SS; receiver sees To changed own EPAddr; outer From remains sender's user/session, fromSubscriber unchanged. Provider validates source exists in channel but does it ensure c2c.FromSubscriber matches authenticated outer from? `handleRelay` only `ch.live(FromSubscriber)` not compare to ev.From. This might allow spoofing c2c fromSubscriber? Tests `TestForgedFromOverridden` maybe WS layer sets? Should check to avoid inadvertently say authenticated c2c sender. The question not security. But describe actual. It resolves both in channel. No need claim binding verification. Yet perhaps relevant addressing mechanism. Could mention SS requires both subscriber IDs valid/live in channel. It doesn't verify? Avoid overclaim.
-
-- c2SEv to SS, server processes and responds s2CEv (registerResult, err, etc)
-- c2CEv to peer via SS, not business handled deeply, except address resolution, optional fields.
-- WebSocket handler stamping From at ingress and username. For c2SEv requests no registration required ping; other queries maybe no auth channel membership? not relevant.
-- Both over same WebSocket JSON SignallingEvent envelope and msgId/inReplyTo. c2c events not replies typically? Call control etc.
-- Should discuss `s2CEv` perhaps to distinguish.
-
-Potential question "另外对于 c2CEV，如果一个 client 不知道另一个 client 的 EPAddr 它怎么把信令消息（通过 WebSocket）送到对方（不管出于何种理由）？" Respond by composite subscriber. Step:
-1 A only knows B `channelId`+`toSubscriber`, gets from listChannelMembers.
-2 A sets envelope `to = {serviceId: SS}`; c2CEv has target.
-3 A's WS handler overwrites From with A authenticated EPAddr and forwards provider.
-4 provider handleRelay uses channel state, resolves `to := ch.live(c2c.ToSubscriber)`, sets `ev.To = to.addr`.
-5 output WS handler routes to learned connections for B EPAddr. It maps based on inbound From, not subscriber.
-6 B receives event with c2c target info.
-If B has not registered or expired => SubscriberNotFound to A. Unknown channel => ChannelNotFound. If B registered but socket temporarily disconnected: registration can remain, but handler may have no active connection; outbound dropped if address not learned on live conn. This is important actual delivery limitation: resolution to EPAddr not guarantee delivery. The phrase "怎么把信令消息送到对方" should be precise: If B online/learned, routed. If not, no queue; dropped. Docs says events destination never learned dropped; disconnect purges. Could mention to avoid implying guaranteed delivery. This is useful.
-
-- If same EPAddr multiple connections, sends to every learned connection. Not necessary but perhaps helpful.
-- "不管出于何种理由" perhaps user says imagine any reason client doesn't know EPAddr. It's normal. Emphasize **所有普通 client 都不需要知道对端 EPAddr**. That's intended design. Knowing only subscriber address is sufficient.
-- EPAddr of target is deliberately hidden? Not necessarily deliberately hidden, receiver events outer From reveals it, and registration replies to. But sender needn't. Don't claim hidden for security.
-- How discover subscriber id: listChannelMembers gives IDs; userProfileQuery metadata. I can show.
-- An analogy: postal room alias mapped by SS; c2SEv talking to receptionist, c2CEv via receptionist to peer. Could help but perhaps no need after previous analogy.
-- Should have citations paths:
-  `web/site/src/api/ss/types.ts:100` and `:272`, `pkg/models/ss/ss.go:509`, `:766`, `pkg/api/websocket_ss/websocket_ss.go` perhaps lines unknown 19. docs. Use references no tools needed. But perhaps I should inspect c2SEV docs already exact. No tool needed. User asks conceptual no changes.
-
-Could include concise sequence mermaid? Perhaps not needed, text easier. I can include a code block message and step. I should respond in Chinese.
-
-Potential exact case `c2SEv` not c2SEV; say code uses `c2SEv`/`c2CEv`.
-
-I'll draft:
-
-"这两个字段是 SignallingEvent 的两种互斥 payload，差别在‘消息由谁处理’，不是两种连接。"
-
-table:
-c2SEv client→SS control plane membership/discovery; processed SS; response s2CEv.
-c2CEv client→client logical, SS relay; payload WebRTC negotiation etc; no s2c success ack? In handleRelay no ack on success, error reply possible. Could mention errors.
-"二者都跑在 client 与 server 的 WebSocket 上；c2CEv 不是 client-client WebSocket."
-
-List fields c2SEv exact current: register, channelKeepAlive, userProfileQuery, channelProfileQuery, ping, listChannelMembers, listChannels. c2c exact: fromSubscriber,toSubscriber,channelId required; sessionDesc,rtcICECandidate,iceRestartRequest,call,ping,pong optional. Could mention payload only one optional intended but no need.
-
-Then direct answer:
-"A 不需要 B EPAddr. It addresses SS outer and B inner."
-Code example with placeholders `main` perhaps channel actual UUID but use `<main-channel-id>`, not real IDs.
-
-```
-{
- from:{}, // stamped server
- to:{serviceId: SS_ID},
- msgId:"...",
- c2CEv:{channelId: MAIN,fromSubscriber:"A-ID",toSubscriber:"B-ID",sessionDesc:...}
-}
-```
-
-No actual values needed.
-Step diagram.
-At end caveat: only addressing, not guaranteed; unknown/expired errors; no active WS drop, no offline queue. Does unknown target provider return err even if sender not know EPAddr yes.
-
-Perhaps clarify "fromSubscriber" client sets but outer from server stamps. Fine.
-
-I can respond with enough detail.
-</thinking>
 
 这两个字段都是 `SignallingEvent` 信封里的 **payload 类型**，区别在于：**这条消息最终由 SS 自己处理，还是由 SS 转发给另一个 client。**
 
@@ -653,12 +518,12 @@ SimpleOnMemorySSProvider
 │
 │ 3. 根据 c2CEv.channelId 找到 channel
 │ 4. 根据 c2CEv.toSubscriber 找到 B 的注册项
-│ 5. 从注册项取出 B 的 EPAddr
-│ 6. 把外层 ev.To 改成 B 的 EPAddr
+│ 5. 查 ARP 缓存；未命中则发 broadcast.arp，由 B 应答 EPAddr
+│ 6. 学习映射，把外层 ev.To 改成 B 的 EPAddr
 ▼
 WebSocketSSHandler
 │
-│ 7. 根据 B 的 EPAddr 找到 B 当前的 WebSocket 连接
+│ 7. Switch 根据 B 的 EPAddr 查 CAM，找到 B 当前的 WebSocket 连接
 │ 8. 将消息写入该连接
 ▼
 B
@@ -669,7 +534,7 @@ B
 ```go
 to := ch.live(c2c.ToSubscriber, now, p.aging)
 // ...
-ev.To = to.addr
+ev.To = to.arpAddr
 ```
 
 因此，A 不需要、也不应该自己填写 B 的 `EPAddr`：
@@ -678,7 +543,7 @@ ev.To = to.addr
 A 知道：
 (channelId, B 的 subscriberId)
               │
-              │ SS 查询注册表
+              │ Provider 查询 ARP 缓存或广播解析
               ▼
        B 的 EPAddr
               │
@@ -694,6 +559,6 @@ A 知道：
 - channel 不存在：SS 给 A 返回 `ChannelNotFound`。
 - B 没注册或注册已过期：返回 `SubscriberNotFound`。
 - B 的注册仍有效，但当前没有可用的 WebSocket 连接：消息可能被丢弃，不会保存到离线队列。
-- 同一个 `EPAddr` 当前关联多个连接时，WebSocket handler 会把出站事件发到它学到的这些连接。
+- 同一个 `EPAddr` 当前关联多个连接时，Switch 会把出站事件发到它学到的这些 Port。
 
-所以，**client 不知道对方 `EPAddr` 完全不影响正常寻址；真正需要的是对方有效的 `(channelId, subscriberId)`，以及对方当前有可路由的连接。**
+所以，**client 不知道对方 `EPAddr` 完全不影响正常寻址；真正需要的是对方有效的 `(channelId, subscriberId)`、完成 ARP 解析，以及对方当前有可路由的 Port。**
