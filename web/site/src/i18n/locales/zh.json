@@ -227,6 +227,7 @@
       "loading": "正在加载 SIP 凭据…",
       "loadFailed": "加载 SIP 凭据失败。",
       "mutationFailed": "请求失败，请重试。",
+      "unavailable": "SIP 能力不可用：SIP 服务当前未连接，请稍后再试。",
 
       "empty": "还没有 SIP 凭据。",
 

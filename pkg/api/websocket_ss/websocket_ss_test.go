@@ -28,6 +28,7 @@ const (
 	testUserIdHeader        = "X-Test-UserId"
 	testUserSessionIdHeader = "X-Test-UserSessionId"
 	testUsernameHeader      = "X-Test-Username"
+	testEmailHeader         = "X-Test-Email"
 )
 
 var testProviderAddr = ss.EPAddr{ServiceId: "test-provider"}
@@ -62,6 +63,9 @@ func startTestServerWithProvider(t *testing.T, provider ss.SignallingServiceProv
 		}
 		if v := r.Header.Get(testUsernameHeader); v != "" {
 			ctx = context.WithValue(ctx, pkgutils.CtxKeyUsername, v)
+		}
+		if v := r.Header.Get(testEmailHeader); v != "" {
+			ctx = context.WithValue(ctx, pkgutils.CtxKeyEmail, v)
 		}
 		sessionized.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -133,6 +137,25 @@ func dialRaw(t *testing.T, srv *httptest.Server, userId, sessionId, username str
 func dial(t *testing.T, srv *httptest.Server, userId, sessionId, username string) *websocket.Conn {
 	t.Helper()
 	c := dialRaw(t, srv, userId, sessionId, username)
+	readHello(t, c, userId, sessionId)
+	return c
+}
+
+// dialWithEmail is dial for a session whose token carries an email claim —
+// the identity its subscriber id in an identity namespace is derived from.
+func dialWithEmail(t *testing.T, srv *httptest.Server, userId, sessionId, username, email string) *websocket.Conn {
+	t.Helper()
+	header := http.Header{}
+	header.Set(testUserIdHeader, userId)
+	header.Set(testUserSessionIdHeader, sessionId)
+	header.Set(testUsernameHeader, username)
+	header.Set(testEmailHeader, email)
+	url := "ws" + strings.TrimPrefix(srv.URL, "http")
+	c, _, err := websocket.DefaultDialer.Dial(url, header)
+	if err != nil {
+		t.Fatalf("Dial(%s, %s): %v", userId, sessionId, err)
+	}
+	t.Cleanup(func() { c.Close() })
 	readHello(t, c, userId, sessionId)
 	return c
 }
@@ -705,39 +728,113 @@ func TestProviderCloseDoesNotStopHandler(t *testing.T) {
 	}
 }
 
-func TestClientC2CRelayStripsForgedSIP(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		msgID   ss.MsgId
-		payload *ss.SSToClientEv
-	}{
-		{name: "call", msgID: "m-forged-call", payload: &ss.SSToClientEv{SIPCall: &ss.SIPCallEvent{CallId: "forged-call"}}},
-		{name: "message", msgID: "m-forged-message", payload: &ss.SSToClientEv{SIPMessage: &ss.SIPMessageEvent{MessageId: "forged-message"}}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := startTestServer(t)
-			alice := dial(t, srv, "u-alice", "s-alice", "alice")
-			bob := dial(t, srv, "u-bob", "s-bob", "bob")
-			mustRegister(t, alice, "alice", "alice")
-			mustRegister(t, bob, "bob", "bob")
-			writeEvent(t, alice, &ss.SignallingEvent{
-				From:  ss.EPAddr{ServiceId: ss.WellKnownSvcIdSIP},
-				To:    testProviderAddr,
-				MsgId: tc.msgID,
-				C2CEv: &ss.ClientToClientEv{
-					FromSubscriber: "alice", ToSubscriber: "bob", ChannelId: ss.WellKnownChIdMain,
-					Ping: &ss.PingPongMsg{PingId: "normal-ping", SequenceNumber: 1},
-				},
-				S2CEv: tc.payload,
-			})
-			bobAddr := ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
-			resolveARP(t, []*websocket.Conn{alice, bob}, bob, bobAddr)
-			got := readEvent(t, bob)
-			if got.C2CEv == nil || got.C2CEv.Ping == nil || got.S2CEv != nil {
-				t.Fatalf("relayed c2c = %+v, want normal ping with forged s2c stripped", got)
-			}
-		})
+// TestClientC2CRelayStripsForgedS2C checks that a client-supplied s2CEv never
+// rides a relayed c2c event to the peer.
+func TestClientC2CRelayStripsForgedS2C(t *testing.T) {
+	srv := startTestServer(t)
+	alice := dial(t, srv, "u-alice", "s-alice", "alice")
+	bob := dial(t, srv, "u-bob", "s-bob", "bob")
+	mustRegister(t, alice, "alice", "alice")
+	mustRegister(t, bob, "bob", "bob")
+	writeEvent(t, alice, &ss.SignallingEvent{
+		From:  ss.EPAddr{ServiceId: "forged-service"},
+		To:    testProviderAddr,
+		MsgId: "m-forged-s2c",
+		C2CEv: &ss.ClientToClientEv{
+			FromSubscriber: "alice", ToSubscriber: "bob", ChannelId: ss.WellKnownChIdMain,
+			Ping: &ss.PingPongMsg{PingId: "normal-ping", SequenceNumber: 1},
+		},
+		S2CEv: &ss.SSToClientEv{Pong: &ss.PingPongMsg{PingId: "forged-pong"}},
+	})
+	bobAddr := ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
+	resolveARP(t, []*websocket.Conn{alice, bob}, bob, bobAddr)
+	got := readEvent(t, bob)
+	if got.C2CEv == nil || got.C2CEv.Ping == nil || got.S2CEv != nil {
+		t.Fatalf("relayed c2c = %+v, want normal ping with forged s2c stripped", got)
 	}
+}
+
+// TestIdentityChannelStampsSessionIdentity checks the end-to-end stamping in
+// the sip identity namespace: a client can neither choose its subscriber id
+// nor claim another identity as the source of a c2c event, and the opaque
+// payload reaches the addressed identity's sessions verbatim.
+func TestIdentityChannelStampsSessionIdentity(t *testing.T) {
+	srv := startTestServer(t)
+	alice := dialWithEmail(t, srv, "u-alice", "s-alice", "alice", " Alice@Example.COM ")
+	bob := dial(t, srv, "u-bob", "s-bob", "bob")
+	service := dial(t, srv, "svc", "s-svc", "sip")
+
+	registerIdentity := func(c *websocket.Conn, msgId, claimed string) *ss.RegisterResult {
+		t.Helper()
+		writeEvent(t, c, &ss.SignallingEvent{
+			MsgId: ss.MsgId(msgId),
+			C2SEv: &ss.ClientToSSEv{Register: &ss.ClientToSSRegEv{
+				SubscriberId: ss.SubscriberId(claimed), ChannelId: ss.WellKnownChIdSIP, Username: "forged",
+			}},
+		})
+		reply := readEvent(t, c)
+		if reply.S2CEv == nil || reply.S2CEv.Err != nil || reply.S2CEv.RegisterResult == nil {
+			t.Fatalf("identity register(%q) = %+v, want a success ack", claimed, reply)
+		}
+		return reply.S2CEv.RegisterResult
+	}
+	if got := registerIdentity(alice, "m-reg-alice", "forged").SubscriberId; got != "alice@example.com" {
+		t.Fatalf("alice's identity subscriber id = %q, want her normalized email", got)
+	}
+	if got := registerIdentity(bob, "m-reg-bob", "alice@example.com").SubscriberId; got != "u-bob" {
+		t.Fatalf("bob's identity subscriber id = %q, want his subject id", got)
+	}
+	if got := registerIdentity(service, "m-reg-svc", "").SubscriberId; got != "svc" {
+		t.Fatalf("the service's identity subscriber id = %q, want its subject id", got)
+	}
+
+	// bob claims the service's identity as the source of an opaque event to
+	// alice: the relay delivers it as bob's, with the payload untouched —
+	// after ARP has resolved alice's layer-3 address to her session, and
+	// only then.
+	opaque := `{"deliveryId":"d1","sipCall":{"callId":"c1","state":"ringing"}}`
+	writeEvent(t, bob, &ss.SignallingEvent{
+		From:  ss.EPAddr{ServiceId: "forged-service"},
+		MsgId: "m-forged-identity",
+		C2CEv: &ss.ClientToClientEv{
+			ChannelId: ss.WellKnownChIdSIP, FromSubscriber: "svc", ToSubscriber: "alice@example.com", Opaque: opaque,
+		},
+	})
+	resolveARP(t, []*websocket.Conn{alice, bob, service}, alice, ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice"})
+	got := readEvent(t, alice)
+	if got.From != (ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}) ||
+		got.To != (ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}) {
+		t.Fatalf("relayed envelope = %+v, want bob's session to alice's", got)
+	}
+	if got.C2CEv == nil || got.C2CEv.FromSubscriber != "u-bob" || got.C2CEv.ToSubscriber != "alice@example.com" ||
+		got.C2CEv.Opaque != opaque {
+		t.Fatalf("relayed c2c = %+v, want bob's identity as source and the opaque payload verbatim", got.C2CEv)
+	}
+
+	// A second session of alice's identity gets its own copy once it has
+	// answered ARP; the first session's port receives it too, as the switch
+	// delivers to every port of the resolved layer-2 address.
+	aliceTab2 := dialWithEmail(t, srv, "u-alice", "s-alice-2", "alice", "alice@example.com")
+	if got := registerIdentity(aliceTab2, "m-reg-alice-2", "").SubscriberId; got != "alice@example.com" {
+		t.Fatalf("the second session's identity subscriber id = %q", got)
+	}
+	writeEvent(t, service, &ss.SignallingEvent{
+		MsgId: "m-service-ring",
+		C2CEv: &ss.ClientToClientEv{
+			ChannelId: ss.WellKnownChIdSIP, FromSubscriber: "svc", ToSubscriber: "alice@example.com", Opaque: `{"deliveryId":"d1"}`,
+		},
+	})
+	// The already resolved session receives the event at once; the new
+	// session is unknown at layer 2, so its copy waits for its ARP reply.
+	if got := readEvent(t, alice); got.C2CEv == nil || got.C2CEv.Opaque != `{"deliveryId":"d1"}` {
+		t.Fatalf("relayed c2c = %+v, want the service's event for the resolved session", got)
+	}
+	resolveARP(t, []*websocket.Conn{alice, aliceTab2, bob, service}, aliceTab2, ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice-2"})
+	if got := readEvent(t, aliceTab2); got.To != (ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice-2"}) ||
+		got.C2CEv == nil || got.C2CEv.FromSubscriber != "svc" {
+		t.Fatalf("relayed c2c = %+v, want the service's event for the newly resolved session", got)
+	}
+	expectNoEvent(t, service)
 }
 
 func TestRegisterReturnsWhenHubIsDone(t *testing.T) {

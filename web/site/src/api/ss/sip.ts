@@ -5,9 +5,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { AudioGraph } from "@/api/audio/audiograph";
 import type { CameraController } from "@/api/media/camera";
 import { dialerForSender, type DialerHandle } from "../dtmf";
-import { useSIPProxy, type SIPProxy } from "./sipProxy";
+import { useSipTunnel } from "./siptunnelProvider";
 import {
-  WELLKNOWN_SVC_ID_SIP,
   type SIPCallAction,
   type SIPCallDirection,
   type SIPCallEvent,
@@ -15,8 +14,8 @@ import {
   type SIPCallState,
   type SIPMessageEvent,
   type SIPMessageState,
-  type SignallingEvent,
-} from "./types";
+  type SipTunnelEnvelope,
+} from "./siptunnel";
 
 const TERMINAL_CALL_STATES: ReadonlySet<SIPCallState> = new Set([
   "ended",
@@ -222,8 +221,10 @@ export function conciseSIPReason(error: unknown, fallback: string): string {
 }
 
 export interface ExternalSIPTransport {
-  getReadStream(): ReadableStream<SignallingEvent>;
-  getWriteStream(): WritableStream<SignallingEvent>;
+  /** This tab's delivery identity; every envelope carries it. */
+  readonly deliveryId: string;
+  getReadStream(): ReadableStream<SipTunnelEnvelope>;
+  getWriteStream(): WritableStream<SipTunnelEnvelope>;
 }
 
 export interface ExternalSIPClientOptions {
@@ -268,12 +269,14 @@ function failureAbortAction(call: ExternalSIPCall): SIPCallAction {
 }
 
 /**
- * Browser adapter for the external SIP service. It emits only c2s SIP-service
- * events; SIP itself remains entirely on the server. One instance belongs to
- * one SIPProxy incarnation and owns all of its peer connections and media.
+ * Browser adapter for the external SIP service. It exchanges the tunnel's
+ * sipCall/sipMessage envelopes; SIP itself remains entirely in the sip
+ * subcommand. One instance belongs to one SipTunnel incarnation and owns all
+ * of its peer connections and media.
  */
 export class ExternalSIPClient {
   private readonly transport: ExternalSIPTransport;
+  private readonly deliveryId: string;
   private readonly audio: AudioGraph | null;
   private readonly camera: CameraController | null;
   private readonly unsubscribeCamera: (() => void) | null;
@@ -286,13 +289,14 @@ export class ExternalSIPClient {
   private readonly listeners = new Set<
     (snapshot: ExternalSIPSnapshot) => void
   >();
-  private reader: ReadableStreamDefaultReader<SignallingEvent> | null = null;
+  private reader: ReadableStreamDefaultReader<SipTunnelEnvelope> | null = null;
   private writeTail: Promise<void> = Promise.resolve();
   private started = false;
   private closed = false;
 
   constructor(options: ExternalSIPClientOptions) {
     this.transport = options.transport;
+    this.deliveryId = options.transport.deliveryId;
     this.audio = options.audio ?? null;
     this.camera = options.camera ?? null;
     this.createPeerConnection =
@@ -363,11 +367,11 @@ export class ExternalSIPClient {
     if (!this.closed) this.disconnect();
   }
 
-  async handleEvent(event: SignallingEvent): Promise<void> {
-    if (this.closed || event.from?.serviceId !== WELLKNOWN_SVC_ID_SIP) return;
-    const call = event.s2CEv?.sipCall;
+  async handleEvent(event: SipTunnelEnvelope): Promise<void> {
+    if (this.closed) return;
+    const call = event.sipCall;
     if (call !== undefined) await this.handleCallEvent(call);
-    const message = event.s2CEv?.sipMessage;
+    const message = event.sipMessage;
     if (message !== undefined) {
       this.state = reduceSIPMessageEvent(this.state, message, this.now());
       this.publish();
@@ -386,7 +390,7 @@ export class ExternalSIPClient {
     for (const listener of this.listeners) listener(this.snapshot);
   }
 
-  private send(event: SignallingEvent): Promise<void> {
+  private send(event: SipTunnelEnvelope): Promise<void> {
     if (this.closed) {
       return Promise.reject(new Error("External SIP client is closed"));
     }
@@ -405,21 +409,11 @@ export class ExternalSIPClient {
   }
 
   private sendCall(call: SIPCallEvent): Promise<void> {
-    return this.send({
-      from: {},
-      to: { serviceId: WELLKNOWN_SVC_ID_SIP },
-      msgId: this.randomUUID(),
-      c2SEv: { sipCall: call },
-    });
+    return this.send({ deliveryId: this.deliveryId, sipCall: call });
   }
 
   private sendMessageEvent(message: SIPMessageEvent): Promise<void> {
-    return this.send({
-      from: {},
-      to: { serviceId: WELLKNOWN_SVC_ID_SIP },
-      msgId: this.randomUUID(),
-      c2SEv: { sipMessage: message },
-    });
+    return this.send({ deliveryId: this.deliveryId, sipMessage: message });
   }
 
   private patchCall(
@@ -1014,26 +1008,26 @@ export function useExternalSIP(
   audio: AudioGraph | null = null,
   camera: CameraController | null = null,
 ): UseExternalSIPResult {
-  const proxy: SIPProxy | null = useSIPProxy();
+  const tunnel = useSipTunnel();
   const clientRef = useRef<ExternalSIPClient | null>(null);
   const [snapshotState, setSnapshotState] = useState<{
-    proxy: SIPProxy | null;
+    tunnel: typeof tunnel;
     value: ExternalSIPSnapshot;
-  }>({ proxy: null, value: EMPTY_EXTERNAL_SIP_SNAPSHOT });
+  }>({ tunnel: null, value: EMPTY_EXTERNAL_SIP_SNAPSHOT });
 
   useEffect(() => {
-    if (proxy === null) {
+    if (tunnel === null) {
       clientRef.current = null;
       return;
     }
     const client = new ExternalSIPClient({
-      transport: proxy,
+      transport: tunnel,
       audio,
       camera,
     });
     clientRef.current = client;
     const unsubscribe = client.subscribe((value) =>
-      setSnapshotState({ proxy, value }),
+      setSnapshotState({ tunnel, value }),
     );
     client.start();
     return () => {
@@ -1041,7 +1035,7 @@ export function useExternalSIP(
       if (clientRef.current === client) clientRef.current = null;
       client.dispose();
     };
-  }, [proxy, audio, camera]);
+  }, [tunnel, audio, camera]);
 
   const dial = useCallback(
     (input: ExternalSIPDialInput) =>
@@ -1071,7 +1065,7 @@ export function useExternalSIP(
   );
 
   const snapshot =
-    snapshotState.proxy === proxy
+    snapshotState.tunnel === tunnel
       ? snapshotState.value
       : EMPTY_EXTERNAL_SIP_SNAPSHOT;
   return { ...snapshot, dial, accept, decline, end, dtmfFor, sendMessage };

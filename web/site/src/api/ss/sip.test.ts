@@ -18,7 +18,7 @@ vi.mock("react", () => ({
     (mocks.runtime.current as HookRuntime).state(initial),
 }));
 
-vi.mock("./sipProxy", () => ({ useSIPProxy: () => mocks.proxy }));
+vi.mock("./siptunnelProvider", () => ({ useSipTunnel: () => mocks.proxy }));
 import type { AudioGraph } from "@/api/audio/audiograph";
 import type { CameraController } from "@/api/media/camera";
 import {
@@ -30,19 +30,18 @@ import {
   type UseExternalSIPResult,
 } from "./sip";
 import {
-  WELLKNOWN_SVC_ID_SIP,
   type SIPCallEvent,
   type SIPMessageEvent,
-  type SignallingEvent,
-  type SSToClientEv,
-} from "./types";
+  type SipTunnelEnvelope,
+} from "./siptunnel";
 
 class MockTransport {
-  readonly sent: SignallingEvent[] = [];
-  readonly attempted: SignallingEvent[] = [];
+  readonly deliveryId = "delivery-1";
+  readonly sent: SipTunnelEnvelope[] = [];
+  readonly attempted: SipTunnelEnvelope[] = [];
   failAllWrites = false;
   private readonly writeFailures: Error[] = [];
-  readonly write = vi.fn(async (event: SignallingEvent) => {
+  readonly write = vi.fn(async (event: SipTunnelEnvelope) => {
     this.attempted.push(event);
     const failure = this.writeFailures.shift();
     if (this.failAllWrites || failure !== undefined) {
@@ -50,20 +49,20 @@ class MockTransport {
     }
     this.sent.push(event);
   });
-  private controller!: ReadableStreamDefaultController<SignallingEvent>;
-  private readonly stream = new ReadableStream<SignallingEvent>({
+  private controller!: ReadableStreamDefaultController<SipTunnelEnvelope>;
+  private readonly stream = new ReadableStream<SipTunnelEnvelope>({
     start: (controller) => {
       this.controller = controller;
     },
   });
   private closed = false;
 
-  getReadStream(): ReadableStream<SignallingEvent> {
+  getReadStream(): ReadableStream<SipTunnelEnvelope> {
     return this.stream;
   }
 
-  getWriteStream(): WritableStream<SignallingEvent> {
-    return new WritableStream<SignallingEvent>({
+  getWriteStream(): WritableStream<SipTunnelEnvelope> {
+    return new WritableStream<SipTunnelEnvelope>({
       write: (event) => this.write(event),
     });
   }
@@ -74,7 +73,7 @@ class MockTransport {
     }
   }
 
-  receive(event: SignallingEvent): void {
+  receive(event: SipTunnelEnvelope): void {
     if (!this.closed) this.controller.enqueue(event);
   }
 
@@ -183,21 +182,13 @@ function mediaStream(...tracks: MediaStreamTrack[]): MediaStream {
   return new MockMediaStream(tracks) as unknown as MediaStream;
 }
 
-function serverEvent(s2CEv: SSToClientEv): SignallingEvent {
-  return {
-    from: { serviceId: WELLKNOWN_SVC_ID_SIP },
-    to: { userId: "user", userSessionId: "session" },
-    msgId: "server-message",
-    s2CEv,
-  };
+// The service's envelopes as the tunnel delivers them to this delivery.
+function serverCall(call: SIPCallEvent): SipTunnelEnvelope {
+  return { deliveryId: "delivery-1", sipCall: call };
 }
 
-function serverCall(call: SIPCallEvent): SignallingEvent {
-  return serverEvent({ sipCall: call });
-}
-
-function serverMessage(message: SIPMessageEvent): SignallingEvent {
-  return serverEvent({ sipMessage: message });
+function serverMessage(message: SIPMessageEvent): SipTunnelEnvelope {
+  return { deliveryId: "delivery-1", sipMessage: message };
 }
 
 async function flushMicrotasks(): Promise<void> {
@@ -300,14 +291,14 @@ function setup(options: SetupOptions = {}): Setup {
 }
 
 function sentCall(transport: MockTransport, index: number): SIPCallEvent {
-  const event = transport.sent[index]?.c2SEv?.sipCall;
+  const event = transport.sent[index]?.sipCall;
   if (event === undefined) throw new Error(`missing sent call ${index}`);
   return event;
 }
 
 function attemptedCallActions(transport: MockTransport): string[] {
   return transport.attempted.map((event) => {
-    const action = event.c2SEv?.sipCall?.action;
+    const action = event.sipCall?.action;
     if (action === undefined) throw new Error("missing attempted call action");
     return action;
   });
@@ -446,11 +437,7 @@ describe("external SIP protocol and media", () => {
 
     expect(callId).toBe("uuid-1");
     expect(audio.resume).toHaveBeenCalledOnce();
-    expect(transport.sent[0]).toMatchObject({
-      from: {},
-      to: { serviceId: WELLKNOWN_SVC_ID_SIP },
-      msgId: "uuid-2",
-    });
+    expect(transport.sent[0]?.deliveryId).toBe("delivery-1");
     expect(sentCall(transport, 0)).toEqual({
       callId: "uuid-1",
       action: "dial",
@@ -459,7 +446,6 @@ describe("external SIP protocol and media", () => {
       kind: "video",
       sessionDesc: { type: "offer", sdp: "browser-offer" },
     });
-    expect(transport.sent[0]?.c2CEv).toBeUndefined();
     const pc = MockPeerConnection.instances[0];
     expect(pc.transceivers.map(({ kind }) => kind)).toEqual(["audio", "video"]);
 
@@ -1102,14 +1088,13 @@ describe("external SIP protocol and media", () => {
       target: "sip:bob@example.com",
       text: "hello",
     });
-    expect(transport.sent[0]?.c2SEv?.sipMessage).toEqual({
+    expect(transport.sent[0]?.sipMessage).toEqual({
       messageId: "uuid-1",
       credentialId: "credential-1",
       target: "sip:bob@example.com",
       text: "hello",
       action: "send",
     });
-    expect(transport.sent[0]?.c2CEv).toBeUndefined();
     expect(client.getSnapshot().messages[0]?.state).toBe("sending");
 
     await client.handleEvent(
@@ -1164,17 +1149,16 @@ describe("external SIP protocol and media", () => {
     expect(pc.close).toHaveBeenCalledOnce();
   });
 
-  it("ignores events that did not come from the external SIP service", async () => {
+  it("ignores tunnel control envelopes that carry no call or message", async () => {
     const { client } = setup();
-    const event = serverCall({
-      callId: "forged",
-      direction: "incoming",
-      state: "ringing",
+    await client.handleEvent({ deliveryId: "delivery-1", helloAck: true });
+    await client.handleEvent({
+      deliveryId: "delivery-1",
+      ping: { pingId: "p", sequenceNumber: 1 },
     });
-    event.from = { serviceId: "another-service" };
-
-    await client.handleEvent(event);
+    await client.handleEvent({ deliveryId: "delivery-1", bye: true });
     expect(client.getSnapshot().calls).toEqual({});
+    expect(client.getSnapshot().messages).toEqual([]);
   });
 
   it("uses empty ICE configuration for each replacement client after reconnect", async () => {

@@ -1,12 +1,17 @@
 package main
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alecthomas/kong"
+
+	"personal-site/pkg/siptunnel"
 )
 
 func TestStereoOpusPCFactoryUsesEmptyICE(t *testing.T) {
@@ -97,5 +102,91 @@ func TestBotCommandsRejectMissingWrongOrEmptySections(t *testing.T) {
 				t.Fatalf("Run error = %v, want text %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+func TestSipCommandParsesIndependentRuntimeConfig(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "userSip.xml")
+	if err := os.WriteFile(configPath, []byte(`<serverConfig/>`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var cli CLI
+	parser, err := kong.New(&cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parser.Parse([]string{
+		"sip",
+		"--config-xml=" + configPath,
+		"--webrtc-udp-mux-listen-address=:18976",
+		"--webrtc-public-ip=192.0.2.10",
+		"--webrtc-public-ip=2001:db8::10",
+	}); err != nil {
+		t.Fatalf("parse sip: %v", err)
+	}
+	if cli.Sip.ConfigXML != configPath || cli.Sip.WebRTCUDPMuxListenAddress != ":18976" ||
+		len(cli.Sip.WebRTCPublicIPs) != 2 || cli.Sip.WebRTCPublicIPs[1] != "2001:db8::10" {
+		t.Fatalf("sip runtime config = %#v", cli.Sip)
+	}
+}
+
+func TestSipCommandRejectsMissingWrongOrEmptySections(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		document string
+	}{
+		{"missing", `<serverConfig/>`},
+		{"wrong section", `<serverConfig><echoBot url="ws://site/api/ss/ws" jwt="token"/></serverConfig>`},
+		{"empty identity", `<serverConfig><userSip url="" jwt=""/></serverConfig>`},
+		{"empty jwt", `<serverConfig><userSip url="ws://site/api/ss/ws" jwt=""/></serverConfig>`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "userSip.xml")
+			if err := os.WriteFile(path, []byte(tc.document), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := SipCmd{ConfigXML: path}
+			if err := cmd.Run(&CLI{}); err == nil || !strings.Contains(err.Error(), "sip: independent config") {
+				t.Fatalf("Run error = %v, want an independent config error", err)
+			}
+		})
+	}
+}
+
+func TestCheckSipServiceToken(t *testing.T) {
+	token := func(payload string) string {
+		encode := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+		return encode(`{"alg":"HS256"}`) + "." + encode(payload) + "." + encode("signature")
+	}
+	service := string(siptunnel.ServiceUserID)
+	for _, tc := range []struct {
+		name    string
+		token   string
+		wantErr string
+	}{
+		{"service identity", token(`{"sub":"` + service + `","username":"sip"}`), ""},
+		{"no expiry", token(`{"sub":"` + service + `","exp":0}`), ""},
+		{"foreign identity", token(`{"sub":"bot:sip"}`), "must be signed with --sub " + service},
+		{"expired", token(`{"sub":"` + service + `","exp":` + "1" + `}`), "expired"},
+		{"not a jwt", "opaque-token", "is not a JWT"},
+		{"payload not base64url", "a.!!!.c", "not base64url"},
+		{"payload not json", token("not json"), "not JSON"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkSipServiceToken(tc.token)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("checkSipServiceToken = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("checkSipServiceToken = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+	// A token whose expiry is still ahead passes.
+	expiry := time.Now().Add(time.Hour).Unix()
+	if err := checkSipServiceToken(token(`{"sub":"` + service + `","exp":` + strconv.FormatInt(expiry, 10) + `}`)); err != nil {
+		t.Fatalf("valid token rejected: %v", err)
 	}
 }

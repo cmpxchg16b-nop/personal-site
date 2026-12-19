@@ -5,12 +5,13 @@ import type { ReactNode } from "react";
 import { AudioGraphProvider } from "@/api/audio/audiograph";
 import { CameraProvider } from "@/api/media/camera";
 import { SSProxyProvider } from "@/api/ss/react";
-import { SIPProxyProvider } from "@/api/ss/sipProxy";
+import { SipTunnelProvider } from "@/api/ss/siptunnelProvider";
 
-// The /chat segment owns separate signalling-server and external-SIP sockets:
-// mounting it connects both (retrying until each handshake succeeds). The
-// SSProxy singleton survives leaving the segment and is reused on return while
-// still connected; SIP has its own independent connection cache and lifecycle.
+// The /chat segment owns the signalling-server socket and the user-level SIP
+// tunnel that rides on it: mounting it connects the SSProxy singleton
+// (retrying until the handshake succeeds) and, per socket, a SipTunnel that
+// carries SIP signalling as opaque c2c payloads. The SSProxy singleton
+// survives leaving the segment and is reused on return while still connected.
 //
 // The segment likewise provides the audio graph singleton the voice
 // calls run through (see api/audio/audiograph.tsx); unlike the proxy it
@@ -19,11 +20,11 @@ import { SIPProxyProvider } from "@/api/ss/sipProxy";
 export default function ChatLayout({ children }: { children: ReactNode }) {
   return (
     <SSProxyProvider>
-      <SIPProxyProvider>
+      <SipTunnelProvider>
         <CameraProvider>
           <AudioGraphProvider>{children}</AudioGraphProvider>
         </CameraProvider>
-      </SIPProxyProvider>
+      </SipTunnelProvider>
     </SSProxyProvider>
   );
 }

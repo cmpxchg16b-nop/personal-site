@@ -312,17 +312,17 @@ describe("learned provider routing", () => {
     writer.releaseLock();
   });
 
-  it("preserves an explicit SIP destination", async () => {
+  it("preserves an explicit destination", async () => {
     const { ws, proxy } = await connect(identity, {
       serviceId: "custom-provider",
     });
     const writer = proxy.getWriteStream().getWriter();
     const event: SignallingEvent = {
       from: {},
-      to: { serviceId: "explicit-sip-provider" },
-      msgId: "sip",
+      to: { serviceId: "explicit-provider" },
+      msgId: "explicit",
       c2SEv: {
-        sipCall: { callId: "call", action: "dial", target: "destination" },
+        ping: { pingId: "p", sequenceNumber: 1, ackSequenceNumber: 0 },
       },
     };
 

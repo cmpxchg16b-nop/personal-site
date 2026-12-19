@@ -167,6 +167,26 @@
              by the CLI's /yellow-page command so a user can pick a
              callee without memorizing numbers. See yellowPageType. -->
         <xsd:element name="sipBot" type="sipBotType" minOccurs="0" />
+        <!-- The user-level SIP service, deployed as its own process
+             (`personal-site sip`): it owns every user's SIP credentials,
+             their server-side REGISTER lifecycle, outbound and inbound
+             calls, pager-mode MESSAGEs and the browser WebRTC answerers.
+             It is an ordinary signalling client of the WebSocket endpoint
+             url points at — typically this server's own /api/ss/ws — and
+             reaches browsers only through opaque c2c payloads in the
+             invisible sip channel (docs/user-sip-tunnel-design.md).
+
+             jwt is its static session token, sent as a bearer token on the
+             handshake; its subject must be the well-known sip service
+             identity (pkg/siptunnel.ServiceUserID), because the transport
+             derives the service's subscriber id in the sip channel from
+             the authenticated session and browsers authenticate the
+             service by it.
+
+             keepAliveInterval, replyTimeout, reconnectInterval,
+             pingInterval and pongTimeout are Go time.Duration strings
+             (e.g. "5s"); empty selects the code-side default. -->
+        <xsd:element name="userSip" type="userSipType" minOccurs="0" />
       </xsd:sequence>
       <!-- Whether to flood signalling events addressed to a complete but
            unknown (userId, userSessionId) pair to every current WebSocket
@@ -205,6 +225,18 @@
     <xsd:attribute name="memberListInterval" type="xsd:string" use="optional" />
     <xsd:attribute name="replyTimeout" type="xsd:string" use="optional" />
     <xsd:attribute name="reconnectInterval" type="xsd:string" use="optional" />
+  </xsd:complexType>
+
+  <!-- The user-level SIP service's configuration; see the userSip element
+       above. -->
+  <xsd:complexType name="userSipType">
+    <xsd:attribute name="url" type="xsd:string" use="required" />
+    <xsd:attribute name="jwt" type="xsd:string" use="required" />
+    <xsd:attribute name="keepAliveInterval" type="xsd:string" use="optional" />
+    <xsd:attribute name="replyTimeout" type="xsd:string" use="optional" />
+    <xsd:attribute name="reconnectInterval" type="xsd:string" use="optional" />
+    <xsd:attribute name="pingInterval" type="xsd:string" use="optional" />
+    <xsd:attribute name="pongTimeout" type="xsd:string" use="optional" />
   </xsd:complexType>
 
   <!-- The music bot's configuration: a bot client (botClientType)

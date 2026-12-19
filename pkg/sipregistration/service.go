@@ -14,6 +14,7 @@ import (
 
 	"personal-site/pkg/models/ss"
 	"personal-site/pkg/rtc"
+	"personal-site/pkg/siptunnel"
 
 	"github.com/emiago/diago"
 	"github.com/emiago/diago/media"
@@ -38,12 +39,13 @@ const (
 	maxSIPTerminalReason     = 160
 )
 
-// Bridge is the WebSocket delivery surface used by Service. Implementations
-// must queue independently copied events and must not call back synchronously
-// into Service while a delivery request is in flight.
+// Bridge is the browser delivery surface used by Service — the tunnel to the
+// independently deployed sip subcommand's signalling client (pkg/siptunnel).
+// Implementations must queue independently copied events and must not call
+// back synchronously into Service while a delivery request is in flight.
 type Bridge interface {
-	FanoutSIP(context.Context, ss.UserId, *ss.SIPCallEvent, *ss.SIPMessageEvent) ([]string, error)
-	SendSIP(context.Context, string, *ss.SIPCallEvent, *ss.SIPMessageEvent) (bool, error)
+	FanoutSIP(context.Context, ss.UserId, *siptunnel.SIPCallEvent, *siptunnel.SIPMessageEvent) ([]string, error)
+	SendSIP(context.Context, string, *siptunnel.SIPCallEvent, *siptunnel.SIPMessageEvent) (bool, error)
 }
 
 // ServiceOption configures a user SIP Service before it starts serving work.
@@ -192,8 +194,8 @@ type serviceWork struct {
 	kind       serviceWorkKind
 	userID     ss.UserId
 	deliveryID string
-	call       *ss.SIPCallEvent
-	message    *ss.SIPMessageEvent
+	call       *siptunnel.SIPCallEvent
+	message    *siptunnel.SIPMessageEvent
 }
 
 type callTermination struct {
@@ -368,9 +370,10 @@ func (s *Service) SetBridge(bridge Bridge) {
 	}
 }
 
-// HandleSIP implements websocket_sip.SIPHandler without waiting on the service
-// queue or performing any network operation on the hub goroutine.
-func (s *Service) HandleSIP(userID ss.UserId, deliveryID string, call *ss.SIPCallEvent, message *ss.SIPMessageEvent) {
+// HandleSIP is the sip side of siptunnel.Handler: it enqueues the browser
+// event without waiting on the service queue or performing any network
+// operation on the tunnel's read loop.
+func (s *Service) HandleSIP(userID ss.UserId, deliveryID string, call *siptunnel.SIPCallEvent, message *siptunnel.SIPMessageEvent) {
 	if (call == nil) == (message == nil) {
 		return
 	}
@@ -384,13 +387,13 @@ func (s *Service) HandleSIP(userID ss.UserId, deliveryID string, call *ss.SIPCal
 	s.enqueue(work)
 }
 
-// SIPDisconnected implements websocket_sip.SIPHandler. Delivery ownership is
-// resolved asynchronously against the current call generation.
+// SIPDisconnected is the sip side of siptunnel.Handler. Delivery ownership
+// is resolved asynchronously against the current call generation.
 func (s *Service) SIPDisconnected(deliveryID string) {
 	s.enqueue(serviceWork{kind: serviceWorkDisconnect, deliveryID: deliveryID})
 }
 
-func cloneSIPCallEvent(event *ss.SIPCallEvent) *ss.SIPCallEvent {
+func cloneSIPCallEvent(event *siptunnel.SIPCallEvent) *siptunnel.SIPCallEvent {
 	copy := *event
 	if event.SessionDesc != nil {
 		description := *event.SessionDesc
@@ -524,7 +527,7 @@ func hubContext(parent context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(parent, defaultSIPHubTimeout)
 }
 
-func (s *Service) sendCall(deliveryID string, event *ss.SIPCallEvent) {
+func (s *Service) sendCall(deliveryID string, event *siptunnel.SIPCallEvent) {
 	bridge := s.bridgeSnapshot()
 	if bridge == nil || deliveryID == "" {
 		return
@@ -536,7 +539,7 @@ func (s *Service) sendCall(deliveryID string, event *ss.SIPCallEvent) {
 	}
 }
 
-func (s *Service) sendMessage(deliveryID string, event *ss.SIPMessageEvent) {
+func (s *Service) sendMessage(deliveryID string, event *siptunnel.SIPMessageEvent) {
 	bridge := s.bridgeSnapshot()
 	if bridge == nil || deliveryID == "" {
 		return
@@ -548,8 +551,8 @@ func (s *Service) sendMessage(deliveryID string, event *ss.SIPMessageEvent) {
 	}
 }
 
-func (s *Service) eventFor(call *serviceCall, state, reason string) *ss.SIPCallEvent {
-	return &ss.SIPCallEvent{
+func (s *Service) eventFor(call *serviceCall, state, reason string) *siptunnel.SIPCallEvent {
+	return &siptunnel.SIPCallEvent{
 		CallId:       call.id,
 		CredentialId: call.credential.ID,
 		Target:       call.remoteURI,
@@ -678,7 +681,7 @@ func (s *Service) cancelCallsForRuntime(runtime operationRuntime) {
 	}
 }
 
-func (s *Service) processCall(userID ss.UserId, deliveryID string, event *ss.SIPCallEvent) {
+func (s *Service) processCall(userID ss.UserId, deliveryID string, event *siptunnel.SIPCallEvent) {
 	if event.Action == "dial" {
 		s.processDial(userID, deliveryID, event)
 		return
@@ -697,11 +700,11 @@ func (s *Service) processCall(userID ss.UserId, deliveryID string, event *ss.SIP
 	}
 }
 
-func (s *Service) processDial(userID ss.UserId, deliveryID string, event *ss.SIPCallEvent) {
+func (s *Service) processDial(userID ss.UserId, deliveryID string, event *siptunnel.SIPCallEvent) {
 	if !validBrowserUUID(event.CallId) || !validServiceID(deliveryID) || len(deliveryID) > maxSIPDeliveryIDBytes {
 		return
 	}
-	failure := &ss.SIPCallEvent{
+	failure := &siptunnel.SIPCallEvent{
 		CallId: event.CallId, CredentialId: event.CredentialId, Target: event.Target, Kind: event.Kind,
 		Direction: "outgoing", State: "failed", Reason: "invalid dial request",
 	}
@@ -1107,11 +1110,11 @@ func (s *Service) validateMediaIP(_ Credential, ip net.IP) error {
 	return nil
 }
 
-func (s *Service) processMessage(userID ss.UserId, deliveryID string, event *ss.SIPMessageEvent) {
+func (s *Service) processMessage(userID ss.UserId, deliveryID string, event *siptunnel.SIPMessageEvent) {
 	if event.Action != "send" || !validBrowserUUID(event.MessageId) || !validServiceID(deliveryID) || len(deliveryID) > maxSIPDeliveryIDBytes {
 		return
 	}
-	result := &ss.SIPMessageEvent{
+	result := &siptunnel.SIPMessageEvent{
 		MessageId: event.MessageId, CredentialId: event.CredentialId, Target: event.Target, Text: event.Text,
 		Direction: "outgoing", State: "failed", CreatedAt: float64(s.now().UnixNano()) / 1e9,
 	}
@@ -1402,7 +1405,7 @@ func (s *Service) finishInbound(call *serviceCall, termination callTermination) 
 	})
 }
 
-func (s *Service) processAccept(call *serviceCall, deliveryID string, event *ss.SIPCallEvent) {
+func (s *Service) processAccept(call *serviceCall, deliveryID string, event *siptunnel.SIPCallEvent) {
 	if call.direction != "incoming" {
 		return
 	}
@@ -1609,7 +1612,7 @@ func (s *Service) handleInboundMessage(credential Credential, request *sip.Reque
 		return statusTemporarilyUnavailable, "Temporarily Unavailable", nil
 	}
 	now := s.now()
-	event := &ss.SIPMessageEvent{
+	event := &siptunnel.SIPMessageEvent{
 		MessageId:    s.newUUID(),
 		CredentialId: credential.ID,
 		Target:       sipHeaderURI(request.From()),

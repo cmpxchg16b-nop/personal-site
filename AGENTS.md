@@ -31,10 +31,27 @@ substantial work, use one or more session notes as concise records:
    the work is complete, still in progress, or blocked, and record useful next
    steps when applicable.
 
+Record intermittent failures, defects, data races, and regressions met while
+testing honestly in the note: what was observed, how often it happened, and
+whether it reproduces without the session's changes. When the session's own
+changes are the likely cause, investigate and fix it first; whatever is not
+caused by them must still be written down, so that it can be investigated and
+fixed later.
+
 The note or notes are part of the deliverable, not an optional postscript. Keep
 them factual and concise enough to remain useful to the next session.
 Never write running narratives, command-by-command logs, or chronological
 execution diaries in notes. Record only key decisions, outcomes, and risks.
+
+## File edits and debugging
+
+- Change files with the agent's native file tools (`read`, `write`, `edit`,
+  `apply_patch`), not with shell commands or scripts, unless there is really no
+  other way. Command-line edits leave no tool-level trace, which makes them
+  hard to audit and hard to recover.
+- When debugging the frontend, prefer the dev server with hot reload instead
+  of rebuilding the static export after every change. Build only when a build
+  artifact is actually needed.
 
 ## Privacy and naming
 

@@ -383,4 +383,31 @@
     </yellowPage>
   </sipBot>
   -->
+
+  <!-- The user-level SIP service (optional), deployed as its own process with
+       its own document: it owns every user's SIP credentials, their
+       server-side REGISTER lifecycle, calls, MESSAGEs and the browser WebRTC
+       answerers, and reaches browsers only through opaque c2c payloads in the
+       invisible sip channel (docs/user-sip-tunnel-design.md). Copy this
+       element into that document, then run:
+         personal-site sip --config-xml=/path/userSip.xml \
+           --webrtc-udp-mux-listen-address=:18976 \
+           --webrtc-public-ip=192.0.2.10 \
+           --webrtc-public-ip=2001:db8::10
+
+       jwt is its static session token, and its subject must be the well-known
+       sip service identity (pkg/siptunnel.ServiceUserID): issue one with
+         personal-site sign --sub 72a47f35-462e-4dc9-9096-3014a89ec54b --username sip
+       The optional duration attributes are Go time.Duration strings (e.g.
+       "5s"); empty selects the code-side default.
+  <userSip
+    url="ws://personal-site:18972/api/ss/ws"
+    jwt=""
+    keepAliveInterval="5s"
+    replyTimeout="5s"
+    reconnectInterval="5s"
+    pingInterval="5s"
+    pongTimeout="15s"
+  />
+  -->
 </serverConfig>

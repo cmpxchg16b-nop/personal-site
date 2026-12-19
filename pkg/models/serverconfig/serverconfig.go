@@ -54,6 +54,10 @@ type ServerConfigXML struct {
 	// built-in sip bot is wired only when the element is present and
 	// carries a url and a jwt (see cmd/server).
 	SipBot *SipBotXML `xml:"sipBot"`
+	// UserSip is nil when the document has no <userSip/> element; the
+	// independently deployed user-level SIP service (the `sip` subcommand)
+	// requires it with a non-empty url and jwt.
+	UserSip *UserSipXML `xml:"userSip"`
 }
 
 // OIDCLoginOptionsXML mirrors the <oidcLoginOptions/> section of
@@ -217,6 +221,31 @@ type SipBotXML struct {
 	// YellowPage is nil when the element carries no <yellowPage/> child;
 	// the bot's /yellow-page command then answers that the page is empty.
 	YellowPage *YellowPageXML `xml:"yellowPage"`
+}
+
+// UserSipXML mirrors the <userSip/> section of serverConfig.xml: the
+// user-level SIP service's own independent document. It is an ordinary
+// signalling client of the WebSocket endpoint URL points at — typically
+// the main server's /api/ss/ws — authenticated with a static session token
+// whose subject is the well-known sip service identity
+// (pkg/siptunnel.ServiceUserID). The duration attributes are Go
+// time.Duration strings parsed with ParseDuration; empty selects the
+// wiring's default.
+type UserSipXML struct {
+	URL string `xml:"url,attr"`
+	JWT string `xml:"jwt,attr"`
+	// KeepAliveInterval renews the service's membership of the sip
+	// channel; ReplyTimeout bounds the registration reply.
+	KeepAliveInterval string `xml:"keepAliveInterval,attr"`
+	ReplyTimeout      string `xml:"replyTimeout,attr"`
+	// ReconnectInterval is how long to wait before re-establishing a lost
+	// signalling connection.
+	ReconnectInterval string `xml:"reconnectInterval,attr"`
+	// PingInterval is how often every browser delivery is probed for
+	// liveness; PongTimeout is how long a delivery may stay silent before
+	// the service ends it.
+	PingInterval string `xml:"pingInterval,attr"`
+	PongTimeout  string `xml:"pongTimeout,attr"`
 }
 
 // SipCredentialPoolXML mirrors the <sipCredentialPool/> child of the

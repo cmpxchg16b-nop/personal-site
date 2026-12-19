@@ -21,6 +21,7 @@ import (
 	"context"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -60,13 +61,37 @@ const (
 	// use it to select the provider's default address.
 	WellKnownSvcId_MAIN_SS ServiceId = "253dc952-a55b-4d01-a885-c5e240e95fdb"
 
-	// WellKnownSvcIdSIP is the well-known service id of the user SIP service.
-	WellKnownSvcIdSIP ServiceId = "6ad2a70f-61e6-4b0b-85a0-e028f8f0a65b"
-
 	// WellKnownChIdMain is the well-known channel id of the main channel;
 	// a SS implementation should at least implement the main channel.
 	WellKnownChIdMain ChannelId = "f887f5b0-7b78-4ceb-a051-f42879f9d98e"
+
+	// WellKnownChIdSIP is the well-known channel id of the invisible sip
+	// channel: the identity namespace through which browsers and the
+	// independently deployed sip subcommand exchange opaque c2c payloads
+	// (docs/user-sip-tunnel-design.md). The id was generated once and is
+	// permanent.
+	WellKnownChIdSIP ChannelId = "9d9c3749-01bb-4028-aaf7-f3497c5b112d"
 )
+
+// IdentitySubscriberID returns a session's layer-3 subscriber id in an
+// identity namespace: the session's email when its token carries one,
+// otherwise its subject id. The transport derives it from the authenticated
+// session and stamps it onto the session's registrations and c2c sources
+// there; clients never choose it.
+func IdentitySubscriberID(email, subjectID string) SubscriberId {
+	if value := strings.ToLower(strings.TrimSpace(email)); value != "" {
+		return SubscriberId(value)
+	}
+	return SubscriberId(strings.TrimSpace(subjectID))
+}
+
+// IsIdentityChannel reports whether id names a channel whose subscriber ids
+// are authenticated identities. In such a channel a subscriber id is bound
+// to one user and may be held by several of that user's sessions; the
+// transport stamps the source addresses. Layer-3 to layer-2 resolution is
+// still ARP: registration addresses are registration state, never a
+// substitute for it.
+func IsIdentityChannel(id ChannelId) bool { return id == WellKnownChIdSIP }
 
 // EPAddr is a packed address struct. When the message is constructed in
 // the browser, the client can leave UserId/UserSessionId empty and the
@@ -147,40 +172,6 @@ type ClientToSSListChannelMembers struct {
 // messages, all inReplyTo the request.
 type ClientToSSListChannels struct{}
 
-// SIPCallEvent carries a user-SIP call action or state, including WebRTC
-// negotiation when the action or state requires it.
-type SIPCallEvent struct {
-	CallId          string                     `json:"callId"`
-	CredentialId    string                     `json:"credentialId,omitempty"`
-	Target          string                     `json:"target,omitempty"`
-	Kind            string                     `json:"kind,omitempty"`
-	Action          string                     `json:"action,omitempty"`
-	Direction       string                     `json:"direction,omitempty"`
-	State           string                     `json:"state,omitempty"`
-	LocalUri        string                     `json:"localUri,omitempty"`
-	RemoteUri       string                     `json:"remoteUri,omitempty"`
-	RemoteName      string                     `json:"remoteName,omitempty"`
-	Reason          string                     `json:"reason,omitempty"`
-	SessionDesc     *webrtc.SessionDescription `json:"sessionDesc,omitempty"`
-	RTCICECandidate *webrtc.ICECandidateInit   `json:"rtcICECandidate,omitempty"`
-}
-
-// SIPMessageEvent carries a user-SIP MESSAGE action or delivery state.
-// CreatedAt is Unix time in seconds, with a fractional part when available.
-type SIPMessageEvent struct {
-	MessageId    string  `json:"messageId"`
-	CredentialId string  `json:"credentialId,omitempty"`
-	Target       string  `json:"target,omitempty"`
-	Text         string  `json:"text,omitempty"`
-	Action       string  `json:"action,omitempty"`
-	Direction    string  `json:"direction,omitempty"`
-	State        string  `json:"state,omitempty"`
-	LocalUri     string  `json:"localUri,omitempty"`
-	RemoteUri    string  `json:"remoteUri,omitempty"`
-	Reason       string  `json:"reason,omitempty"`
-	CreatedAt    float64 `json:"createdAt,omitempty"`
-}
-
 // ClientToSSEv is a client-to-signalling-server event.
 type ClientToSSEv struct {
 	Register         *ClientToSSRegEv            `json:"register,omitempty"`
@@ -205,12 +196,6 @@ type ClientToSSEv struct {
 
 	// ListChannels asks for the channels of the server.
 	ListChannels *ClientToSSListChannels `json:"listChannels,omitempty"`
-
-	// SIPCall carries a user-SIP call action for the external SIP service.
-	SIPCall *SIPCallEvent `json:"sipCall,omitempty"`
-
-	// SIPMessage carries a user-SIP MESSAGE action for the external SIP service.
-	SIPMessage *SIPMessageEvent `json:"sipMessage,omitempty"`
 }
 
 // ErrorCode is the well-defined code of an SSToClientErrEv.
@@ -307,12 +292,6 @@ type SSToClientEv struct {
 	// ChannelListResult is one page of the answer to a listChannels
 	// request.
 	ChannelListResult *SSToClientChannelListResult `json:"channelListResult,omitempty"`
-
-	// SIPCall carries a user-SIP call state from the external SIP service.
-	SIPCall *SIPCallEvent `json:"sipCall,omitempty"`
-
-	// SIPMessage carries a user-SIP MESSAGE state from the external SIP service.
-	SIPMessage *SIPMessageEvent `json:"sipMessage,omitempty"`
 }
 
 // UserProfile is the profile data the SS holds about a registered
@@ -455,6 +434,13 @@ type ClientToClientEv struct {
 	// Call is a SIP-subset call dialog or call-status UI amendment.
 	Call *ClientToClientCallEv `json:"call,omitempty"`
 
+	// Opaque is a payload the signalling server relays without interpreting
+	// it. It is deliberately a plain string, not a structured type: only the
+	// communicating endpoints know what it encodes (the user-level SIP
+	// tunnel's JSON envelope, docs/user-sip-tunnel-design.md), and the server
+	// carries it verbatim.
+	Opaque string `json:"opaque,omitempty"`
+
 	// Ping is an out-of-band ping message.
 	Ping *PingPongMsg `json:"ping,omitempty"`
 
@@ -497,7 +483,8 @@ type SignallingServiceProvider interface {
 }
 
 // SimpleOnMemorySSProvider is an in-memory SignallingServiceProvider
-// that implements only the main channel (WellKnownChIdMain).
+// that implements the main channel (WellKnownChIdMain) and the invisible
+// sip identity channel (WellKnownChIdSIP).
 //
 // It follows the CSP pattern: the single Run goroutine owns all state on
 // its own stack and is fed exclusively by inMsg (the service channel),
@@ -547,6 +534,9 @@ const DefaultSubscriberAging = 30 * time.Second
 // mainChannelName is the profile name of the well-known main channel.
 const mainChannelName = "main"
 
+// sipChannelName is the profile name of the invisible sip channel.
+const sipChannelName = "sip"
+
 // The automatic subscriber id assignment range: a registration with an
 // empty subscriber id is assigned the next free id in
 // [autoSubscriberIdRangeStart, autoSubscriberIdRangeEnd).
@@ -594,6 +584,7 @@ func (p *SimpleOnMemorySSProvider) Run(ctx context.Context, inMsg <-chan *Signal
 	// is handled sequentially, so no mutex is needed anywhere.
 	channels := map[ChannelId]*channelState{
 		WellKnownChIdMain: newChannelState(mainChannelName, true),
+		WellKnownChIdSIP:  newIdentityChannelState(sipChannelName),
 	}
 	pending := make(map[arpKey]*pendingARP)
 	arpTicker := time.NewTicker(arpRequestRetryInterval)
@@ -671,7 +662,10 @@ func (p *SimpleOnMemorySSProvider) handleRegister(ctx context.Context, channels 
 	ch, ok := channels[reg.ChannelId]
 	if !ok {
 		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeChannelNotFound,
-			"channel not found; currently only the main channel is implemented, please specify the correct channel id"))
+			"channel not found, please specify the correct channel id"))
+	}
+	if ch.identity {
+		return p.handleIdentityRegister(ctx, ch, ev, outMsg)
 	}
 	now := time.Now()
 	// An empty subscriber id asks the SS to assign one, sequentially,
@@ -736,6 +730,44 @@ func (p *SimpleOnMemorySSProvider) handleRegister(ctx context.Context, channels 
 	}}))
 }
 
+// handleIdentityRegister registers or refreshes one session of an identity
+// subscriber. The transport has already stamped the subscriber id from the
+// authenticated session; the provider binds it to the session's user, lets
+// several sessions of that user hold it at once, and applies no username
+// uniqueness rule — the id itself is the identity. Registering resolves
+// nothing: a session's layer-2 address is learned by ARP when a relay first
+// needs it, exactly as in any other channel.
+func (p *SimpleOnMemorySSProvider) handleIdentityRegister(ctx context.Context, ch *channelState, ev *SignallingEvent, outMsg chan<- *SignallingEvent) bool {
+	reg := ev.C2SEv.Register
+	if reg.SubscriberId == "" || ev.From.UserId == "" || ev.From.UserSessionId == "" {
+		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeSubscriberNotFound,
+			"an identity channel requires an authenticated subscriber id"))
+	}
+	visible := reg.Visible == nil || *reg.Visible
+	now := time.Now()
+	sub := ch.subscribers[reg.SubscriberId]
+	if sub != nil && sub.userID != ev.From.UserId {
+		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeSubscriberIdIsRegistered,
+			"subscriber id has already been registered by another user"))
+	}
+	if sub == nil {
+		sub = &subscriberState{
+			id:       reg.SubscriberId,
+			userID:   ev.From.UserId,
+			sessions: make(map[UserSessionId]*identitySession),
+		}
+		ch.subscribers[reg.SubscriberId] = sub
+	}
+	sub.sessions[ev.From.UserSessionId] = &identitySession{addr: ev.From, lastActive: now}
+	sub.username = reg.Username
+	sub.visible = visible
+	return p.send(ctx, outMsg, p.reply(ev, &SSToClientEv{RegisterResult: &RegisterResult{
+		ChannelId:    reg.ChannelId,
+		SubscriberId: reg.SubscriberId,
+		Visible:      &visible,
+	}}))
+}
+
 // handleChannelKeepAlive renews the named subscriber's membership. Only the
 // authenticated registration tuple may renew it; unknown or mismatched
 // registrations tell the caller that it must register again.
@@ -744,6 +776,15 @@ func (p *SimpleOnMemorySSProvider) handleChannelKeepAlive(ctx context.Context, c
 	ch, ok := channels[ka.ChannelId]
 	if !ok {
 		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeChannelNotFound, "channel not found"))
+	}
+	if ch.identity {
+		sub := ch.liveIdentity(ka.SubscriberId, time.Now(), p.aging)
+		if sub == nil || !sub.holdsSession(ev.From) {
+			return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeSubscriberNotFound,
+				"subscriber not found in the given channel"))
+		}
+		sub.touchSession(ev.From, time.Now())
+		return true
 	}
 	sub := ch.live(ka.SubscriberId, time.Now(), p.aging)
 	if sub == nil {
@@ -769,7 +810,7 @@ func (p *SimpleOnMemorySSProvider) handleQueryProfile(ctx context.Context, chann
 	if !ok {
 		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeChannelNotFound, "channel not found"))
 	}
-	sub := ch.live(query.SubscriberId, time.Now(), p.aging)
+	sub := ch.resolve(query.SubscriberId, time.Now(), p.aging)
 	if sub == nil {
 		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeSubscriberNotFound,
 			"subscriber not found in the given channel"))
@@ -897,7 +938,10 @@ func (p *SimpleOnMemorySSProvider) handleRelay(ctx context.Context, channels map
 	ch, ok := channels[c2c.ChannelId]
 	if !ok {
 		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeChannelNotFound,
-			"channel not found; currently only the main channel is implemented, please specify the correct channel id"))
+			"channel not found, please specify the correct channel id"))
+	}
+	if ch.identity {
+		return p.handleIdentityRelay(ctx, pending, ch, ev, outMsg)
 	}
 	now := time.Now()
 	if ch.live(c2c.FromSubscriber, now, p.aging) == nil {
@@ -932,6 +976,64 @@ func (p *SimpleOnMemorySSProvider) handleRelay(ctx context.Context, channels map
 	return p.send(ctx, outMsg, ev)
 }
 
+// handleIdentityRelay relays one c2c event between identity subscribers. The
+// source must be one of the sender's own registered sessions. The destination
+// is resolved by ARP exactly like any other subscriber — registration
+// addresses are registration state, never a substitute for it — and every
+// layer-2 address the identity's sessions have answered with receives its own
+// independent copy.
+func (p *SimpleOnMemorySSProvider) handleIdentityRelay(ctx context.Context, pending map[arpKey]*pendingARP, ch *channelState, ev *SignallingEvent, outMsg chan<- *SignallingEvent) bool {
+	c2c := ev.C2CEv
+	now := time.Now()
+	from := ch.liveIdentity(c2c.FromSubscriber, now, p.aging)
+	if from == nil || from.userID != ev.From.UserId || !from.holdsSession(ev.From) {
+		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeSubscriberNotFound,
+			"from subscriber not found in the given channel"))
+	}
+	from.touchSession(ev.From, now)
+	to := ch.liveIdentity(c2c.ToSubscriber, now, p.aging)
+	if to == nil {
+		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeSubscriberNotFound,
+			"to subscriber not found in the given channel"))
+	}
+	learned := to.learned()
+	key := arpKey{channelId: c2c.ChannelId, subscriberId: c2c.ToSubscriber}
+	entry := pending[key]
+	if len(learned) == len(to.sessions) {
+		// Every registered session is resolved; nothing is left to ask for.
+		delete(pending, key)
+		return p.deliverTo(ctx, ev, learned, outMsg)
+	}
+	if entry == nil {
+		entry = &pendingARP{expires: now.Add(arpPendingLifetime)}
+		pending[key] = entry
+	}
+	if len(entry.events) < maxPendingARPEvents {
+		entry.events = append(entry.events, ev)
+	}
+	// Sessions that are already resolved receive the event now; it stays
+	// pending only for the sessions whose layer-2 address is still unknown.
+	if len(learned) > 0 && !p.deliverTo(ctx, ev, learned, outMsg) {
+		return false
+	}
+	if entry.requestId != "" {
+		return true
+	}
+	return p.sendARPRequest(ctx, key, entry, now, outMsg)
+}
+
+// deliverTo emits one independent copy of ev per resolved layer-2 address.
+func (p *SimpleOnMemorySSProvider) deliverTo(ctx context.Context, ev *SignallingEvent, addrs []EPAddr, outMsg chan<- *SignallingEvent) bool {
+	for _, addr := range addrs {
+		relayed := ev.DeepCopy()
+		relayed.To = addr
+		if !p.send(ctx, outMsg, relayed) {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *SimpleOnMemorySSProvider) sendARPRequest(ctx context.Context, key arpKey, entry *pendingARP, now time.Time, outMsg chan<- *SignallingEvent) bool {
 	request := &SignallingEvent{
 		From:  p.addr,
@@ -959,16 +1061,37 @@ func (p *SimpleOnMemorySSProvider) handleARPReply(ctx context.Context, channels 
 	if !ok {
 		return true
 	}
-	to := ch.live(key.subscriberId, time.Now(), p.aging)
-	if to == nil || !sameRegistrationTuple(to.addr, ev.From) {
+	now := time.Now()
+	to := ch.resolve(key.subscriberId, now, p.aging)
+	if to == nil || !to.holdsSession(ev.From) {
 		return true
 	}
-	to.arpAddr = *arp.EPAddr
-	to.lastActive = time.Now()
+	to.touchSession(ev.From, now)
+	if !ch.identity {
+		to.arpAddr = *arp.EPAddr
+		events := entry.events
+		delete(pending, key)
+		for _, queued := range events {
+			if !p.handleRelay(ctx, channels, pending, queued, outMsg) {
+				return false
+			}
+		}
+		return true
+	}
+	if !to.learn(ev.From) {
+		return true // a retransmitted answer from an already resolved session
+	}
+	// The events that were waiting go to the session that just answered. The
+	// entry stays until every registered session has answered (or it
+	// expires), so a session that answers later still receives them.
 	events := entry.events
-	delete(pending, key)
+	if len(to.arpAddrs) >= len(to.sessions) {
+		delete(pending, key)
+	}
 	for _, queued := range events {
-		if !p.handleRelay(ctx, channels, pending, queued, outMsg) {
+		relayed := queued.DeepCopy()
+		relayed.To = *arp.EPAddr
+		if !p.send(ctx, outMsg, relayed) {
 			return false
 		}
 	}
@@ -980,10 +1103,14 @@ func (p *SimpleOnMemorySSProvider) maintainARP(ctx context.Context, channels map
 		ch, channelOK := channels[key.channelId]
 		var to *subscriberState
 		if channelOK {
-			to = ch.live(key.subscriberId, now, p.aging)
+			to = ch.resolve(key.subscriberId, now, p.aging)
 		}
 		if !channelOK || to == nil || !now.Before(entry.expires) {
 			delete(pending, key)
+			continue
+		}
+		if ch.identity && len(to.arpAddrs) >= len(to.sessions) {
+			delete(pending, key) // every session of the identity is resolved
 			continue
 		}
 		if now.Sub(entry.lastRequest) >= arpRequestRetryInterval {
@@ -1038,9 +1165,20 @@ type subscriberState struct {
 	username string
 	visible  bool
 
+	// userID and sessions are identity-channel state: the subscriber id is
+	// an authenticated identity, so one user may hold it from several
+	// sessions at once. addr and lastActive below describe the single
+	// registration tuple of a client-chosen subscriber id.
+	userID   UserId
+	sessions map[UserSessionId]*identitySession
+
 	// arpAddr is the learned layer-3 → layer-2 resolution. Its zero value
 	// is unresolved; registration alone does not populate it.
 	arpAddr EPAddr
+
+	// arpAddrs is the learned layer-3 → layer-2 resolution of an identity
+	// subscriber: one entry per session that has answered ARP.
+	arpAddrs map[UserSessionId]EPAddr
 
 	// addr is the authenticated registration EPAddr supplied by the
 	// WebSocket handler. It is used only for registration rules, not as a
@@ -1052,17 +1190,79 @@ type subscriberState struct {
 	lastActive time.Time
 }
 
+// identitySession is one authenticated session holding an identity
+// subscriber id, with its own activity clock.
+type identitySession struct {
+	addr       EPAddr
+	lastActive time.Time
+}
+
 // expired reports whether the registration is too long ago to be valid.
 func (s *subscriberState) expired(now time.Time, aging time.Duration) bool {
 	return now.Sub(s.lastActive) > aging
+}
+
+// holdsSession reports whether addr is one of the subscriber's registered
+// sessions — the registration binding a relay source and an ARP reply are
+// checked against.
+func (s *subscriberState) holdsSession(addr EPAddr) bool {
+	if s.sessions != nil {
+		sess := s.sessions[addr.UserSessionId]
+		return sess != nil && sameRegistrationTuple(sess.addr, addr)
+	}
+	return sameRegistrationTuple(s.addr, addr)
+}
+
+// touchSession refreshes the activity clock of the session addr belongs to.
+func (s *subscriberState) touchSession(addr EPAddr, now time.Time) {
+	if s.sessions != nil {
+		if sess := s.sessions[addr.UserSessionId]; sess != nil && sameRegistrationTuple(sess.addr, addr) {
+			sess.lastActive = now
+		}
+		return
+	}
+	if sameRegistrationTuple(s.addr, addr) {
+		s.lastActive = now
+	}
+}
+
+// learn records the ARP resolution of one session of an identity subscriber
+// and reports whether it was new.
+func (s *subscriberState) learn(addr EPAddr) bool {
+	if s.arpAddrs == nil {
+		s.arpAddrs = make(map[UserSessionId]EPAddr)
+	}
+	if _, known := s.arpAddrs[addr.UserSessionId]; known {
+		return false
+	}
+	s.arpAddrs[addr.UserSessionId] = addr
+	return true
+}
+
+// learned returns the ARP-resolved layer-2 addresses of an identity
+// subscriber, ordered by session id.
+func (s *subscriberState) learned() []EPAddr {
+	sessionIDs := make([]UserSessionId, 0, len(s.arpAddrs))
+	for id := range s.arpAddrs {
+		sessionIDs = append(sessionIDs, id)
+	}
+	sort.Slice(sessionIDs, func(i, j int) bool { return sessionIDs[i] < sessionIDs[j] })
+	addrs := make([]EPAddr, 0, len(sessionIDs))
+	for _, id := range sessionIDs {
+		addrs = append(addrs, s.arpAddrs[id])
+	}
+	return addrs
 }
 
 // channelState holds what the provider knows about one channel: its
 // profile name and its subscribers, indexed by id and (uniquely) by
 // username.
 type channelState struct {
-	name          string
-	visible       bool
+	name    string
+	visible bool
+	// identity marks an identity namespace: subscriber ids are
+	// authenticated identities (see IsIdentityChannel).
+	identity      bool
 	subscribers   map[SubscriberId]*subscriberState
 	idsByUsername map[string]SubscriberId
 
@@ -1079,6 +1279,44 @@ func newChannelState(name string, visible bool) *channelState {
 		idsByUsername: make(map[string]SubscriberId),
 		nextAutoId:    autoSubscriberIdRangeStart,
 	}
+}
+
+// newIdentityChannelState builds an invisible identity namespace: no public
+// listing, no automatic subscriber ids, no username uniqueness.
+func newIdentityChannelState(name string) *channelState {
+	ch := newChannelState(name, false)
+	ch.identity = true
+	return ch
+}
+
+// resolve returns the live subscriber with the given id, using the channel's
+// own expiry rules.
+func (ch *channelState) resolve(id SubscriberId, now time.Time, aging time.Duration) *subscriberState {
+	if ch.identity {
+		return ch.liveIdentity(id, now, aging)
+	}
+	return ch.live(id, now, aging)
+}
+
+// liveIdentity returns the identity subscriber with the given id when at
+// least one of its sessions is still live, evicting expired sessions on the
+// way and the subscriber itself when none remain.
+func (ch *channelState) liveIdentity(id SubscriberId, now time.Time, aging time.Duration) *subscriberState {
+	sub, ok := ch.subscribers[id]
+	if !ok {
+		return nil
+	}
+	for sessionID, sess := range sub.sessions {
+		if now.Sub(sess.lastActive) > aging {
+			delete(sub.sessions, sessionID)
+			delete(sub.arpAddrs, sessionID)
+		}
+	}
+	if len(sub.sessions) == 0 {
+		ch.evict(id)
+		return nil
+	}
+	return sub
 }
 
 // assignSubscriberId picks the next free subscriber id in the automatic
@@ -1104,6 +1342,11 @@ func (ch *channelState) assignSubscriberId(now time.Time, aging time.Duration) S
 // all-at-once mark-and-sweep; other operations use live instead.
 func (ch *channelState) sweep(now time.Time, aging time.Duration) {
 	for id, sub := range ch.subscribers {
+		if ch.identity {
+			// An identity subscriber expires session by session.
+			ch.liveIdentity(id, now, aging)
+			continue
+		}
 		if sub.expired(now, aging) {
 			ch.evict(id)
 		}
@@ -1146,6 +1389,12 @@ func (ch *channelState) evict(id SubscriberId) {
 // O(channels × subscribers) per event, which is fine at prototype scale.
 func touch(channels map[ChannelId]*channelState, ev *SignallingEvent, now time.Time) {
 	for _, ch := range channels {
+		if ch.identity {
+			for _, sub := range ch.subscribers {
+				sub.touchSession(ev.From, now)
+			}
+			continue
+		}
 		for _, sub := range ch.subscribers {
 			if ev.From.UserId != "" && sub.addr.UserId == ev.From.UserId &&
 				sub.addr.UserSessionId == ev.From.UserSessionId {
@@ -1155,6 +1404,9 @@ func touch(channels map[ChannelId]*channelState, ev *SignallingEvent, now time.T
 	}
 	if c2c := ev.C2CEv; c2c != nil {
 		if ch, ok := channels[c2c.ChannelId]; ok {
+			if ch.identity {
+				return
+			}
 			if sub, ok := ch.subscribers[c2c.FromSubscriber]; ok {
 				sub.lastActive = now
 			}

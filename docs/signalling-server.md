@@ -4,7 +4,7 @@ The signalling sub-system lets the site's visitors discover each other and
 broker WebRTC session establishment (session descriptions and trickle ICE
 candidates) between them. Client identity comes from the caller's JWT
 session (see _Identity_). It is a prototype: only the main channel
-exists, and all state lives in process memory.
+and the invisible sip channel exist, and all state lives in process memory.
 
 ## Components
 
@@ -21,10 +21,10 @@ exists, and all state lives in process memory.
 | Bot DC layer     | `pkg/rtc/msg_handler`              | The data-channel layer of a bot: `Server` serves `dcmsg`/`dcbin` (echo rule, transfer reassembly and acks, the call log's status amends) and distills frames into bot messages for a `BotMessageHandler`. |
 | Music bot        | `pkg/rtc/musicbot`                 | A music-purpose `BotMessageHandler`: chat CLI (`/help`, `/list-songs`, `/play`), voice calls answered with a song of the injected songbook (PCMU or opus, see `pkg/models/audiosource`), video declined.  |
 | Transport        | `pkg/api/websocket_ss`             | `WebSocketSSHandler` upgrades requests and resolves identity; `WebSocketPort` wraps raw WS connections and performs normalized read/write.                                                              |
-| SIP proxy        | `pkg/api/websocket_sip`            | Independent `SIPProxyHandler` at `/api/sip/ws`; owns user-SIP delivery IDs and the `sipregistration.Bridge`, with no Switch/Provider path.                                                        |
+| User SIP tunnel  | `pkg/siptunnel`                    | The `sip` subcommand's signalling client: registers the service address in the invisible sip channel, answers ARP, owns user-SIP delivery IDs and implements `sipregistration.Bridge`. See [the tunnel design](user-sip-tunnel-design.md). |
 | Switch           | `pkg/api/websocket_ss` (`switch.go`, `port.go`, `websocket_port.go`) | Independent generic `Port` attachments, CAM learning, unicast and ARP flooding; WS and Provider Go-channel ports share the public interface. |
 | Wiring           | `cmd/server/main.go`               | Mounts the handler at `/api/ss/ws`, backed by the in-memory provider; when the configuration document carries an `<echoBot/>` or `<musicBot/>` element, also hosts the bots as clients of the endpoint.   |
-| E2E tests        | `e2e/websocket_ss_test.go`         | Drives the real server binary over WebSocket with deliberately independent wire views.                                                                                                                    |
+| E2E tests        | `e2e/websocket_ss_test.go`, `e2e/user_sip_tunnel_test.go` | Drives the real server binary over WebSocket — the first with deliberately independent wire views, the second with the real `sip` subcommand and a loopback PBX. |
 
 ```mermaid
 graph TD
@@ -57,11 +57,12 @@ Every message is a single envelope, `SignallingEvent`:
 All identifier types (`UserId`, `UserSessionId`, `ServiceId`,
 `SubscriberId`, `ChannelId`, `MsgId`) are opaque strings: implementations
 must not guess or assume their formation. Well-known ids include the default
-main SS service (`253dc952-a55b-4d01-a885-c5e240e95fdb`), the external SIP
-service (`6ad2a70f-61e6-4b0b-85a0-e028f8f0a65b`), and the main channel
-(`f887f5b0-7b78-4ceb-a051-f42879f9d98e`), the only channel an implementation
-must provide. The main SS id is only the Provider constructor's default; a
-Provider instance may be constructed with a different `EPAddr`.
+main SS service (`253dc952-a55b-4d01-a885-c5e240e95fdb`), the main channel
+(`f887f5b0-7b78-4ceb-a051-f42879f9d98e`) — the channel every implementation
+must provide — and the invisible sip channel
+(`9d9c3749-01bb-4028-aaf7-f3497c5b112d`). The main SS id is only the
+Provider constructor's default; a Provider instance may be constructed with a
+different `EPAddr`.
 
 ### Client → SS (`c2SEv`)
 
@@ -96,6 +97,10 @@ Provider instance may be constructed with a different `EPAddr`.
   claim) before the event reaches the SS, so clients send it empty and
   `UsernameTaken` can only fire when two live sessions carry the same
   username claim.
+  In the sip channel the subscriber id is not the client's to choose: the
+  transport stamps the session's authenticated identity (JWT email, else
+  subject id) onto it, an empty id is rejected, there is no automatic
+  assignment, and one id may be held by several sessions of the same user.
 - **`channelKeepAlive {channelId, subscriberId}`** — renews the caller's
   membership of a channel: the SS refreshes the subscriber's
   `lastActive`. Sent periodically once registered. **Nothing is answered
@@ -128,8 +133,6 @@ Provider instance may be constructed with a different `EPAddr`.
   first.** Answered with a `pong` that keeps the ping id and carries
   `ackSequenceNumber = sequenceNumber + 1`; the pong's own sequence number
   is 0 (the SS keeps no per-session sequence space).
-- **`sipCall` / `sipMessage`** — shared wire payload types used only by the
-  separate `/api/sip/ws`; they are not SS Provider requests.
 
 ### SS → client (`s2CEv`)
 
@@ -153,18 +156,29 @@ Every ordinary reply comes `from` the Provider's own configured `EPAddr`, is add
 | ---- | -------------------------- | -------------------------------------------------------- |
 | 1    | `SubscriberIdIsRegistered` | subscriber id already registered                         |
 | 2    | `SubscriberNotFound`       | subscriber not found in the given channel                |
-| 3    | `ChannelNotFound`          | channel not found (only the main channel is implemented) |
+| 3    | `ChannelNotFound`          | channel not found                                        |
 | 4    | `UsernameTaken`            | username already taken in the channel                    |
 | 5    | `NoSubscriberIdAvailable`  | no subscriber id free in the 1000-1999 auto-assign range |
 
-### Separate user-SIP endpoint
+### The sip channel (user-level SIP tunnel)
 
-The external **user-level SIP service** uses `SIPProxyHandler` at `/api/sip/ws`.
-It does not pass through `WebSocketSSHandler`, Switch, channel membership, or
-`SimpleOnMemorySSProvider`. The browser sends structured `sipCall`/`sipMessage`,
-not raw SIP. `cmd/server` injects the service into the proxy; its return path
-uses `FanoutSIP` for all of a user's SIP sockets or `SendSIP` for one exact
-`deliveryID`. That ID belongs only to `SIPProxyHandler`, not to `WebSocketPort`.
+The external **user-level SIP service** runs as the independent `sip`
+subcommand and is an ordinary client of this endpoint: it registers
+`(WellKnownChIdSIP, 72a47f35-462e-4dc9-9096-3014a89ec54b)` with a static
+session token, and browsers exchange SIP signalling with it as **opaque c2c
+payloads** — `c2CEv.opaque`, a plain string the server relays without
+interpreting. The server has no SIP wire types and no `/api/sip/*` routes.
+
+The sip channel is an **identity namespace**: the transport stamps a session's
+authenticated identity (its JWT email, else its subject id) onto the
+registration's subscriber id and onto `c2CEv.fromSubscriber`, so a client can
+neither choose its address nor claim another's. A subscriber id there is bound
+to one user and may be held by several of that user's sessions at once;
+`fromSubscriber` must be one of the sender's own registered sessions. Layer-3
+to layer-2 resolution is ARP exactly as in the main channel — registration
+addresses are registration state, never a substitute — and every session that
+has answered receives its own copy. See
+[the tunnel design](user-sip-tunnel-design.md).
 
 This is separate from `pkg/rtc/sipbot`, which is an ordinary channel client whose
 call dialog travels in `c2CEv.call` through Provider relay. See
@@ -192,6 +206,9 @@ msgId/inReplyTo/mimeType/plaintext`; those three address fields must match
   the outer c2c addresses. See [transport map](signalling-transports.md).
 - **`ping` / `pong`** — out-of-band messages, each with the full
   `{pingId, sequenceNumber, ackSequenceNumber}` shape described above.
+- **`opaque`** — a string the server relays verbatim. Only the communicating
+  endpoints know what it encodes (the user-level SIP tunnel's JSON envelope);
+  the Provider copies it and never inspects it.
 
 The SDP and ICE structures use `github.com/pion/webrtc/v4` types, which
 marshal to the corresponding browser JSON shapes. The call structures mirror
@@ -200,7 +217,9 @@ marshal to the corresponding browser JSON shapes. The call structures mirror
 `channelId` is the prefix of both inner signalling addresses: a subscriber id
 alone does not determine an endpoint, only `(channelId, subscriberId)` does.
 There is deliberately a single channel id — no from/to pair — because caller
-and callee are expected to be registered in the same channel.
+and callee are expected to be registered in the same channel. The main channel
+is the default one; the invisible sip channel is the identity namespace of the
+user-level SIP tunnel.
 
 The sender addresses the event **to the SS**. The Provider resolves
 `(channel, subscriber)` to an `EPAddr` through its ARP cache and **rewrites the
@@ -228,6 +247,12 @@ Pending requests retry once per second and expire after five seconds; at most
 dropped without a new error code. Resolved mappings are reused for the live
 registration; a fresh incarnation or expiration removes them. The full design and layer boundaries
 are in [Signalling addressing design](signalling-addressing-design.md).
+
+In the sip identity channel one target address can resolve to several
+sessions: each session that has answered receives its own independent copy of
+every waiting event, and a session that joins later is resolved by its own ARP
+round on the next relay. An answer is accepted only from a session registered
+under that identity.
 
 `sessionDesc`/`rtcICECandidate` traffic is produced and consumed by the
 perfect negotiators on each end (`negotiate.ts` in the browser,
@@ -743,9 +768,10 @@ Provider shutdown closes only its ProviderPort and does not stop the Handler;
 Handler shutdown does not stop the Provider. The future remote-Provider adapter
 therefore needs no Handler lifecycle change.
 
-`SIPProxyHandler` has a separate connection map and mutex, and implements
-`sipregistration.Bridge`. Its `/api/sip/ws` lifecycle and delivery IDs never
-appear in Switch or `/api/ss/ws`.
+The user-level SIP service is not part of this process at all: the `sip`
+subcommand connects to `/api/ss/ws` like any other client and keeps its own
+delivery table. Its lifecycle and delivery IDs never appear in the Switch or
+the Provider.
 
 One integration detail: `pkg/log`'s logging `responseWriter` implements
 `Hijack` explicitly, because `gorilla/websocket`'s upgrader type-asserts
@@ -773,6 +799,11 @@ username claim), so a client never picks its own display name. Machine clients t
 in interactively (the built-in bots) carry a static session token issued
 by the server binary's `sign` subcommand; to the endpoint they are
 ordinary authenticated sessions.
+
+In an identity namespace the same discipline covers the layer-3 source: the
+endpoint overrides `register.subscriberId` and `c2CEv.fromSubscriber` with the
+session's identity (JWT email, else subject id), so a client can neither choose
+its address there nor claim another's as the source of a relay.
 
 ## Current limitations
 
@@ -804,6 +835,12 @@ ordinary authenticated sessions.
   teardown; `web/site/src/api/ss/ice_restart.test.ts` and
   `pkg/rtc/ice_restart_test.go` cover the matching ICE recovery state machines,
   restart ownership, pending offers, backoff, and cancellation.
+- The sip identity channel adds: multi-session registration of one identity,
+  ARP resolution and per-session delivery, forged ARP answers and foreign
+  relay sources being rejected, session-granular aging, the identity stamping
+  through the real handler, and the `opaque` wire shape
+  (`pkg/models/ss/identity_test.go`, `pkg/api/websocket_ss`,
+  `pkg/siptunnel`).
 - `e2e/websocket_ss_test.go` exercises the real built server binary:
   ARP request/flood/reply and cached resolution, register + profile,
   visibility defaults/updates/filtering with direct relay,
@@ -813,3 +850,11 @@ ordinary authenticated sessions.
   with real issued session tokens. Its wire views are deliberately
   independent copies, so accidental drift in the covered wire fields fails
   there.
+- `e2e/user_sip_tunnel_test.go` runs the real two-process shape — the main
+  binary plus the `sip` subcommand — against a loopback registrar/UAS:
+  credential management and REGISTER through the tunnel, an outbound call
+  with real Pion offer/answer/ICE and two-way RTP, parallel ringing across
+  three deliveries of one identity, MESSAGE in both directions, identity
+  stamping against forged sources, and the relay's `SubscriberNotFound`
+  answer while the service is not registered. `TestUserSipBrowserFixture` in
+  the same package serves that topology to a browser-driven session.

@@ -10,7 +10,7 @@ signalling; business payloads and their direct flow control are not.
 | Exchange                               | Path                                                   | Current use                                                                                                             |
 | -------------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
 | Browser ↔ signalling server            | WebSocket `/api/ss/ws`, JSON `SignallingEvent`         | Registration, roaming, member/channel discovery, keepalive, SS ping/pong                                                |
-| Browser ↔ user SIP service             | Dedicated `/api/sip/ws`, `SIPProxyHandler`              | External user-level SIP service; separate socket/path, no SS Handler, Switch or Provider involvement                           |
+| Browser ↔ user SIP service             | The same `/api/ss/ws`, `c2CEv.opaque` in the invisible sip channel | External user-level SIP service in the independent `sip` subcommand; the main process relays the opaque string without interpreting it (see [tunnel design](user-sip-tunnel-design.md)) |
 | Provider ↔ terminals                   | `broadcast.arp` on the same WS path                    | Layer-3 `(channelId,subscriberId)` → layer-2 `EPAddr`; the Switch floods requests and never answers                      |
 | Browser ↔ browser                      | The same SS WebSocket relay, `c2CEv`                   | SDP offer/answer, Trickle ICE, ICE-restart request, SIP-subset call dialog, call-status amendments                      |
 | Browser ↔ echo/music/SIP bot           | Exactly the same WS c2c relay                          | The bot is an ordinary authenticated `HeadlessRTCClient`, not an in-process signalling shortcut                         |
@@ -54,7 +54,10 @@ and `toSubscriber`. Its payload alternatives include:
 - `iceRestartRequest` — asks the polite peer to own an ICE-restart offer;
 - `call` — a call dialog or call-status amendment;
 - `ping` / `pong` — the reserved c2c liveness shape (not used by the current
-  browser or headless call implementation).
+  browser or headless call implementation; the user-SIP tunnel uses it as the
+  presence probe of the `sip` subcommand);
+- `opaque` — a string the server relays verbatim; the user-SIP tunnel's JSON
+  envelope travels in it.
 
 `call` retains the useful fields of the application's historical message
 envelope: `mimeVersion`, `channelId`, `fromSubscriberId`, `toSubscriberId`,
@@ -108,7 +111,9 @@ must be deployed together. Chat/file compatibility is unaffected.
 - Wire types: `web/site/src/api/ss/types.ts`, `pkg/models/ss/ss.go`
 - WS endpoint/SIP adaptation: `pkg/api/websocket_ss/websocket_ss.go`
 - Raw WS Port and identity normalization: `pkg/api/websocket_ss/websocket_port.go`
-- Dedicated user-SIP proxy: `pkg/api/websocket_sip/sip_proxy.go` at `/api/sip/ws`
+- User-SIP tunnel: `pkg/siptunnel` (subcommand client) and
+  `web/site/src/api/ss/siptunnel.ts` (browser); the wire slot is
+  `c2CEv.opaque` in `pkg/models/ss/ss.go` / `types.ts`
 - Switch and Port/CAM relay: `pkg/api/websocket_ss/switch.go`, `pkg/api/websocket_ss/port.go`, `pkg/models/ss/ss.go`
 - Browser demux/output: `web/site/src/api/ss/peersessions.tsx`
 - Browser call store/dialog: `web/site/src/api/ss/datachannel.tsx`,

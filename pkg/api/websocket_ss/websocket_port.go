@@ -20,6 +20,10 @@ type WebSocketPort struct {
 
 	identity ss.EPAddr
 	username string
+	// identitySubscriberID is the session's layer-3 address in identity
+	// namespaces (ss.IdentitySubscriberID); it replaces any client-claimed
+	// source there, exactly as identity replaces the envelope's From.
+	identitySubscriberID ss.SubscriberId
 	// camKey is the immutable CAM representation of identity, retained for
 	// lightweight forwarding tests. Normalization uses identity itself.
 	camKey       camKey
@@ -28,7 +32,7 @@ type WebSocketPort struct {
 
 // NewWebSocketPort wraps raw with its authenticated endpoint identity. A nil
 // raw connection is accepted for normalization-only tests.
-func NewWebSocketPort(raw *websocket.Conn, identity ss.EPAddr, username string, writeTimeout time.Duration) *WebSocketPort {
+func NewWebSocketPort(raw *websocket.Conn, identity ss.EPAddr, username string, identitySubscriberID ss.SubscriberId, writeTimeout time.Duration) *WebSocketPort {
 	remote := ""
 	if raw != nil {
 		remote = raw.RemoteAddr().String()
@@ -37,13 +41,14 @@ func NewWebSocketPort(raw *websocket.Conn, identity ss.EPAddr, username string, 
 		writeTimeout = DefaultWriteTimeout
 	}
 	return &WebSocketPort{
-		remote:       remote,
-		conn:         raw,
-		queue:        make(chan *ss.SignallingEvent, connQueueBufferSize),
-		identity:     identity,
-		username:     username,
-		camKey:       camKeyOf(identity),
-		writeTimeout: writeTimeout,
+		remote:               remote,
+		conn:                 raw,
+		queue:                make(chan *ss.SignallingEvent, connQueueBufferSize),
+		identity:             identity,
+		username:             username,
+		identitySubscriberID: identitySubscriberID,
+		camKey:               camKeyOf(identity),
+		writeTimeout:         writeTimeout,
 	}
 }
 
@@ -55,7 +60,9 @@ func (p *WebSocketPort) EnqueueHello(ev *ss.SignallingEvent) { p.queue <- ev }
 
 // Normalize performs the port's MITM-style input policy on a private deep copy:
 // the token identity always replaces the claimed layer-2 addresses, client s2c
-// is discarded, and the registration username comes from the same session.
+// is discarded, and the registration username comes from the same session. In
+// an identity namespace the session's identity subscriber id likewise replaces
+// the claimed registration id and c2c source.
 func (p *WebSocketPort) Normalize(ev *ss.SignallingEvent) *ss.SignallingEvent {
 	if ev == nil {
 		return nil
@@ -74,6 +81,12 @@ func (p *WebSocketPort) Normalize(ev *ss.SignallingEvent) *ss.SignallingEvent {
 	out.S2CEv = nil
 	if out.C2SEv != nil && out.C2SEv.Register != nil {
 		out.C2SEv.Register.Username = p.username
+		if ss.IsIdentityChannel(out.C2SEv.Register.ChannelId) {
+			out.C2SEv.Register.SubscriberId = p.identitySubscriberID
+		}
+	}
+	if out.C2CEv != nil && ss.IsIdentityChannel(out.C2CEv.ChannelId) {
+		out.C2CEv.FromSubscriber = p.identitySubscriberID
 	}
 	return out
 }

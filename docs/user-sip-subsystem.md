@@ -5,6 +5,13 @@ ringing, and pager-mode SIP MESSAGE implemented**. Last updated: 2026-11-24.
 The SIP media leg is currently plaintext RTP/AVP; the exclusions and validation
 blind spots are listed explicitly below rather than implied to be complete.
 
+Since 2026-12-20 the subsystem runs as the independent `sip` subcommand
+process, and browsers reach it through the main process's `/api/ss/ws` as
+opaque `c2CEv.opaque` payloads in the invisible sip channel; the main process
+has no `/api/sip/*` routes and no SIP wire types. That transport is specified
+in [user-sip-tunnel-design.md](user-sip-tunnel-design.md); this document keeps
+describing the SIP business itself.
+
 This document is the long-running design record for user-level SIP signalling,
 calls, messages, and media in the WebRTC system. It is intentionally separate
 from [sip-bot.md](sip-bot.md): sip-bot is one ordinary UA/client attached to a
@@ -15,9 +22,9 @@ used here.
 ## 1. Architectural boundary
 
 The browser is never a SIP client of the third-party PBX/registrar. It does not
-receive raw SIP over its dedicated `/api/sip/ws` connection and does not send SIP
-to the registrar. HTTP credential management, dedicated SIP-proxy events, SIP
-signalling, and media are separate planes:
+receive raw SIP over the tunnel and does not send SIP to the registrar.
+Credential management, tunnel events, SIP signalling, and media are separate
+planes:
 
 ```mermaid
 graph TD
@@ -25,7 +32,7 @@ graph TD
     B2["Browser tab B / another session: SIP adapter + WebRTC UA"]
 
     subgraph SITE["Go server — user-level SIP subsystem"]
-        HUB["SIPProxyHandler /api/sip/ws: subject fan-out + per-socket delivery IDs"]
+        HUB["siptunnel.Client: user fan-out + per-tab delivery IDs"]
         SVC["User SIP service: call state + MESSAGE + SDP/ICE translation"]
         MGR["Credential / registration manager: AOR index + runtime generations"]
         RTC["Winning call's Pion answerer + packet-level RTP relay"]
@@ -36,33 +43,32 @@ graph TD
 
     PBX["Third-party registrar / PBX / SIP UA"]
 
-    B1 <-->|"dedicated SIP WS: call, MESSAGE, SDP, ICE"| HUB
-    B2 <-->|"dedicated SIP WS: call, MESSAGE, SDP, ICE"| HUB
+    B1 <-->|"c2CEv.opaque tunnel: call, MESSAGE, SDP, ICE, credentials"| HUB
+    B2 <-->|"c2CEv.opaque tunnel: call, MESSAGE, SDP, ICE, credentials"| HUB
     MGR <-->|"SIP REGISTER / INVITE / CANCEL / BYE / MESSAGE"| PBX
     B1 <-->|"WebRTC ICE + DTLS-SRTP"| RTC
     RTC <-->|"plaintext RTP/AVP; endpoint-local RTCP"| PBX
 ```
 
-- **Credential management** uses the authenticated HTTP API. Create, edit,
-  delete, enable, and disable are commands in the site's control protocol, not
-  raw SIP relayed by the browser.
-- **SIP registration and signalling** are originated and terminated by the Go
-  server. It owns SIP sockets, digest credentials, registration leases, AOR
-  routing, dialogs, and the runtime generation used by each call.
-- **Browser call and MESSAGE signalling** uses first-class SIP service payloads
-  in `SignallingEvent` envelopes on `/api/sip/ws` (`c2SEv` toward the service,
-  `s2CEv` toward the browser). These payloads carry external SIP identities, call/message state,
-  SDP, and ICE, but never raw SIP requests. They do not invent a channel
-  subscription and never pass through `/api/ss/ws`, `WebSocketSSHandler`, Switch,
-  or the channel Provider.
-  subscriber and do not use the chat DataChannel.
+- **Credential management** travels through the tunnel as a request/response
+  RPC (`credentials` / `credentialsResult`). Create, edit, delete, enable, and
+  disable are commands in the site's control protocol, not raw SIP relayed by
+  the browser.
+- **SIP registration and signalling** are originated and terminated by the
+  `sip` subcommand. It owns SIP sockets, digest credentials, registration
+  leases, AOR routing, dialogs, and the runtime generation used by each call.
+- **Browser call and MESSAGE signalling** uses the tunnel's `sipCall` /
+  `sipMessage` payloads inside `c2CEv.opaque` on `/api/ss/ws`, in the invisible
+  sip channel. These payloads carry external SIP identities, call/message
+  state, SDP, and ICE, but never raw SIP requests. The main process relays the
+  opaque string without interpreting it. They do not use the chat DataChannel.
 - **Media** uses one dedicated Pion answerer per outbound call or winning
   inbound browser delivery. The RTP relay preserves encoded payloads and
   translates transport/security and payload types; it is not a transcoding bot.
-- **Parallel ringing is user-wide.** The hub, not the SIP goroutine, owns the
-  connection set. A SIP AOR resolves to a JWT subject, then fans out across all
-  session IDs and duplicate tabs. Each socket gets an opaque delivery ID so
-  duplicate tabs sharing one session remain independently answerable.
+- **Parallel ringing is user-wide.** The tunnel client, not the SIP goroutine,
+  owns the connection set. A SIP AOR resolves to a JWT subject, then fans out
+  across all session IDs and duplicate tabs. Each tab gets an opaque delivery
+  ID so duplicate tabs sharing one session remain independently answerable.
 
 The server, not localStorage or a React component, is authoritative for desired
 configuration (`enabled`), observed registration state, credential ownership,
@@ -90,21 +96,22 @@ case-sensitive; host names do not. Registrar ports, URI transport parameters,
 and To tags are not part of the identity key. An AOR must be unique across all
 users because inbound signalling otherwise has no deterministic owner.
 
-API (all paths require a valid JWT; none is on the authentication whitelist):
+API: the tunnel's credential RPC. The owner is the authenticated session's
+user id — the transport-stamped outer `from`, never a field of the request.
 
-| Endpoint                           | Behavior                                                                          |
-| ---------------------------------- | --------------------------------------------------------------------------------- |
-| `GET /api/sip/credentials`         | List only the caller's credentials and live registration states                   |
-| `POST /api/sip/credentials`        | Create; `enabled` defaults to true; 201 means saved, not registered               |
-| `GET /api/sip/credentials/{id}`    | Read one caller-owned credential                                                  |
-| `PUT /api/sip/credentials/{id}`    | Replace desired configuration; blank password and omitted `enabled` preserve them |
-| `DELETE /api/sip/credentials/{id}` | Remove the route and credential, then de-REGISTER; 204                            |
+| Operation     | Behavior                                                                          |
+| ------------- | --------------------------------------------------------------------------------- |
+| `list`        | List only the caller's credentials and live registration states                   |
+| `create`      | Create; `enabled` defaults to true; 201 means saved, not registered               |
+| `get {id}`    | Read one caller-owned credential                                                  |
+| `update {id}` | Replace desired configuration; blank password and omitted `enabled` preserve them |
+| `delete {id}` | Remove the route and credential, then de-REGISTER; 204                            |
 
-Responses use `{"err":"..."}` for errors, have `Cache-Control: no-store`, and
-never contain the password. Another user's credential ID is answered 404. The
-frontend polls the list every three seconds while the settings or phone view is
-active; mutations invalidate the same React Query cache. No SIP credential or
-registration status is stored in browser localStorage.
+Responses carry an HTTP-like `status` and `err`, and never contain the
+password. Another user's credential ID is answered 404. The frontend polls the
+list every three seconds while the settings or phone view is active and the SIP
+capability is available; mutations invalidate the same React Query cache. No
+SIP credential or registration status is stored in browser localStorage.
 
 ### State machine
 
@@ -195,9 +202,11 @@ TLS secures SIP signalling only. It does not imply SRTP on the media leg.
 
 ## 4. Calls, ringing, and MESSAGE
 
-### SS service contract
+### Tunnel contract
 
-`WellKnownSvcIdSIP` identifies the server-side service. `SIPCallEvent` carries:
+The service is the well-known subscriber `72a47f35-462e-4dc9-9096-3014a89ec54b`
+of the invisible sip channel; browsers accept events only from that address.
+`SIPCallEvent` carries:
 
 - browser command `action`: `dial`, `accept`, `decline`, `cancel`, `hangup`, or
   `ice`;
@@ -216,12 +225,13 @@ timestamp, and failure reason. WebSocket write success is not presented as SIP
 delivery success; only the server's post-transaction event marks `sent`.
 
 Client frames have their complete From address replaced from the authenticated
-session, including clearing any claimed service ID. Client-supplied `s2CEv` is
-discarded. Consequently an ordinary c2c relay frame cannot forge a trusted SIP
-service call, message, SDP, or ICE event.
+session, and in the sip channel their `fromSubscriber` as well — the transport
+stamps the session's identity (JWT email, else subject id). Consequently an
+ordinary c2c relay frame cannot forge a trusted SIP service call, message, SDP,
+or ICE event: the service address is the one thing a client cannot claim.
 
-The hub uses bounded queues and nonblocking sends. A full socket queue drops
-that socket without stalling other sessions. Removed sockets cannot be
+The tunnel client uses bounded queues and nonblocking sends. A full queue drops
+that delivery without stalling other sessions. Ended deliveries cannot be
 re-learned by an already queued stale frame. The service preserves FIFO control
 order per browser delivery, while INVITE, Answer, MESSAGE transactions, and
 media waits run asynchronously so a long SIP operation does not block later
@@ -449,11 +459,16 @@ tests alone.
 
 Backend:
 
-- `pkg/models/ss/ss.go`: SIP service ID, call/MESSAGE wire types, and SDP/ICE
-  payloads in the existing SS envelopes.
-- `pkg/api/websocket_ss/websocket_ss.go`: authenticated SIP interception,
-  client-spoof stripping, per-socket delivery IDs, hub-owned subject fan-out,
-  targeted delivery, stale-connection rejection, and backpressure.
+- `pkg/siptunnel`: the tunnel's wire envelope (`sipCall` / `sipMessage`,
+  delivery lifecycle, credential RPC), and the subcommand's signalling client:
+  registration in the sip channel, ARP answers, per-tab delivery IDs, user
+  fan-out, targeted delivery, liveness pings, stale-delivery rejection, and
+  backpressure.
+- `pkg/models/ss/ss.go` + `pkg/api/websocket_ss/websocket_port.go`: the
+  `c2CEv.opaque` slot and the identity stamping of the sip channel; the main
+  process carries no SIP types.
+- `pkg/sipregistration/credentials.go`: the credential RPC's mapping onto the
+  manager, with owner isolation and status mapping.
 - `pkg/sipregistration/types.go`, `manager.go`: credential model, registration
   workers, current-runtime leases, service lifecycle, and exact-generation
   teardown.
@@ -473,7 +488,8 @@ Backend:
   contains the RFC 4733 event vocabulary.
 - `pkg/sipregistration/inbound.go`: exact runtime + AOR + lease routing and SIP
   status mapping.
-- `cmd/server/main.go`: one manager/service/hub wiring shared by all users.
+- `cmd/server/sip.go`: one manager/service/tunnel wiring shared by all users,
+  in the independent `sip` subcommand.
 - `third_party/diago`: Contact-specific registration mechanics plus local
   case-insensitive codec matching and cancellation-safe final-2xx ACK/BYE
   cleanup; `PATCHES.md` records the vendored changes.
@@ -648,3 +664,36 @@ Live validation used isolated Chrome tabs and a temporary loopback UDP PBX:
   in a two-second sample. The user additionally confirmed audible audio. A
   final call on the exact deployed binary reached In call on both pages and
   ended normally. Captures containing SDES keys were deleted after analysis.
+
+### 2026-12-20 — independent `sip` subcommand and the `c2C.opaque` tunnel
+
+- The whole subsystem left the main `serve` process: `/api/sip/ws`,
+  `/api/sip/credentials`, `pkg/api/websocket_sip` and `pkg/api/sipcredentials`
+  are gone, and `pkg/models/ss` no longer has SIP wire types. The service now
+  runs as `personal-site sip` with its own `<userSip/>` document and UDPMux,
+  and is an ordinary signalling client of `/api/ss/ws`.
+- Browsers and the service exchange JSON envelopes inside the string field
+  `c2CEv.opaque` in the invisible sip channel; the main process relays them
+  without interpreting them. Credential management is a tunnel RPC. The
+  transport stamps the session's identity (JWT email, else subject id) onto
+  the sip channel's `register.subscriberId` and `c2CEv.fromSubscriber`, so a
+  client can neither pick its address nor claim the service's.
+- Layer-3 to layer-2 resolution stays ARP in every namespace: registration
+  addresses are registration state, never a resolution. One identity may be
+  held by several sessions of a user; each session that answered ARP receives
+  its own copy, and a session joining later is resolved by its own ARP round.
+  Ownership and fan-out are keyed by the layer-2 user id, not by the layer-3
+  address.
+- Browser availability of the SIP capability is detected with signalling-layer
+  c2c pings to the service address plus the relay's error codes; the settings
+  page and the dial dialog say so and disable their actions while it is
+  unavailable. Full design: [user-sip-tunnel-design.md](user-sip-tunnel-design.md).
+- Validation: `go test -count=1 ./...` (including the new `pkg/siptunnel`
+  suite and `e2e/user_sip_tunnel_test.go`, which runs the real two-process
+  shape against a loopback registrar/UAS with two-way RTP), `-race` on
+  `pkg/models/ss`, `pkg/api/websocket_ss` and `pkg/siptunnel`, frontend lint /
+  TypeScript / 25 files of Vitest / static export. A Chromium session through
+  the dev server registered a credential, placed and answered calls with
+  two-way RTP, and showed the unavailability notice while the subcommand was
+  stopped. TCP/TLS/WS transports, NAT, and external PBX interoperability
+  remain the blind spots they were.

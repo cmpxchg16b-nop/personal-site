@@ -17,10 +17,6 @@ func TestSignallingEventDeepCopy(t *testing.T) {
 		InReplyTo: &replyTo,
 		C2SEv: &ClientToSSEv{
 			Register: &ClientToSSRegEv{Visible: &visible},
-			SIPCall: &SIPCallEvent{
-				SessionDesc:     &webrtc.SessionDescription{SDP: "original-sdp"},
-				RTCICECandidate: &webrtc.ICECandidateInit{SDPMid: &mid, SDPMLineIndex: &line},
-			},
 		},
 		S2CEv: &SSToClientEv{
 			Endpoint:             &endpoint,
@@ -30,9 +26,13 @@ func TestSignallingEventDeepCopy(t *testing.T) {
 		},
 		C2CEv: &ClientToClientEv{
 			SessionDesc: &webrtc.SessionDescription{SDP: "c2c-sdp"},
+			RTCICECandidate: &webrtc.ICECandidateInit{
+				Candidate: "candidate:1 1 udp 1 192.0.2.1 9 typ host", SDPMid: &mid, SDPMLineIndex: &line,
+			},
 			Call: &ClientToClientCallEv{ChatControl: &ClientToClientCallChatControl{
 				Sip: &ClientToClientCallSip{Response: &ClientToClientCallSipResponse{Phrase: "original"}},
 			}},
+			Opaque: `{"deliveryId":"original"}`,
 		},
 		Broadcast: &BroadcastEv{ARP: &ARPEv{EPAddr: &endpoint}},
 	}
@@ -43,26 +43,28 @@ func TestSignallingEventDeepCopy(t *testing.T) {
 
 	*clone.InReplyTo = "changed"
 	*clone.C2SEv.Register.Visible = false
-	clone.C2SEv.SIPCall.SessionDesc.SDP = "changed"
-	*clone.C2SEv.SIPCall.RTCICECandidate.SDPMid = "changed"
-	*clone.C2SEv.SIPCall.RTCICECandidate.SDPMLineIndex = 9
 	*clone.S2CEv.RegisterResult.Visible = false
 	clone.S2CEv.Endpoint.UserId = "changed"
 	clone.S2CEv.ChannelMbsListResult.Members[0] = "changed"
 	clone.S2CEv.ChannelListResult.Channels[0] = "changed"
 	clone.C2CEv.SessionDesc.SDP = "changed"
+	*clone.C2CEv.RTCICECandidate.SDPMid = "changed"
+	*clone.C2CEv.RTCICECandidate.SDPMLineIndex = 9
+	clone.C2CEv.RTCICECandidate.Candidate = "changed"
 	clone.C2CEv.Call.ChatControl.Sip.Response.Phrase = "changed"
+	clone.C2CEv.Opaque = "changed"
 	clone.Broadcast.ARP.EPAddr.UserId = "changed"
 
 	if *original.InReplyTo != "original-reply" || !*original.C2SEv.Register.Visible ||
-		original.C2SEv.SIPCall.SessionDesc.SDP != "original-sdp" ||
-		*original.C2SEv.SIPCall.RTCICECandidate.SDPMid != "0" ||
-		*original.C2SEv.SIPCall.RTCICECandidate.SDPMLineIndex != 1 ||
 		!*original.S2CEv.RegisterResult.Visible || original.S2CEv.Endpoint.UserId != "user" ||
 		original.S2CEv.ChannelMbsListResult.Members[0] != "alice" ||
 		original.S2CEv.ChannelListResult.Channels[0] != WellKnownChIdMain ||
 		original.C2CEv.SessionDesc.SDP != "c2c-sdp" ||
+		*original.C2CEv.RTCICECandidate.SDPMid != "0" ||
+		*original.C2CEv.RTCICECandidate.SDPMLineIndex != 1 ||
+		original.C2CEv.RTCICECandidate.Candidate != "candidate:1 1 udp 1 192.0.2.1 9 typ host" ||
 		original.C2CEv.Call.ChatControl.Sip.Response.Phrase != "original" ||
+		original.C2CEv.Opaque != `{"deliveryId":"original"}` ||
 		original.Broadcast.ARP.EPAddr.UserId != "user" {
 		t.Fatalf("DeepCopy mutations leaked into original: %+v", original)
 	}

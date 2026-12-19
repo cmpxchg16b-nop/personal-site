@@ -227,6 +227,7 @@
       "loading": "Loading SIP credentials…",
       "loadFailed": "Failed to load SIP credentials.",
       "mutationFailed": "The request failed. Please try again.",
+      "unavailable": "SIP capability is unavailable. The SIP service is not connected — try again later.",
 
       "empty": "No SIP credentials yet.",
 

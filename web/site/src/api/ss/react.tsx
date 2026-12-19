@@ -44,7 +44,6 @@ import {
   subscribeSSProxyShutdown,
   type SSProxy,
 } from "./proxy";
-import { closeSIPProxy } from "./sipProxy";
 import {
   ErrorCode,
   WELLKNOWN_CH_ID_MAIN,
@@ -683,7 +682,6 @@ export function useSignalling(): SignallingState {
       if (err instanceof ProfileApiError && err.status === 401) {
         clearStoredIdentity();
         closeSSProxy();
-        closeSIPProxy();
         redirectToLogin();
       }
     });
@@ -844,7 +842,6 @@ export function useSignalling(): SignallingState {
           if (err instanceof ProfileApiError && err.status === 401) {
             clearStoredIdentity();
             closeSSProxy();
-            closeSIPProxy();
             redirectToLogin();
             return null;
           }

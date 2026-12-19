@@ -143,7 +143,7 @@ Switch 查 CAM，得到对应的 WebSocket 连接
 
 所以 subscriber ID 只需要在 channel 内唯一。`channelId` 在这里只是信令系统内层地址的 prefix：不同 prefix 下，即使 subscriber ID 相同，组成的完整地址也不同。
 
-目前服务器是原型实现，**只有固定的 `main` channel**，状态也只保存在内存里，见 `pkg/models/ss/ss.go:470`。
+目前服务器是原型实现：除了固定的 `main` channel，还有一个 invisible 的 `sip` channel（用户级 SIP 隧道的 identity namespace，三层地址由 `WebSocketPort` 按会话认证身份盖章，见 [用户级 SIP 隧道化设计](user-sip-tunnel-design.md)）。状态只保存在内存里。
 
 ## 3. 它们在一次 WebRTC 建连中怎么配合？
 

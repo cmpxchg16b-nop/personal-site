@@ -1,5 +1,20 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
+// The hook's tunnel imports use the "@/" alias, which the test runner does
+// not resolve; the real tunnel module is loaded through a relative path and
+// the React provider is stubbed (this suite exercises the request mapping).
+vi.mock("@/api/ss/siptunnel", async () => import("../api/ss/siptunnel"));
+vi.mock("@/api/ss/siptunnelProvider", () => ({
+  useSipTunnel: () => null,
+  useSipServiceStatus: () => ({ state: "connecting" }),
+}));
+
+import {
+  SIP_UNAVAILABLE_MESSAGE,
+  SipServiceUnavailableError,
+  type SipCredentialResponse,
+  type SipTunnel,
+} from "../api/ss/siptunnel";
 import {
   createSipCredential,
   deleteSipCredential,
@@ -28,80 +43,87 @@ const input: CredentialInput = {
   enabled: true,
 };
 
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
+// tunnelReturning answers each request with the next queued response.
+function tunnelReturning(
+  ...responses: SipCredentialResponse[]
+): { tunnel: SipTunnel; request: ReturnType<typeof vi.fn> } {
+  const queue = [...responses];
+  const request = vi.fn(
+    async (): Promise<SipCredentialResponse> => {
+      const response = queue.shift();
+      if (response === undefined) throw new Error("no queued response");
+      return response;
+    },
+  );
+  return { tunnel: { request } as unknown as SipTunnel, request };
 }
 
-afterEach(() => {
-  vi.unstubAllGlobals();
-});
+function tunnelRejecting(err: Error): SipTunnel {
+  return {
+    request: vi.fn(async () => {
+      throw err;
+    }),
+  } as unknown as SipTunnel;
+}
 
-describe("SIP credentials API", () => {
-  it("reads the credential list without exposing a password field", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValue(jsonResponse(200, { credentials: [credential] }));
-    vi.stubGlobal("fetch", fetchMock);
-
-    await expect(fetchSipCredentials()).resolves.toEqual([credential]);
-    expect(fetchMock).toHaveBeenCalledWith("/api/sip/credentials", {
-      signal: undefined,
+describe("SIP credentials over the tunnel", () => {
+  it("lists the caller's credentials without exposing a password field", async () => {
+    const { tunnel, request } = tunnelReturning({
+      requestId: "r1",
+      status: 200,
+      credentials: [credential],
     });
+
+    await expect(fetchSipCredentials(tunnel)).resolves.toEqual([credential]);
+    expect(request).toHaveBeenCalledWith({ op: "list" });
     expect(credential).not.toHaveProperty("password");
   });
 
-  it("posts and puts the exact credential input, including an empty update password", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(jsonResponse(201, credential))
-      .mockResolvedValueOnce(jsonResponse(200, credential));
-    vi.stubGlobal("fetch", fetchMock);
+  it("creates and updates with the exact credential input, including an empty update password", async () => {
+    const { tunnel, request } = tunnelReturning(
+      { requestId: "r1", status: 201, credential },
+      { requestId: "r2", status: 200, credential },
+    );
 
-    await expect(createSipCredential(input)).resolves.toEqual(credential);
+    await expect(createSipCredential(tunnel, input)).resolves.toEqual(
+      credential,
+    );
     const updateInput = { ...input, password: "" };
     await expect(
-      updateSipCredential("account/primary", updateInput),
+      updateSipCredential(tunnel, "account/primary", updateInput),
     ).resolves.toEqual(credential);
 
-    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/sip/credentials", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(input),
+    expect(request).toHaveBeenNthCalledWith(1, { op: "create", input });
+    expect(request).toHaveBeenNthCalledWith(2, {
+      op: "update",
+      id: "account/primary",
+      input: updateInput,
     });
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      2,
-      "/api/sip/credentials/account%2Fprimary",
-      {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(updateInput),
-      },
-    );
   });
 
-  it("deletes an encoded credential id and accepts a 204 response", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValue(new Response(null, { status: 204 }));
-    vi.stubGlobal("fetch", fetchMock);
+  it("deletes by credential id and accepts a 204 response", async () => {
+    const { tunnel, request } = tunnelReturning({
+      requestId: "r1",
+      status: 204,
+    });
 
-    await expect(deleteSipCredential("account/primary")).resolves.toBeUndefined();
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/sip/credentials/account%2Fprimary",
-      { method: "DELETE" },
-    );
+    await expect(
+      deleteSipCredential(tunnel, "account/primary"),
+    ).resolves.toBeUndefined();
+    expect(request).toHaveBeenCalledWith({
+      op: "delete",
+      id: "account/primary",
+    });
   });
 
-  it("surfaces the server err field and the HTTP status", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(jsonResponse(409, { err: "already exists" })),
-    );
+  it("surfaces the service's err field and status", async () => {
+    const { tunnel } = tunnelReturning({
+      requestId: "r1",
+      status: 409,
+      err: "already exists",
+    });
 
-    const request = createSipCredential(input);
+    const request = createSipCredential(tunnel, input);
     await expect(request).rejects.toBeInstanceOf(SipCredentialsApiError);
     await expect(request).rejects.toMatchObject({
       status: 409,
@@ -109,15 +131,47 @@ describe("SIP credentials API", () => {
     });
   });
 
-  it("uses an HTTP fallback for non-JSON errors", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(new Response("unavailable", { status: 503 })),
-    );
+  it("falls back to the operation and status when the service sends no err", async () => {
+    const { tunnel } = tunnelReturning({ requestId: "r1", status: 503 });
 
-    await expect(fetchSipCredentials()).rejects.toMatchObject({
+    await expect(fetchSipCredentials(tunnel)).rejects.toMatchObject({
       status: 503,
-      message: "GET /api/sip/credentials failed: 503",
+      message: "Listing SIP credentials failed: 503",
+    });
+  });
+
+  it("reports the SIP capability unavailable without a tunnel or while it is unregistered", async () => {
+    await expect(fetchSipCredentials(null)).rejects.toMatchObject({
+      status: 503,
+      message: SIP_UNAVAILABLE_MESSAGE,
+    });
+
+    const tunnel = tunnelRejecting(new SipServiceUnavailableError());
+    await expect(createSipCredential(tunnel, input)).rejects.toMatchObject({
+      status: 503,
+      message: SIP_UNAVAILABLE_MESSAGE,
+    });
+    await expect(deleteSipCredential(tunnel, "credential-1")).rejects.toMatchObject(
+      { status: 503, message: SIP_UNAVAILABLE_MESSAGE },
+    );
+  });
+
+  it("maps a transport failure to a gateway timeout", async () => {
+    const tunnel = tunnelRejecting(new Error("The SIP service did not answer in time"));
+
+    await expect(fetchSipCredentials(tunnel)).rejects.toMatchObject({
+      status: 504,
+      message:
+        "Listing SIP credentials failed: The SIP service did not answer in time",
+    });
+  });
+
+  it("rejects a success that carries no credential", async () => {
+    const { tunnel } = tunnelReturning({ requestId: "r1", status: 201 });
+
+    await expect(createSipCredential(tunnel, input)).rejects.toMatchObject({
+      status: 500,
+      message: "The SIP service returned no credential",
     });
   });
 });

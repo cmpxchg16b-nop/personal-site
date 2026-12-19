@@ -13,6 +13,7 @@ import (
 
 	"personal-site/pkg/models/ss"
 	"personal-site/pkg/rtc"
+	"personal-site/pkg/siptunnel"
 
 	"github.com/emiago/diago"
 	"github.com/emiago/diago/media"
@@ -45,8 +46,8 @@ type serviceRecordedEvent struct {
 	fanout     bool
 	userID     ss.UserId
 	deliveryID string
-	call       *ss.SIPCallEvent
-	message    *ss.SIPMessageEvent
+	call       *siptunnel.SIPCallEvent
+	message    *siptunnel.SIPMessageEvent
 }
 
 type serviceFakeBridge struct {
@@ -61,7 +62,7 @@ func newServiceFakeBridge(deliveries ...string) *serviceFakeBridge {
 	return &serviceFakeBridge{deliveries: append([]string(nil), deliveries...), sendResult: true}
 }
 
-func (b *serviceFakeBridge) FanoutSIP(_ context.Context, userID ss.UserId, call *ss.SIPCallEvent, message *ss.SIPMessageEvent) ([]string, error) {
+func (b *serviceFakeBridge) FanoutSIP(_ context.Context, userID ss.UserId, call *siptunnel.SIPCallEvent, message *siptunnel.SIPMessageEvent) ([]string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	event := serviceRecordedEvent{fanout: true, userID: userID}
@@ -76,7 +77,7 @@ func (b *serviceFakeBridge) FanoutSIP(_ context.Context, userID ss.UserId, call 
 	return append([]string(nil), b.deliveries...), b.fanoutErr
 }
 
-func (b *serviceFakeBridge) SendSIP(_ context.Context, deliveryID string, call *ss.SIPCallEvent, message *ss.SIPMessageEvent) (bool, error) {
+func (b *serviceFakeBridge) SendSIP(_ context.Context, deliveryID string, call *siptunnel.SIPCallEvent, message *siptunnel.SIPMessageEvent) (bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	event := serviceRecordedEvent{deliveryID: deliveryID}
@@ -412,15 +413,15 @@ func newServiceForTest(t *testing.T, bridge *serviceFakeBridge, options ...Servi
 	return service, manager, current, runtime, browser, relay
 }
 
-func serviceDialEvent(callID string) *ss.SIPCallEvent {
-	return &ss.SIPCallEvent{
+func serviceDialEvent(callID string) *siptunnel.SIPCallEvent {
+	return &siptunnel.SIPCallEvent{
 		CallId: callID, CredentialId: "credential-one", Target: "2002", Kind: "voice", Action: "dial",
 		SessionDesc: &webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: serviceTestBrowserOffer},
 	}
 }
 
-func serviceAcceptEvent(callID string) *ss.SIPCallEvent {
-	return &ss.SIPCallEvent{
+func serviceAcceptEvent(callID string) *siptunnel.SIPCallEvent {
+	return &siptunnel.SIPCallEvent{
 		CallId: callID, Action: "accept", Kind: "voice",
 		SessionDesc: &webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: serviceTestBrowserOffer},
 	}
@@ -453,9 +454,9 @@ func TestServiceOutboundLifecycleQueuesICEAndRejectsWrongDelivery(t *testing.T) 
 	service.HandleSIP("user-alice", "origin", serviceDialEvent(callID), nil)
 	<-inviteStarted
 	service.HandleSIP("user-alice", "origin", serviceDialEvent(callID), nil)
-	service.HandleSIP("user-alice", "other", &ss.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
-	service.HandleSIP("user-alice", "other", &ss.SIPCallEvent{CallId: callID, Action: "ice", RTCICECandidate: &webrtc.ICECandidateInit{Candidate: "wrong"}}, nil)
-	service.HandleSIP("user-alice", "origin", &ss.SIPCallEvent{CallId: callID, Action: "ice", RTCICECandidate: &webrtc.ICECandidateInit{Candidate: "queued-before-pc"}}, nil)
+	service.HandleSIP("user-alice", "other", &siptunnel.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
+	service.HandleSIP("user-alice", "other", &siptunnel.SIPCallEvent{CallId: callID, Action: "ice", RTCICECandidate: &webrtc.ICECandidateInit{Candidate: "wrong"}}, nil)
+	service.HandleSIP("user-alice", "origin", &siptunnel.SIPCallEvent{CallId: callID, Action: "ice", RTCICECandidate: &webrtc.ICECandidateInit{Candidate: "queued-before-pc"}}, nil)
 	close(inviteRelease)
 
 	accepted := bridge.waitEvent(t, "outbound accepted", callStateEvent(callID, "origin", "accepted"))
@@ -477,7 +478,7 @@ func TestServiceOutboundLifecycleQueuesICEAndRejectsWrongDelivery(t *testing.T) 
 	}
 	mu.Unlock()
 
-	service.HandleSIP("user-alice", "origin", &ss.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
+	service.HandleSIP("user-alice", "origin", &siptunnel.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
 	bridge.waitEvent(t, "outbound ended", callStateEvent(callID, "origin", "ended"))
 	serviceWait(t, "outbound cleanup", func() bool {
 		ack, hangup, closed := dialog.counts()
@@ -509,7 +510,7 @@ func TestServiceOutboundImmediateControlOrdering(t *testing.T) {
 		}
 		callID := uuid.NewString()
 		service.HandleSIP("user-alice", "origin", serviceDialEvent(callID), nil)
-		service.HandleSIP("user-alice", "origin", &ss.SIPCallEvent{
+		service.HandleSIP("user-alice", "origin", &siptunnel.SIPCallEvent{
 			CallId: callID, Action: "ice", RTCICECandidate: &webrtc.ICECandidateInit{Candidate: "immediate"},
 		}, nil)
 		select {
@@ -526,7 +527,7 @@ func TestServiceOutboundImmediateControlOrdering(t *testing.T) {
 		close(inviteRelease)
 		bridge.waitEvent(t, "immediate-ICE call accepted", callStateEvent(callID, "origin", "accepted"))
 		serviceWait(t, "immediate ICE applied", func() bool { return browser.candidateCount() == 1 })
-		service.HandleSIP("user-alice", "origin", &ss.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
+		service.HandleSIP("user-alice", "origin", &siptunnel.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
 		bridge.waitEvent(t, "immediate-ICE call cleanup", callStateEvent(callID, "origin", "ended"))
 		serviceWait(t, "immediate-ICE dialog cleanup", func() bool {
 			ack, hangup, closed := dialog.counts()
@@ -611,7 +612,7 @@ func TestServiceOutboundPreAnswerCancelAndDialogEnd(t *testing.T) {
 		callID := uuid.NewString()
 		service.HandleSIP("user-alice", "origin", serviceDialEvent(callID), nil)
 		<-inviteStarted
-		service.HandleSIP("user-alice", "origin", &ss.SIPCallEvent{CallId: callID, Action: "cancel"}, nil)
+		service.HandleSIP("user-alice", "origin", &siptunnel.SIPCallEvent{CallId: callID, Action: "cancel"}, nil)
 		bridge.waitEvent(t, "pre-answer cancellation", callStateEvent(callID, "origin", "cancelled"))
 	})
 
@@ -654,7 +655,7 @@ func TestServiceOutboundPost200CancelAcksThenByes(t *testing.T) {
 	callID := uuid.NewString()
 	service.HandleSIP("user-alice", "origin", serviceDialEvent(callID), nil)
 	<-browserStarted
-	service.HandleSIP("user-alice", "origin", &ss.SIPCallEvent{CallId: callID, Action: "cancel"}, nil)
+	service.HandleSIP("user-alice", "origin", &siptunnel.SIPCallEvent{CallId: callID, Action: "cancel"}, nil)
 	call := service.lookupCall(callID)
 	serviceWait(t, "post-200 cancellation", func() bool {
 		call.mu.Lock()
@@ -791,12 +792,12 @@ func TestServiceInboundFirstAcceptCancelsLosers(t *testing.T) {
 	bridge.waitEvent(t, "loser cancellation", callStateEvent(callID, "tab-one", "cancelled"))
 	bridge.waitEvent(t, "winner accepted", callStateEvent(callID, "tab-two", "accepted"))
 	service.HandleSIP("user-alice", "tab-one", serviceAcceptEvent(callID), nil)
-	service.HandleSIP("user-alice", "tab-one", &ss.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
+	service.HandleSIP("user-alice", "tab-one", &siptunnel.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
 	if _, answer, _, _ := dialog.counts(); answer != 1 {
 		t.Fatalf("SIP Answer calls = %d, want one winner", answer)
 	}
 
-	service.HandleSIP("user-alice", "tab-two", &ss.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
+	service.HandleSIP("user-alice", "tab-two", &siptunnel.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
 	bridge.waitEvent(t, "winner ended", callStateEvent(callID, "tab-two", "ended"))
 	waitServiceRoutine(t, done, "inbound serve return")
 	if _, _, hangup, _ := dialog.counts(); hangup != 1 {
@@ -856,7 +857,7 @@ func TestServiceInboundInvalidAcceptRejectsOnlyAffectedLeg(t *testing.T) {
 		if _, answer, _, _ := dialog.counts(); answer != 1 {
 			t.Fatalf("valid leg Answer calls = %d, want one", answer)
 		}
-		service.HandleSIP("user-alice", "tab-two", &ss.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
+		service.HandleSIP("user-alice", "tab-two", &siptunnel.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
 		bridge.waitEvent(t, "valid leg ended", callStateEvent(callID, "tab-two", "ended"))
 		waitServiceRoutine(t, done, "invalid-then-valid serve return")
 		if _, _, hangup, _ := dialog.counts(); hangup != 1 {
@@ -870,12 +871,12 @@ func TestServiceInboundOneDeclineThenAllDecline(t *testing.T) {
 	service, _, current, runtime, _, _ := newServiceForTest(t, bridge)
 	dialog := newServiceFakeServerDialog()
 	callID, done := startServiceInbound(t, service, current, runtime, dialog)
-	service.HandleSIP("user-alice", "tab-one", &ss.SIPCallEvent{CallId: callID, Action: "decline"}, nil)
+	service.HandleSIP("user-alice", "tab-one", &siptunnel.SIPCallEvent{CallId: callID, Action: "decline"}, nil)
 	bridge.waitEvent(t, "single-leg decline", callStateEvent(callID, "tab-one", "cancelled"))
 	if codes := dialog.responseCodes(); len(codes) != 0 {
 		t.Fatalf("one decline prematurely ended SIP: %v", codes)
 	}
-	service.HandleSIP("user-alice", "tab-two", &ss.SIPCallEvent{CallId: callID, Action: "decline"}, nil)
+	service.HandleSIP("user-alice", "tab-two", &siptunnel.SIPCallEvent{CallId: callID, Action: "decline"}, nil)
 	bridge.waitEvent(t, "all-declined result", callStateEvent(callID, "tab-two", "rejected"))
 	waitServiceRoutine(t, done, "all-declined serve return")
 	if codes := dialog.responseCodes(); len(codes) != 1 || codes[0] != statusSIPDecline {
@@ -1002,7 +1003,7 @@ func TestServiceInboundPostAnswerHangupUsesBYE(t *testing.T) {
 	callID, done := startServiceInbound(t, service, current, runtime, dialog)
 	service.HandleSIP("user-alice", "winner", serviceAcceptEvent(callID), nil)
 	bridge.waitEvent(t, "post-answer accepted", callStateEvent(callID, "winner", "accepted"))
-	service.HandleSIP("user-alice", "winner", &ss.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
+	service.HandleSIP("user-alice", "winner", &siptunnel.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
 	bridge.waitEvent(t, "post-answer ended", callStateEvent(callID, "winner", "ended"))
 	waitServiceRoutine(t, done, "post-answer serve return")
 	if codes := dialog.responseCodes(); len(codes) != 0 {
@@ -1025,7 +1026,7 @@ func TestServiceInboundPreACKHangupWaitsForAnswer(t *testing.T) {
 	case <-time.After(4 * time.Second):
 		t.Fatal("SIP Answer did not start")
 	}
-	service.HandleSIP("user-alice", "winner", &ss.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
+	service.HandleSIP("user-alice", "winner", &siptunnel.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
 	call := service.lookupCall(callID)
 	serviceWait(t, "pre-ACK hangup request", func() bool {
 		call.mu.Lock()
@@ -1050,7 +1051,7 @@ func TestServiceMessageSendResultsAndInboundStatus(t *testing.T) {
 	bridge := newServiceFakeBridge("incoming-delivery")
 	service, _, _, runtime, _, _ := newServiceForTest(t, bridge)
 	messageID := uuid.NewString()
-	service.HandleSIP("user-alice", "origin", nil, &ss.SIPMessageEvent{
+	service.HandleSIP("user-alice", "origin", nil, &siptunnel.SIPMessageEvent{
 		MessageId: messageID, CredentialId: "credential-one", Target: "2002", Text: "hello", Action: "send",
 	})
 	sent := bridge.waitEvent(t, "MESSAGE sent result", func(event serviceRecordedEvent) bool {
@@ -1064,7 +1065,7 @@ func TestServiceMessageSendResultsAndInboundStatus(t *testing.T) {
 	runtime.sendErr = errors.New("registrar rejected MESSAGE")
 	runtime.mu.Unlock()
 	failedID := uuid.NewString()
-	service.HandleSIP("user-alice", "origin", nil, &ss.SIPMessageEvent{
+	service.HandleSIP("user-alice", "origin", nil, &siptunnel.SIPMessageEvent{
 		MessageId: failedID, CredentialId: "credential-one", Target: "2002", Text: "not logged", Action: "send",
 	})
 	failed := bridge.waitEvent(t, "MESSAGE failed result", func(event serviceRecordedEvent) bool {
@@ -1294,7 +1295,7 @@ func TestServiceOutboundInviteOverRealUDPAuthenticatesAcksAndByes(t *testing.T) 
 	bridge.waitEvent(t, "real UDP INVITE accepted", callStateEvent(callID, "origin", "accepted"))
 	waitServiceInviteObservation(t, observations, "ack", 0)
 
-	service.HandleSIP("user-alice", "origin", &ss.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
+	service.HandleSIP("user-alice", "origin", &siptunnel.SIPCallEvent{CallId: callID, Action: "hangup"}, nil)
 	waitServiceInviteObservation(t, observations, "bye", 0)
 	bridge.waitEvent(t, "real UDP INVITE ended", callStateEvent(callID, "origin", "ended"))
 }
@@ -1360,7 +1361,7 @@ func TestServiceMessageOverRealUDPUsesOwnedDigestAndInboundFanout(t *testing.T) 
 	t.Cleanup(func() { _ = service.Close() })
 
 	messageID := uuid.NewString()
-	service.HandleSIP("user-alice", "origin", nil, &ss.SIPMessageEvent{
+	service.HandleSIP("user-alice", "origin", nil, &siptunnel.SIPMessageEvent{
 		MessageId: messageID, CredentialId: created.ID, Target: "2002@target.invalid", Text: "hello world", Action: "send",
 	})
 	bridge.waitEvent(t, "real UDP sent result", func(event serviceRecordedEvent) bool {

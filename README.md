@@ -210,6 +210,14 @@ version:
   regenerated with `go run ./cmd/synthchiptune`. Their static session
   tokens are issued with the `sign` subcommand (see _Sign-in and
   sessions_).
+- **User-level SIP as its own process.** `personal-site sip` owns every
+  user's SIP credentials, their server-side REGISTER lifecycle, outbound and
+  inbound calls, SIP MESSAGEs, and the browser WebRTC answerers with their
+  RTP relay. It is an ordinary signalling client of `/api/ss/ws` and reaches
+  browsers only through opaque `c2CEv.opaque` payloads in the invisible sip
+  channel: the main process relays those strings without interpreting them
+  and serves no `/api/sip/*` routes. `docs/user-sip-tunnel-design.md` is the
+  design; `docs/user-sip-subsystem.md` the SIP business.
 
 ## Live streaming
 
@@ -235,8 +243,9 @@ the chat subsystem's peer-to-peer WebRTC.
   (`main.go`) serves the static export and wires the login/auth stack,
   `/api/profile`, `/api/healthz`, the `/api/dyn/` mount, the `/links/`
   mount and the signalling endpoint; `bot.go` defines the independent
-  `bot echo` / `bot music` / `bot sip` processes, and the `sign` subcommand
-  (`sign.go`) issues session JWTs for machine clients.
+  `bot echo` / `bot music` / `bot sip` processes, `sip.go` the independent
+  user-level SIP service, and the `sign` subcommand (`sign.go`) issues
+  session JWTs for machine clients.
 - `cmd/synthchiptune/` — the one-off synthesizer of the music bot's
   example song: renders the chiptune loop to `assets/chiptune.ulaw`
   (8 kHz mono μ-law, byte-deterministic).

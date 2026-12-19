@@ -28,6 +28,7 @@ import DeleteOutlineIcon from "@mui/icons-material/DeleteOutlined";
 import EditIcon from "@mui/icons-material/Edit";
 import { useTranslation } from "react-i18next";
 
+import { useSipServiceStatus } from "@/api/ss/siptunnelProvider";
 import {
   useCreateSipCredential,
   useDeleteSipCredential,
@@ -38,6 +39,7 @@ import {
   type SipRegistrationState,
   type SipTransport,
 } from "@/hooks/useSipCredentials";
+import SipUnavailableAlert from "./SipUnavailableAlert";
 
 const TRANSPORTS: readonly SipTransport[] = ["udp", "tcp", "tls", "ws"];
 const TRANSPORT_LABELS: Record<SipTransport, string> = {
@@ -96,6 +98,10 @@ export default function SipRegistrationSettings({
   sx?: SxProps<Theme>;
 }) {
   const { t, i18n } = useTranslation();
+  const sipStatus = useSipServiceStatus();
+  // While the capability is unavailable nothing can be listed or changed:
+  // the page says so instead of offering actions that cannot succeed.
+  const serviceUnavailable = sipStatus.state === "unavailable";
   const credentialsQuery = useSipCredentials();
   const createMutation = useCreateSipCredential();
   const editorUpdateMutation = useUpdateSipCredential();
@@ -159,7 +165,7 @@ export default function SipRegistrationSettings({
 
   const submitEditor = async (event: FormEvent) => {
     event.preventDefault();
-    if (editor === null || isSaving) return;
+    if (editor === null || isSaving || serviceUnavailable) return;
 
     const input: CredentialInput = {
       server: form.server.trim(),
@@ -188,7 +194,7 @@ export default function SipRegistrationSettings({
   };
 
   const toggleCredential = (credential: Credential, enabled: boolean) => {
-    if (isCredentialBusy) return;
+    if (isCredentialBusy || serviceUnavailable) return;
     toggleMutation.reset();
     toggleMutation.mutate({
       id: credential.id,
@@ -208,7 +214,7 @@ export default function SipRegistrationSettings({
   };
 
   const confirmDelete = async () => {
-    if (deleting === null || deleteMutation.isPending) return;
+    if (deleting === null || deleteMutation.isPending || serviceUnavailable) return;
     try {
       await deleteMutation.mutateAsync(deleting.id);
       setDeleting(null);
@@ -274,13 +280,14 @@ export default function SipRegistrationSettings({
             flexGrow: 1,
           }}
         >
+          {serviceUnavailable && <SipUnavailableAlert />}
           {credentials.length > 0 && (
             <Button
               variant="text"
               size="small"
               startIcon={<AddIcon />}
               onClick={openAddDialog}
-              disabled={isSaving || isCredentialBusy}
+              disabled={isSaving || isCredentialBusy || serviceUnavailable}
               sx={{ alignSelf: "flex-start", flexShrink: 0 }}
             >
               {t("chat.sip.add")}
@@ -309,7 +316,7 @@ export default function SipRegistrationSettings({
             </Alert>
           )}
 
-          {credentialsQuery.isPending ? (
+          {credentialsQuery.isPending && !serviceUnavailable ? (
             <Box sx={{ display: "flex", justifyContent: "center", py: 5 }}>
               <CircularProgress size={32} aria-label={t("chat.sip.loading")} />
             </Box>
@@ -330,7 +337,7 @@ export default function SipRegistrationSettings({
                   size="small"
                   startIcon={<AddIcon />}
                   onClick={openAddDialog}
-                  disabled={isSaving || isCredentialBusy}
+                  disabled={isSaving || isCredentialBusy || serviceUnavailable}
                 >
                   {t("chat.sip.add")}
                 </Button>
@@ -405,7 +412,7 @@ export default function SipRegistrationSettings({
                           <Switch
                             size="small"
                             checked={credential.enabled}
-                            disabled={isCredentialBusy}
+                            disabled={isCredentialBusy || serviceUnavailable}
                             onChange={(_, enabled) =>
                               toggleCredential(credential, enabled)
                             }
@@ -425,7 +432,7 @@ export default function SipRegistrationSettings({
                         aria-label={t("chat.sip.editCredential", {
                           uri: credential.sip_uri,
                         })}
-                        disabled={isCredentialBusy}
+                        disabled={isCredentialBusy || serviceUnavailable}
                         onClick={() => openEditDialog(credential)}
                       >
                         <EditIcon fontSize="small" />
@@ -436,7 +443,7 @@ export default function SipRegistrationSettings({
                         aria-label={t("chat.sip.deleteCredential", {
                           uri: credential.sip_uri,
                         })}
-                        disabled={isCredentialBusy}
+                        disabled={isCredentialBusy || serviceUnavailable}
                         onClick={() => openDeleteDialog(credential)}
                       >
                         <DeleteOutlineIcon fontSize="small" />
@@ -557,6 +564,7 @@ export default function SipRegistrationSettings({
                 variant="contained"
                 disabled={
                   isSaving ||
+                  serviceUnavailable ||
                   form.server.trim() === "" ||
                   form.username.trim() === ""
                 }
@@ -610,11 +618,15 @@ export default function SipRegistrationSettings({
           >
             {t("chat.sip.cancel")}
           </Button>
-          <Button
-            color="error"
-            variant="contained"
-            onClick={() => void confirmDelete()}
-            disabled={deleteMutation.isPending || deleting === null}
+            <Button
+              color="error"
+              variant="contained"
+              onClick={() => void confirmDelete()}
+              disabled={
+                deleteMutation.isPending ||
+                deleting === null ||
+                serviceUnavailable
+              }
             startIcon={
               deleteMutation.isPending ? (
                 <CircularProgress size={18} color="inherit" />

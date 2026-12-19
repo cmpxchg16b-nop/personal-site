@@ -188,6 +188,16 @@ export class SSProxy {
     });
   }
 
+  /**
+   * Writes one event to the socket in the caller's own task, without going
+   * through a WritableStream's asynchronous queue. For callers that must
+   * write before the socket closes in the same task — a pagehide or logout
+   * notice, for instance.
+   */
+  sendNow(ev: SignallingEvent): void {
+    this.send(ev);
+  }
+
   /** True once the connection has dropped and this proxy is unusable. */
   get destroyed(): boolean {
     return this.destroyedFlag;

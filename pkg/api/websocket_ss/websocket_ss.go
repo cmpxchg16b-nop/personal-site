@@ -2,8 +2,9 @@
 // site's signalling clients and bridges them to a pkg/models/ss
 // SignallingServiceProvider: ordinary parsed text frames are forwarded to the
 // provider, and every event the provider emits is written to the connection
-// its To EPAddr resolves to. External user-SIP WebSockets use a separate
-// SIPProxyHandler and never pass through this package.
+// its To EPAddr resolves to. This endpoint is also the pipe through which
+// independently deployed services (the sip subcommand) and browsers exchange
+// opaque c2c payloads; the relay never interprets them.
 //
 // Client identity comes from the caller's session (see
 // pkgsession.SessionManager): the session's subject id is the user id and
@@ -108,10 +109,12 @@ func (h *WebSocketSSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var userId ss.UserId
 	var sessionId ss.UserSessionId
 	var username string
+	var identitySubscriberID ss.SubscriberId
 	if sess, ok := h.sm.GetSessionFromContext(r.Context()); ok {
 		userId = ss.UserId(sess.SubjectId())
 		sessionId = ss.UserSessionId(sess.Id())
 		username = sess.Username()
+		identitySubscriberID = ss.IdentitySubscriberID(sess.Email(), sess.SubjectId())
 	}
 	if userId == "" || sessionId == "" {
 		http.Error(w, "session carries no identity (subject id or session id is empty)", http.StatusBadRequest)
@@ -122,7 +125,7 @@ func (h *WebSocketSSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return // the upgrader has already answered the request
 	}
 	endpoint := ss.EPAddr{UserId: userId, UserSessionId: sessionId}
-	c := NewWebSocketPort(conn, endpoint, username, h.writeTimeout())
+	c := NewWebSocketPort(conn, endpoint, username, identitySubscriberID, h.writeTimeout())
 	// The hello is connection-local and is queued before registration can
 	// make any provider event eligible for delivery, so it is always first.
 	c.EnqueueHello(&ss.SignallingEvent{

@@ -83,11 +83,13 @@ JSON 嗅探和身份改包全部在 `WebSocketPort.Normalize()` 内完成。CAM 
 
 Provider 侧另有独立 `ProviderPort` 接口（`Send/Receive/EPAddr/Close`）。当前进程内实现是 `ChannelPort`；未来独立进程通过回环 WebSocket 接入时，可以实现同一 ProviderPort，而不改变 Switch 或客户端 WS Handler。
 
-### 3.2 SIP 使用独立入口
+### 3.2 SIP 使用 `c2C.opaque` 隧道
 
-外部 user-level SIP 服务使用独立 `SIPProxyHandler` 和 **`/api/sip/ws`**，不复用 `/api/ss/ws`，也不经过 `WebSocketSSHandler`、Switch 或 channel Provider。浏览器发送结构化 `sipCall/sipMessage`，不是 raw SIP。`SIPProxyHandler` 持有自己的连接与 deliveryID，由 `cmd/server` 注入 user SIP 服务；返回事件用 `FanoutSIP` 或精确 `SendSIP` 投递。
+外部 user-level SIP 服务是独立的 `sip` 子命令进程，以普通 UA 身份注册到 `/api/ss/ws`；浏览器与它之间的 SIP 信令封装在 `c2CEv.opaque`（一个字符串）里，由主进程原样 relay，主进程不解析其内容。它走的是同一条 WebSocket、同一套 Switch/Provider/ARP，不存在旁路。详细设计见 [用户级 SIP 隧道化设计](user-sip-tunnel-design.md)。
 
-该入口与 `pkg/rtc/sipbot` 也不同：sipbot 是普通 channel 客户端，通话对话框走 `/api/ss/ws` 的 `c2CEv.call` 和 Provider relay。详细业务边界见 [User-level SIP subsystem](user-sip-subsystem.md)。
+它注册在专用的 invisible channel `sip`（`WellKnownChIdSIP`）。这是一个 **identity namespace**：`WebSocketPort` 把会话的认证身份（JWT email，否则 `sub`）盖章到该 channel 的 `register.subscriberId` 和 `c2CEv.fromSubscriber` 上，客户端既不能自选地址，也不能冒用他人身份作为 relay 源。该 channel 仍走 ARP：注册地址只是注册状态，不充当三层到二层的解析结果；一个身份可被同一 user 的多个 session 同时持有，每个应答过 ARP 的 session 各收到一份独立副本。
+
+该隧道与 `pkg/rtc/sipbot` 不同：sipbot 是普通 channel 客户端，通话对话框走 `c2CEv.call` 和 Provider relay。
 
 ## 4. 三张表不能混用
 

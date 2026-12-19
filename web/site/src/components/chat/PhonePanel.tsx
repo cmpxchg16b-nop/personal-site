@@ -27,6 +27,7 @@ import { formatDistanceToNow } from "date-fns";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import type { ChatUser } from "@/api/ss/types";
+import { useSipServiceStatus } from "@/api/ss/siptunnelProvider";
 import {
   isExternalSIPCallActive,
   type ExternalSIPCall,
@@ -48,6 +49,7 @@ import {
 import type { ChatMessage, ConversationRef, PhoneCallMessage } from "./types";
 import UserAvatar from "./UserAvatar";
 import { CallStatusPill } from "./CallStatusPill";
+import SipUnavailableAlert from "./SipUnavailableAlert";
 
 function statusText(
   status: PhoneCallMessage["phoneStatus"],
@@ -121,6 +123,8 @@ export default function PhonePanel({
   sip,
 }: PhonePanelProps) {
   const { t, i18n } = useTranslation();
+  const sipStatus = useSipServiceStatus();
+  const serviceUnavailable = sipStatus.state === "unavailable";
   const credentialsQuery = useSipCredentials();
   const [dialOpen, setDialOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -191,7 +195,12 @@ export default function PhonePanel({
   };
   const submitDial = (event: FormEvent) => {
     event.preventDefault();
-    if (credentialsLoading || credentialId === "" || dialTarget.trim() === "") {
+    if (
+      serviceUnavailable ||
+      credentialsLoading ||
+      credentialId === "" ||
+      dialTarget.trim() === ""
+    ) {
       return;
     }
     const target = dialTarget.trim();
@@ -203,7 +212,8 @@ export default function PhonePanel({
     closeDialog();
   };
 
-  const noEligibleIdentity = !credentialsLoading && eligible.length === 0;
+  const noEligibleIdentity =
+    !serviceUnavailable && !credentialsLoading && eligible.length === 0;
 
   return (
     <Box
@@ -445,6 +455,7 @@ export default function PhonePanel({
         <Box component="form" onSubmit={submitDial}>
           <DialogTitle>{t("chat.externalSip.dialTitle")}</DialogTitle>
           <DialogContent>
+            <SipUnavailableAlert sx={{ mb: 1 }} />
             {credentialsQuery.isError && (
               <Alert severity="error" sx={{ mb: 1 }}>
                 {t("chat.sip.loadFailed")}
@@ -505,6 +516,7 @@ export default function PhonePanel({
               variant="contained"
               disabled={
                 credentialsLoading ||
+                serviceUnavailable ||
                 credentialId === "" ||
                 dialTarget.trim() === ""
               }

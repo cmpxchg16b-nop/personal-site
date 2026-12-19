@@ -23,8 +23,6 @@ import (
 	pkgapiloginoptions "personal-site/pkg/api/loginoptions"
 	pkgapilogout "personal-site/pkg/api/logout"
 	pkgapiprofile "personal-site/pkg/api/profile"
-	pkgapisipcredentials "personal-site/pkg/api/sipcredentials"
-	pkgapiwebsocketsip "personal-site/pkg/api/websocket_sip"
 	pkgapiwebsocketss "personal-site/pkg/api/websocket_ss"
 	pkgauth "personal-site/pkg/auth"
 	pkgcookie "personal-site/pkg/cookie"
@@ -40,7 +38,6 @@ import (
 	"personal-site/pkg/rtc/musicbot"
 	"personal-site/pkg/rtc/sipbot"
 	pkgsession "personal-site/pkg/session"
-	"personal-site/pkg/sipregistration"
 
 	"github.com/alecthomas/kong"
 	"github.com/joho/godotenv"
@@ -60,6 +57,7 @@ type CLI struct {
 
 	Serve ServeCmd `cmd:"" help:"Run the site and signalling server without embedded bots."`
 	Bot   BotCmd   `cmd:"" help:"Run one independently deployed WebRTC bot."`
+	Sip   SipCmd   `cmd:"" help:"Run the user-level SIP service as an independent process."`
 	Sign  SignCmd  `cmd:"" help:"Sign a session JWT with the deployment's secret, print it on stdout, and exit."`
 }
 
@@ -68,10 +66,11 @@ type CLI struct {
 type ServeCmd struct {
 	Addr      string `name:"addr" help:"Listening address." env:"ADDR" default:":8080"`
 	ConfigXML string `name:"config-xml" help:"Path to the server configuration XML document (see serverConfig.xsd)." env:"CONFIG_XML" type:"existingfile"`
-	// The main process uses its own UDPMux only for user SIP answerers in
-	// sipregistration. Bots never inherit it: their subcommands require theirs.
-	WebRTCUDPMuxListenAddress string   `name:"webrtc-udp-mux-listen-address" help:"Fixed dual-stack UDP listen address for user SIP answerer sessions."`
-	WebRTCPublicIPs           []string `name:"webrtc-public-ip" help:"Public IPv4 or IPv6 address advertised for user SIP answerers; repeat for dual stack."`
+	// Deprecated: user-level SIP moved to the `sip` subcommand, which owns its
+	// own UDPMux. These flags are still accepted so an existing deployment's
+	// `serve` arguments keep starting, but they no longer do anything.
+	WebRTCUDPMuxListenAddress string   `name:"webrtc-udp-mux-listen-address" help:"Deprecated and ignored: user-level SIP runs in the sip subcommand."`
+	WebRTCPublicIPs           []string `name:"webrtc-public-ip" help:"Deprecated and ignored: user-level SIP runs in the sip subcommand."`
 	// SSAging is the subscriber aging interval of the in-memory signalling
 	// provider: a registration expires when the subscriber is idle longer
 	// than this.
@@ -97,6 +96,10 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
+
+	if cmd.WebRTCUDPMuxListenAddress != "" || len(cmd.WebRTCPublicIPs) > 0 {
+		logger.Warn("serve: --webrtc-udp-mux-listen-address and --webrtc-public-ip are deprecated and ignored; user-level SIP runs in the `sip` subcommand")
+	}
 
 	// The global server configuration document is loaded once here; its
 	// sections are consumed by the wiring below (login options, generic OIDC
@@ -146,12 +149,6 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 	// values the JWT auth middleware injects into the request context.
 	sm := pkgsession.NewOnMemorySessionManager()
 
-	// User SIP credentials and REGISTER state live above any browser or bot
-	// session. The browser manages desired state through the site's API; this
-	// manager alone originates and terminates SIP toward external registrars.
-	sipRegistrations := sipregistration.NewManager(logger)
-	defer sipRegistrations.Close()
-
 	// API routes. The site is a purely client-rendered static export today;
 	// these endpoints are the seed of the dynamic features served by this Go
 	// backend (profile, dynamic blog data, …).
@@ -182,13 +179,6 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 	// live in process memory only, so they are lost on restart.
 	muxHandlerDyn.Handle("/api/comments/", pkgapicomments.NewCommentsHandler(pkgmodelscomment.NewOnMemoryCommentProvider(), sm))
 
-	// Per-user SIP credentials are deliberately absent from the JWT whitelist:
-	// every read and mutation is scoped to the authenticated JWT subject. Both
-	// mount forms reach the same handler without a collection-path redirect.
-	sipCredentialsHandler := pkgapisipcredentials.NewHandler(sipRegistrations, sm, allowedOrigins...)
-	muxHandlerDyn.Handle("/api/sip/credentials", sipCredentialsHandler)
-	muxHandlerDyn.Handle("/api/sip/credentials/", sipCredentialsHandler)
-
 	// The signalling endpoint upgrades client connections to WebSocket and
 	// bridges them to the signalling service: visitors discover each other
 	// and broker WebRTC sessions through it. Client identity comes from the
@@ -211,33 +201,6 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 		ssHandler.UnknownMessageFlood = serverCfg.UnknownMessageFlood
 	}
 	muxHandlerDyn.Handle("/api/ss/ws", ssHandler)
-
-	// User SIP answerers live in this process and share its own UDPMux. No bot
-	// uses this socket. Local servers may leave it unconfigured; production
-	// publishes a fixed hostPort and explicit public host candidates.
-	var sipUDPMux *rtc.UDPMux
-	if cmd.WebRTCUDPMuxListenAddress != "" {
-		mux, err := rtc.NewUDPMux(cmd.WebRTCUDPMuxListenAddress, cmd.WebRTCPublicIPs)
-		if err != nil {
-			return fmt.Errorf("configure user SIP WebRTC UDP mux: %w", err)
-		}
-		sipUDPMux = mux
-		defer mux.Close()
-		logger.Info("user SIP WebRTC UDP mux listening", "addr", mux.LocalAddr(), "publicIPs", cmd.WebRTCPublicIPs)
-	} else if len(cmd.WebRTCPublicIPs) > 0 {
-		return fmt.Errorf("WebRTC public IPs require --webrtc-udp-mux-listen-address")
-	}
-
-	// Both halves are constructed before the HTTP server accepts requests. The
-	// service owns user SIP calls/messages; the independent SIP proxy only provides
-	// bounded event delivery on /api/sip/ws and never waits for SIP network I/O.
-	// Every browser-facing answerer has an empty ICE server list.
-	sipService := sipregistration.NewService(sipRegistrations, logger, sipregistration.WithUDPMux(sipUDPMux))
-	sipProxy := pkgapiwebsocketsip.NewSIPProxyHandler(context.Background(), sm)
-	sipProxy.Upgrader.CheckOrigin = pkgapiwebsocketss.CheckOriginAllowing(allowedOrigins)
-	sipService.SetBridge(sipProxy)
-	sipProxy.SetSIPHandler(sipService)
-	muxHandlerDyn.Handle(pkgapiwebsocketsip.Path, sipProxy)
 
 	// The home page's live stream endpoint serves the <homeLiveWHEPURL/>
 	// element of the configuration document: the Live section reads its

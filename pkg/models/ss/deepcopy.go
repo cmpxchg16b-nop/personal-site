@@ -52,8 +52,6 @@ func deepCopyC2S(ev *ClientToSSEv) *ClientToSSEv {
 	out.Ping = copyPtr(ev.Ping)
 	out.ListChannelMembers = copyPtr(ev.ListChannelMembers)
 	out.ListChannels = copyPtr(ev.ListChannels)
-	out.SIPCall = deepCopySIPCall(ev.SIPCall)
-	out.SIPMessage = copyPtr(ev.SIPMessage)
 	return &out
 }
 
@@ -79,8 +77,6 @@ func deepCopyS2C(ev *SSToClientEv) *SSToClientEv {
 	if out.ChannelListResult != nil {
 		out.ChannelListResult.Channels = slices.Clone(ev.ChannelListResult.Channels)
 	}
-	out.SIPCall = deepCopySIPCall(ev.SIPCall)
-	out.SIPMessage = copyPtr(ev.SIPMessage)
 	return &out
 }
 
@@ -95,15 +91,6 @@ func deepCopyC2C(ev *ClientToClientEv) *ClientToClientEv {
 	out.Ping = copyPtr(ev.Ping)
 	out.Pong = copyPtr(ev.Pong)
 	return &out
-}
-
-func deepCopySIPCall(ev *SIPCallEvent) *SIPCallEvent {
-	out := copyPtr(ev)
-	if out != nil {
-		out.SessionDesc = copyPtr(ev.SessionDesc)
-		out.RTCICECandidate = deepCopyICECandidate(ev.RTCICECandidate)
-	}
-	return out
 }
 
 func deepCopyICECandidate(ev *webrtc.ICECandidateInit) *webrtc.ICECandidateInit {
