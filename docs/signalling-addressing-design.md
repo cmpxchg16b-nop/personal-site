@@ -8,7 +8,7 @@
 
 1. **WS 是一层，EPAddr 是二层，`(channelId, subscriberId)` 是三层。**
 2. `channelId` 只是三层地址的 prefix，不划分二层域。
-3. `Switch` 是二层交换机，负责 Port、CAM 转发和 ARP 查询泛洪，绝不代答 ARP；`WebSocketSSHandler` 只负责 WS 接入与身份规范化。
+3. `Switch` 是二层交换机，负责 Port、CAM 转发和 ARP 查询泛洪，绝不代答 ARP；`WebSocketSSHandler` 创建并注入真实身份的 `WebSocketPort`，由后者完成 WS 读写与身份规范化。
 4. `SimpleOnMemorySSProvider` 是三层路由器及信令业务组件，继续负责注册、成员关系、三层路由、ARP 缓存和 relay 恢复。
 5. 只有持有目标三层地址的终端才能回复 ARP。
 
@@ -18,7 +18,7 @@
 
 | 层次 | 私有信令对象 | 作用 |
 | --- | --- | --- |
-| 一层 | WS / `wsConn` | 实际连接及发送端口 |
+| 一层 | WS / `WebSocketPort` | 实际连接、WS 适配及发送端口 |
 | 二层 | `EPAddr` | Switch 的 CAM 查找键，决定报文从哪些 Port 发出 |
 | 三层 | `(channelId, subscriberId)` | Provider 的逻辑路由地址；`channelId` 是 prefix |
 
@@ -42,12 +42,13 @@ SignallingEvent.to
 
 | 组件 | 负责 | 明确不负责 |
 | --- | --- | --- |
-| `WebSocketSSHandler` | HTTP upgrade；WS 读写；用 token 对应的真实身份规范化 `from` 和 ARP reply 的 `epAddr`；SIP 适配；把 WS Port 接到 Switch | 不管理 CAM，不执行通用交换，不管理 channel/subscriber 注册，不维护三层路由和 ARP 缓存，不生成 ARP 应答 |
-| `Switch` | 附着/分离通用 Port；CAM 学习；按 `EPAddr` 单播；泛洪 ARP 查询；连接 Provider ChannelPort；移除慢端口 | 不懂 HTTP、JWT、username、SIP 或 subscriber 注册，不生成 ARP 应答 |
+| `WebSocketSSHandler` | HTTP upgrade；解析 session 真实身份；创建 `WebSocketPort` 并注入身份；生命周期通知 | 不在数据路径中汇总封包，不处理 SIP，不直接解析/修改 WS 封包，不管理 CAM、注册、三层路由或 ARP 缓存 |
+| `WebSocketPort` | 包装 raw WS conn；实现 `Port.Send`；读取 JSON；`Normalize()` 深拷贝并覆盖身份字段；`RunInput()` 把事件直接交给 Switch | 不管理 CAM、Provider 注册、SIP 或三层路由，不生成 ARP 应答 |
+| `Switch` | 并发安全地附着/分离通用 Port 和接收输入；CAM 学习；按 `EPAddr` 单播；泛洪 ARP 查询；连接独立 ProviderPort；移除慢端口 | 不懂 HTTP、JWT、username、SIP 或 subscriber 注册，不生成 ARP 应答 |
 | `SimpleOnMemorySSProvider` | 注册身份及原有重注册/keepalive 规则；成员查询；三层路由；发起 ARP；学习三层到二层映射；释放挂起 relay；改写外层 `to` | 不直接读写 WS，不解析 JWT，不执行 CAM 查找 |
 | 浏览器 / Go 终端 | 保存当前注册的三层地址；只回答匹配自己的 ARP 查询；提供自己的真实 `EPAddr` | 不回答其他 subscriber 的查询，不把非目标报文据为己有 |
 
-Handler 的身份规范化只是二层输入清洗，不代表把 Provider 的注册业务搬到 Handler。Provider 收到的输入已经可信，因此继续依据该身份执行既有注册规则。
+`WebSocketPort` 的身份规范化只是二层输入清洗，不代表把 Provider 的注册业务搬到 Handler 或 Port。Provider 收到的输入已经可信，因此继续依据该身份执行既有注册规则。
 
 ### 3.1 独立 Port Interface 与 Switch/Handler 拆分
 
@@ -55,7 +56,7 @@ Handler 的身份规范化只是二层输入清洗，不代表把 Provider 的�
 
 ```text
 Port.Send(ctx, event)
-├── wsConn       → 每连接 queue，非阻塞；队列满时报告失败并移除慢端口
+├── WebSocketPort → raw WS conn + 每连接 queue，非阻塞；队列满时报告失败并移除慢端口
 └── ChannelPort  → Provider 的 inMsg，保留 Go channel backpressure
 ```
 
@@ -66,9 +67,27 @@ tx = Switch → Provider 的 inMsg
 rx = Provider → Switch 的 outMsg
 ```
 
-Handler 完成 HTTP upgrade、JSON 嗅探和身份改包后，把 WS 作为 `Port` 附着到 Switch。CAM 单播、ARP 泛洪和普通事件交给 Provider 都通过 Switch 使用同一出站抽象；Handler 的 SIP 适配不进入 Switch。
+Handler 完成 HTTP upgrade 和 session 身份解析后，用 raw conn、真实 `EPAddr`、username 构造 `WebSocketPort`。对 Handler 而言该包装类型是 opaque 的：Handler 只调用构造、生命周期和 Port 公开方法，不读取其内部字段，也不知道 JSON 嗅探和改包的实现细节。
+
+每个 raw conn 都有自己的 `WebSocketPort` 并独立接入 Switch，不存在一条汇总所有 WS 流量的 Handler-to-Switch 单线：
+
+```text
+                         ┌─ WebSocketPort A ─┐
+Handler ── 创建/注入身份 ──┼─ WebSocketPort B ──┼── Switch ── ChannelPort ── Provider
+                         └─ WebSocketPort N ─┘
+```
+
+JSON 嗅探和身份改包全部在 `WebSocketPort.Normalize()` 内完成。CAM 单播、ARP 泛洪和普通事件交给 Provider 都通过 Switch 使用同一出站抽象；外部 SIP 不进入该 Handler 或 Switch。
 
 `Port` 只统一一层端口操作，不增加地址层，也不改变 Provider 的注册、路由和 ARP 职责。
+
+Provider 侧另有独立 `ProviderPort` 接口（`Send/Receive/EPAddr/Close`）。当前进程内实现是 `ChannelPort`；未来独立进程通过回环 WebSocket 接入时，可以实现同一 ProviderPort，而不改变 Switch 或客户端 WS Handler。
+
+### 3.2 SIP 使用独立入口
+
+外部 user-level SIP 服务使用独立 `SIPProxyHandler` 和 **`/api/sip/ws`**，不复用 `/api/ss/ws`，也不经过 `WebSocketSSHandler`、Switch 或 channel Provider。浏览器发送结构化 `sipCall/sipMessage`，不是 raw SIP。`SIPProxyHandler` 持有自己的连接与 deliveryID，由 `cmd/server` 注入 user SIP 服务；返回事件用 `FanoutSIP` 或精确 `SendSIP` 投递。
+
+该入口与 `pkg/rtc/sipbot` 也不同：sipbot 是普通 channel 客户端，通话对话框走 `/api/ss/ws` 的 `c2CEv.call` 和 Provider relay。详细业务边界见 [User-level SIP subsystem](user-sip-subsystem.md)。
 
 ## 4. 三张表不能混用
 
@@ -79,7 +98,7 @@ Handler 完成 HTTP upgrade、JSON 嗅探和身份改包后，把 WS 作为 `Por
     → subscriber profile、registration EPAddr、lastActive 等
 ```
 
-其中 registration EPAddr 来自 Handler 已认证的注册报文 `from`，用于原有注册绑定、重注册和 keepalive 规则。它不自动充当 ARP 解析结果。
+其中 registration EPAddr 来自 `WebSocketPort` 规范化后的注册报文 `from`，用于原有注册绑定、重注册和 keepalive 规则。它不自动充当 ARP 解析结果。
 
 ### 4.2 Provider ARP 缓存
 
@@ -109,6 +128,18 @@ NewSimpleOnMemorySSProviderWithAging(addr, aging)
 ```
 
 非零 `addr` 原样成为该实例地址；零值只在构造函数中回退到 `WellKnownSvcId_MAIN_SS`。
+
+### 5.1 Handler 与 Provider 生命周期独立
+
+`WebSocketSSHandler` 不调用 `provider.Run`，也不因 ProviderPort 关闭而退出。当前本地装配由 `cmd/server` 显式完成：
+
+```text
+main 创建 Provider、inMsg/outMsg 和 ChannelPort
+main 创建 Switch(ChannelPort) 和 Handler(Switch)
+main 独立启动 Provider.Run
+```
+
+Provider 停止时只关闭对应 ProviderPort，使后续输入失败；Handler 和 Switch 继续受自己的 context 管理。Handler 停止也不关闭 Provider 的 channel 或停止 Provider。未来 Provider 放入独立进程后，由外部适配器负责其连接和重连生命周期。
 
 Provider 的普通回复使用实例地址作为外层 `from`。WebSocket hello 也从 Provider 获取该地址，不再自行引用主 SS 常量。
 
@@ -214,7 +245,7 @@ c2c 三层目的地址
 
 ## 8. 身份真实性与 ARP 防伪
 
-WS `readPump` 在收到 JSON 后立即执行：
+`WebSocketPort.Normalize()` 在收到 JSON 后立即执行：
 
 ```text
 token/session identity → 覆盖 SignallingEvent.from
@@ -240,7 +271,7 @@ reply   → 用同一个真实身份覆盖 epAddr
 Go 组件把收到的 `SignallingEvent` 视为不可变对象。任何身份规范化、地址填写或 relay 改写之前，必须调用 `DeepCopy()` 取得完整独立副本：
 
 ```text
-WS readPump      → DeepCopy 后规范化 from / ARP epAddr
+WebSocketPort    → DeepCopy 后规范化 from / ARP epAddr / username
 Go WS transport  → DeepCopy 后填写 to / ARP epAddr
 Provider Run     → 每个输入事件 DeepCopy 后才进入注册和 relay
 call 发送        → DeepCopy call payload 后规范化三层地址
@@ -275,7 +306,7 @@ call 发送        → DeepCopy call payload 后规范化三层地址
 
 - Provider 使用构造时 `EPAddr`，全仓主 SS 常量引用受限；
 - ARP wire JSON、请求泛洪、目标终端应答、挂起顺序和缓存复用；
-- Handler 不代答，伪造 `epAddr` 被真实身份覆盖；
+- Switch/Handler 不代答，伪造 `epAddr` 被 `WebSocketPort` 用真实身份覆盖；
 - 浏览器和 Go transport 学习自定义 Provider 地址；
 - 浏览器和 Go 终端只回复匹配的三层地址；
 - SDP、ICE、call、ping/pong 经 ARP 解析后继续 relay。

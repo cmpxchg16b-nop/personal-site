@@ -15,9 +15,9 @@ used here.
 ## 1. Architectural boundary
 
 The browser is never a SIP client of the third-party PBX/registrar. It does not
-receive raw SIP over its WebSocket and does not send SIP to the registrar. HTTP
-credential management, site SS service events, SIP signalling, and media are
-separate planes:
+receive raw SIP over its dedicated `/api/sip/ws` connection and does not send SIP
+to the registrar. HTTP credential management, dedicated SIP-proxy events, SIP
+signalling, and media are separate planes:
 
 ```mermaid
 graph TD
@@ -25,7 +25,7 @@ graph TD
     B2["Browser tab B / another session: SIP adapter + WebRTC UA"]
 
     subgraph SITE["Go server — user-level SIP subsystem"]
-        HUB["WebSocket SS hub: subject fan-out + per-socket delivery IDs"]
+        HUB["SIPProxyHandler /api/sip/ws: subject fan-out + per-socket delivery IDs"]
         SVC["User SIP service: call state + MESSAGE + SDP/ICE translation"]
         MGR["Credential / registration manager: AOR index + runtime generations"]
         RTC["Winning call's Pion answerer + packet-level RTP relay"]
@@ -36,8 +36,8 @@ graph TD
 
     PBX["Third-party registrar / PBX / SIP UA"]
 
-    B1 <-->|"site SS: call, MESSAGE, SDP, ICE"| HUB
-    B2 <-->|"site SS: call, MESSAGE, SDP, ICE"| HUB
+    B1 <-->|"dedicated SIP WS: call, MESSAGE, SDP, ICE"| HUB
+    B2 <-->|"dedicated SIP WS: call, MESSAGE, SDP, ICE"| HUB
     MGR <-->|"SIP REGISTER / INVITE / CANCEL / BYE / MESSAGE"| PBX
     B1 <-->|"WebRTC ICE + DTLS-SRTP"| RTC
     RTC <-->|"plaintext RTP/AVP; endpoint-local RTCP"| PBX
@@ -50,9 +50,11 @@ graph TD
   server. It owns SIP sockets, digest credentials, registration leases, AOR
   routing, dialogs, and the runtime generation used by each call.
 - **Browser call and MESSAGE signalling** uses first-class SIP service payloads
-  in the site's SS envelopes (`c2SEv` toward the service, `s2CEv` toward the
-  browser). These payloads carry external SIP identities, call/message state,
+  in `SignallingEvent` envelopes on `/api/sip/ws` (`c2SEv` toward the service,
+  `s2CEv` toward the browser). These payloads carry external SIP identities, call/message state,
   SDP, and ICE, but never raw SIP requests. They do not invent a channel
+  subscription and never pass through `/api/ss/ws`, `WebSocketSSHandler`, Switch,
+  or the channel Provider.
   subscriber and do not use the chat DataChannel.
 - **Media** uses one dedicated Pion answerer per outbound call or winning
   inbound browser delivery. The RTP relay preserves encoded payloads and

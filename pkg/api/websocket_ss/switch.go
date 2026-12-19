@@ -2,6 +2,7 @@ package websocket_ss
 
 import (
 	"context"
+	"sync"
 
 	"personal-site/pkg/models/ss"
 )
@@ -12,15 +13,15 @@ import (
 // ChannelPort is the boundary for ordinary traffic; the switch has no HTTP,
 // authentication, subscriber-registration, or SIP behavior.
 //
-// Switch methods are synchronous and are not safe for concurrent use. A
-// transport adapter (WebSocketSSHandler here) serializes calls and performs
-// transport-specific cleanup for ports returned by Forward.
+// Switch methods are safe for concurrent Port input and Handler forwarding.
+// The adapter performs transport-specific cleanup for ports returned by Forward.
 type Switch struct {
 	// UnknownMessageFlood floods a complete but unlearned unicast destination
 	// to every attached Port. Incomplete destinations are always dropped.
 	UnknownMessageFlood bool
 
-	providerPort *ChannelPort
+	mu           sync.Mutex
+	providerPort ProviderPort
 	ports        map[Port]struct{}
 	table        *camTable
 }
@@ -28,7 +29,7 @@ type Switch struct {
 // NewSwitch constructs a switch whose ordinary ingress is delivered to and
 // whose egress is read from providerPort. providerPort must be non-nil when
 // Input or ProviderEvents is used.
-func NewSwitch(providerPort *ChannelPort) *Switch {
+func NewSwitch(providerPort ProviderPort) *Switch {
 	return &Switch{
 		providerPort: providerPort,
 		ports:        make(map[Port]struct{}),
@@ -41,15 +42,29 @@ func (s *Switch) ProviderEvents() <-chan *ss.SignallingEvent {
 	return s.providerPort.Receive()
 }
 
+func (s *Switch) ProviderEPAddr() ss.EPAddr { return s.providerPort.EPAddr() }
+
+// CloseProvider marks only the Provider attachment unavailable. The Switch and
+// all client Ports keep their own lifecycle.
+func (s *Switch) CloseProvider() { s.providerPort.Close() }
+
 // Attach adds p to the switching domain and eagerly learns addr. Attaching an
 // existing Port again only adds any newly supplied address.
 func (s *Switch) Attach(addr ss.EPAddr, p Port) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.ports[p] = struct{}{}
 	s.table.learn(camKeyOf(addr), p)
 }
 
 // Attached reports whether p is currently attached to the switch.
 func (s *Switch) Attached(p Port) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.attached(p)
+}
+
+func (s *Switch) attached(p Port) bool {
 	_, ok := s.ports[p]
 	return ok
 }
@@ -57,7 +72,13 @@ func (s *Switch) Attached(p Port) bool {
 // Detach removes p and every address learned on it. It reports whether p was
 // attached. Closing the transport remains the responsibility of its adapter.
 func (s *Switch) Detach(p Port) bool {
-	if !s.Attached(p) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.detach(p)
+}
+
+func (s *Switch) detach(p Port) bool {
+	if !s.attached(p) {
 		return false
 	}
 	delete(s.ports, p)
@@ -69,7 +90,9 @@ func (s *Switch) Detach(p Port) bool {
 // It is used when a transport consumes an event above the Provider boundary.
 // Learning from a detached Port is ignored.
 func (s *Switch) Learn(source Port, addr ss.EPAddr) bool {
-	if !s.Attached(source) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.attached(source) {
 		return false
 	}
 	s.table.learn(camKeyOf(addr), source)
@@ -93,6 +116,8 @@ func (s *Switch) Input(ctx context.Context, source Port, ev *ss.SignallingEvent)
 // can finish transport-specific cleanup. A failed known delivery never falls
 // back to flooding.
 func (s *Switch) Forward(ctx context.Context, ev *ss.SignallingEvent) []Port {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if ev.Broadcast != nil {
 		if ev.Broadcast.ARP != nil && ev.Broadcast.ARP.Operation == ss.ARPOperationRequest {
 			return s.send(ctx, s.ports, ev)
@@ -119,7 +144,7 @@ func (s *Switch) send(ctx context.Context, targets map[Port]struct{}, ev *ss.Sig
 		if p.Send(ctx, ev) {
 			continue
 		}
-		s.Detach(p)
+		s.detach(p)
 		removed = append(removed, p)
 	}
 	return removed

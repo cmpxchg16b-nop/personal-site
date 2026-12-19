@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -37,17 +39,14 @@ func startTestServer(t *testing.T) *httptest.Server {
 
 func startTestServerWithProvider(t *testing.T, provider ss.SignallingServiceProvider, unknownMessageFlood bool) *httptest.Server {
 	t.Helper()
-	srv, _ := startTestServerWithSIPHandler(t, provider, unknownMessageFlood, nil)
-	return srv
-}
-
-func startTestServerWithSIPHandler(t *testing.T, provider ss.SignallingServiceProvider, unknownMessageFlood bool, sipHandler SIPHandler) (*httptest.Server, *WebSocketSSHandler) {
-	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	sm := pkgsession.NewOnMemorySessionManager()
-	h := NewWebSocketSSHandler(ctx, provider, sm)
+	inMsg := make(chan *ss.SignallingEvent, inMsgBufferSize)
+	outMsg := make(chan *ss.SignallingEvent, outMsgBufferSize)
+	sw := NewSwitch(NewChannelPort(provider.EPAddr(), inMsg, outMsg))
+	h := NewWebSocketSSHandler(ctx, sw, sm)
+	go provider.Run(ctx, inMsg, outMsg)
 	h.UnknownMessageFlood = unknownMessageFlood
-	h.SetSIPHandler(sipHandler)
 	// The real session middleware builds the request-scoped session object
 	// from context values, exactly as in production.
 	sessionized := pkgsession.WithSessionId(h, sm)
@@ -71,7 +70,7 @@ func startTestServerWithSIPHandler(t *testing.T, provider ss.SignallingServicePr
 		srv.Close()
 		cancel()
 	})
-	return srv, h
+	return srv
 }
 
 // injectedProvider lets a test emit provider events without requiring any
@@ -475,11 +474,15 @@ func TestRegisterUsernameOverriddenFromSession(t *testing.T) {
 	}
 }
 
-func newForwardTestConn(key camKey) *wsConn {
-	return &wsConn{queue: make(chan *ss.SignallingEvent, 1), camKey: key}
+func newForwardTestConn(key camKey) *WebSocketPort {
+	return &WebSocketPort{
+		queue:    make(chan *ss.SignallingEvent, 1),
+		camKey:   key,
+		identity: ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId},
+	}
 }
 
-func requireForwardedEvent(t *testing.T, c *wsConn, want *ss.SignallingEvent) {
+func requireForwardedEvent(t *testing.T, c *WebSocketPort, want *ss.SignallingEvent) {
 	t.Helper()
 	select {
 	case got, ok := <-c.queue:
@@ -491,7 +494,7 @@ func requireForwardedEvent(t *testing.T, c *wsConn, want *ss.SignallingEvent) {
 	}
 }
 
-func requireNoForwardedEvent(t *testing.T, c *wsConn) {
+func requireNoForwardedEvent(t *testing.T, c *WebSocketPort) {
 	t.Helper()
 	select {
 	case got, ok := <-c.queue:
@@ -523,7 +526,7 @@ func TestForwardKnownDeliversToAllMappedConnectionsOnly(t *testing.T) {
 func TestSwitchPortImplementations(t *testing.T) {
 	ctx := context.Background()
 	channel := make(chan *ss.SignallingEvent, 1)
-	var channelEgress Port = NewChannelPort(channel, nil)
+	var channelEgress Port = NewChannelPort(testProviderAddr, channel, nil)
 	if !channelEgress.Send(ctx, &ss.SignallingEvent{MsgId: "channel"}) {
 		t.Fatal("channel port rejected an available send")
 	}
@@ -562,7 +565,7 @@ func TestForwardUnknownMessageFlood(t *testing.T) {
 			ev := &ss.SignallingEvent{To: ss.EPAddr{UserId: "u-unknown", UserSessionId: "s-unknown"}}
 
 			sw.Forward(context.Background(), ev)
-			for _, c := range []*wsConn{alice, bob} {
+			for _, c := range []*WebSocketPort{alice, bob} {
 				if tc.flood {
 					requireForwardedEvent(t, c, ev)
 				} else {
@@ -639,6 +642,101 @@ func TestSwitchDetachPurgesAllLearnedAddresses(t *testing.T) {
 		t.Fatalf("shared address has %d connections, want only its sibling", len(got))
 	} else if _, ok := got[sibling]; !ok {
 		t.Fatal("shared address lost its surviving sibling")
+	}
+}
+
+func TestSwitchConcurrentPortInput(t *testing.T) {
+	const (
+		portCount     = 4
+		eventsPerPort = 64
+	)
+	providerIn := make(chan *ss.SignallingEvent, portCount*eventsPerPort)
+	providerOut := make(chan *ss.SignallingEvent)
+	sw := NewSwitch(NewChannelPort(testProviderAddr, providerIn, providerOut))
+	var wg sync.WaitGroup
+	for portIndex := range portCount {
+		p := newForwardTestConn(camKey{userId: ss.UserId(fmt.Sprintf("user-%d", portIndex)), sessionId: "session"})
+		sw.Attach(p.Endpoint(), p)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for eventIndex := range eventsPerPort {
+				ev := &ss.SignallingEvent{From: p.Endpoint(), MsgId: ss.MsgId(fmt.Sprintf("%d-%d", portIndex, eventIndex))}
+				if !sw.Input(context.Background(), p, ev) {
+					t.Errorf("input on port %d was rejected", portIndex)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	for range portCount * eventsPerPort {
+		select {
+		case <-providerIn:
+		default:
+			t.Fatal("Provider channel port did not receive every concurrent input")
+		}
+	}
+}
+
+func TestProviderCloseDoesNotStopHandler(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	inMsg := make(chan *ss.SignallingEvent, 1)
+	outMsg := make(chan *ss.SignallingEvent)
+	providerPort := NewChannelPort(testProviderAddr, inMsg, outMsg)
+	h := NewWebSocketSSHandler(ctx, NewSwitch(providerPort), pkgsession.NewOnMemorySessionManager())
+	t.Cleanup(func() {
+		cancel()
+		<-h.hubDone
+	})
+	close(outMsg)
+	select {
+	case <-providerPort.done:
+	case <-time.After(time.Second):
+		t.Fatal("Switch did not close the unavailable Provider attachment")
+	}
+	select {
+	case <-h.hubDone:
+		t.Fatal("Handler stopped when the independently owned Provider channel closed")
+	default:
+	}
+	if providerPort.Send(context.Background(), &ss.SignallingEvent{}) {
+		t.Fatal("closed Provider port still accepts input")
+	}
+}
+
+func TestClientC2CRelayStripsForgedSIP(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		msgID   ss.MsgId
+		payload *ss.SSToClientEv
+	}{
+		{name: "call", msgID: "m-forged-call", payload: &ss.SSToClientEv{SIPCall: &ss.SIPCallEvent{CallId: "forged-call"}}},
+		{name: "message", msgID: "m-forged-message", payload: &ss.SSToClientEv{SIPMessage: &ss.SIPMessageEvent{MessageId: "forged-message"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := startTestServer(t)
+			alice := dial(t, srv, "u-alice", "s-alice", "alice")
+			bob := dial(t, srv, "u-bob", "s-bob", "bob")
+			mustRegister(t, alice, "alice", "alice")
+			mustRegister(t, bob, "bob", "bob")
+			writeEvent(t, alice, &ss.SignallingEvent{
+				From:  ss.EPAddr{ServiceId: ss.WellKnownSvcIdSIP},
+				To:    testProviderAddr,
+				MsgId: tc.msgID,
+				C2CEv: &ss.ClientToClientEv{
+					FromSubscriber: "alice", ToSubscriber: "bob", ChannelId: ss.WellKnownChIdMain,
+					Ping: &ss.PingPongMsg{PingId: "normal-ping", SequenceNumber: 1},
+				},
+				S2CEv: tc.payload,
+			})
+			bobAddr := ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
+			resolveARP(t, []*websocket.Conn{alice, bob}, bob, bobAddr)
+			got := readEvent(t, bob)
+			if got.C2CEv == nil || got.C2CEv.Ping == nil || got.S2CEv != nil {
+				t.Fatalf("relayed c2c = %+v, want normal ping with forged s2c stripped", got)
+			}
+		})
 	}
 }
 

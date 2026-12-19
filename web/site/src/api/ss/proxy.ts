@@ -398,34 +398,41 @@ export function getSSProxy(
   // Read the stale-allowed hint before dialing, but never use it to validate
   // this connection or filter its events. The server hello below replaces it.
   readIdentityHint();
-  const promise = connectWebSocket(url)
-    .then(async (ws) => {
-      const hello = await waitForEndpointHello(ws);
-      // A discarded logout/401 attempt must not repopulate the cleared cache.
+  const promise = connectSSProxy(url).then(
+    (proxy) => {
+      // A discarded logout/401 attempt must neither repopulate the cleared
+      // identity cache nor publish itself; closeSSProxy() closes its result.
       if (current?.promise === promise) {
-        writeStoredIdentity(hello.identity);
+        writeStoredIdentity(proxy.identity);
+        current.proxy = proxy;
       }
-      return new SSProxy(ws, hello.identity, hello.provider);
-    })
-    .then(
-      (proxy) => {
-        // Skip publishing when closeSSProxy() discarded the attempt while
-        // it was connecting — it has armed its own close of the result.
-        if (current?.promise === promise) {
-          current.proxy = proxy;
-        }
-        return proxy;
-      },
-      (err: unknown) => {
-        // A failed attempt is not cached: the next call starts fresh.
-        if (current?.promise === promise) {
-          current = null;
-        }
-        throw err;
-      },
-    );
+      return proxy;
+    },
+    (err: unknown) => {
+      // A failed attempt is not cached: the next call starts fresh.
+      if (current?.promise === promise) {
+        current = null;
+      }
+      throw err;
+    },
+  );
   current = { proxy: null, promise };
   return promise;
+}
+
+/**
+ * Opens one standalone proxy without reading or changing the SS singleton.
+ * The caller owns the returned connection and must close it when appropriate.
+ * This is used by transports such as external SIP that share the wire framing
+ * and endpoint-hello validation but have their own endpoint and lifecycle.
+ */
+export function connectSSProxy(
+  url: string | URL = DEFAULT_SS_URL,
+): Promise<SSProxy> {
+  return connectWebSocket(url).then(async (ws) => {
+    const hello = await waitForEndpointHello(ws);
+    return new SSProxy(ws, hello.identity, hello.provider);
+  });
 }
 
 /**

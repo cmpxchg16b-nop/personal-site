@@ -256,7 +256,7 @@ interface EPAddr {
 
 ## 它和 Subscriber 是怎么关联的？
 
-客户端注册 subscriber 时，SS 会根据 Handler 已认证的外层 `from` 保存注册绑定：
+客户端注册 subscriber 时，SS 会根据 `WebSocketPort` 用真实身份规范化后的外层 `from` 保存注册绑定：
 
 ```text
 (channelId, subscriberId) → registration EPAddr（用于注册规则）
@@ -509,10 +509,13 @@ A
 │ 1. 外层 to = SS
 │    内层 toSubscriber = B
 ▼
-WebSocketSSHandler
+WebSocketPort（Handler 创建时注入 A 的真实身份）
 │
 │ 2. 根据 A 的登录 session，覆盖外层 from
 │    from = A 的 EPAddr
+▼
+Switch（通过该连接独立的 Port 接收，再经 ChannelPort 交给 Provider）
+│
 ▼
 SimpleOnMemorySSProvider
 │
@@ -521,7 +524,7 @@ SimpleOnMemorySSProvider
 │ 5. 查 ARP 缓存；未命中则发 broadcast.arp，由 B 应答 EPAddr
 │ 6. 学习映射，把外层 ev.To 改成 B 的 EPAddr
 ▼
-WebSocketSSHandler
+Switch
 │
 │ 7. Switch 根据 B 的 EPAddr 查 CAM，找到 B 当前的 WebSocket 连接
 │ 8. 将消息写入该连接
@@ -547,7 +550,7 @@ A 知道：
               ▼
        B 的 EPAddr
               │
-              │ WebSocket handler 查询连接表
+              │ Switch 查询 CAM
               ▼
        B 的 WebSocket 连接
 ```

@@ -96,7 +96,8 @@ export default function TryWebRTCAgain() {
       </P>
       <P>
         嗯，那既然有了「路由器」，「交换机」又是什么呢？刚才我们说了其实并不是严格地按照MVC的模式分工，也就是说
-        Handler 只负责 WebSocket 接入、身份规范化和改包，再把 WS Port 接到 Switch。
+        Handler 只负责 WebSocket 接入和解析真实身份，然后用 raw conn 与身份创建
+        WebSocketPort。Port 负责 MITM 式身份规范化和改包，再接入 Switch。
         SS 服务类作为三层路由器，通过 ARP 把 (channelId, subscriberId) 解析为 EPAddr，
         改写外层目的地址后经 ChannelPort 交给 Switch。Switch 查 CAM，
         把 EPAddr 映射到一层 Port，再把报文送到正确的 WebSocket 连接。

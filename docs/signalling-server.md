@@ -20,18 +20,20 @@ exists, and all state lives in process memory.
 | Echo bot         | `pkg/rtc/echobot`                  | The reference data-channel stack of an echo-purpose bot on `HeadlessRTCClient`: serves the well-known `dcmsg`/`dcbin` labels (see below).                                                                 |
 | Bot DC layer     | `pkg/rtc/msg_handler`              | The data-channel layer of a bot: `Server` serves `dcmsg`/`dcbin` (echo rule, transfer reassembly and acks, the call log's status amends) and distills frames into bot messages for a `BotMessageHandler`. |
 | Music bot        | `pkg/rtc/musicbot`                 | A music-purpose `BotMessageHandler`: chat CLI (`/help`, `/list-songs`, `/play`), voice calls answered with a song of the injected songbook (PCMU or opus, see `pkg/models/audiosource`), video declined.  |
-| Transport        | `pkg/api/websocket_ss`             | `WebSocketSSHandler`, an `http.Handler` bridging WebSocket connections to a provider.                                                                                                                     |
-| Switch           | `pkg/api/websocket_ss` (`switch.go`, `port.go`) | Independent generic `Port` attachments, CAM learning, unicast and ARP flooding; WS and Provider Go-channel ports share the public interface. |
+| Transport        | `pkg/api/websocket_ss`             | `WebSocketSSHandler` upgrades requests and resolves identity; `WebSocketPort` wraps raw WS connections and performs normalized read/write.                                                              |
+| SIP proxy        | `pkg/api/websocket_sip`            | Independent `SIPProxyHandler` at `/api/sip/ws`; owns user-SIP delivery IDs and the `sipregistration.Bridge`, with no Switch/Provider path.                                                        |
+| Switch           | `pkg/api/websocket_ss` (`switch.go`, `port.go`, `websocket_port.go`) | Independent generic `Port` attachments, CAM learning, unicast and ARP flooding; WS and Provider Go-channel ports share the public interface. |
 | Wiring           | `cmd/server/main.go`               | Mounts the handler at `/api/ss/ws`, backed by the in-memory provider; when the configuration document carries an `<echoBot/>` or `<musicBot/>` element, also hosts the bots as clients of the endpoint.   |
 | E2E tests        | `e2e/websocket_ss_test.go`         | Drives the real server binary over WebSocket with deliberately independent wire views.                                                                                                                    |
 
 ```mermaid
 graph TD
-    A[browser client A] <-->|WebSocket| H["WebSocketSSHandler: HTTP/auth/SIP + WS ports"]
-    B[browser client B] <-->|WebSocket| H
-    C["echo bot (cmd/server, pkg/rtc/echobot)"] <-->|WebSocket| H
-    D["music bot (cmd/server, pkg/rtc/musicbot)"] <-->|WebSocket| H
-    H <-->|WS Port + normalized input| S["Switch: generic Ports + CAM"]
+    A[browser client A] <-->|raw WebSocket| W["WebSocketPort: one independent Port per connection"]
+    B[browser client B] <-->|raw WebSocket| W
+    C["echo bot (cmd/server, pkg/rtc/echobot)"] <-->|raw WebSocket| W
+    D["music bot (cmd/server, pkg/rtc/musicbot)"] <-->|raw WebSocket| W
+    H["WebSocketSSHandler: upgrade/auth + opaque Port factory"] -.->|construct + inject identity| W
+    W <-->|independent Ports + normalized input| S["Switch: generic Ports + CAM"]
     S -->|ChannelPort inMsg| P["SimpleOnMemorySSProvider: single Run goroutine owns all state"]
     P -->|ChannelPort outMsg| S
 ```
@@ -126,11 +128,13 @@ Provider instance may be constructed with a different `EPAddr`.
   first.** Answered with a `pong` that keeps the ping id and carries
   `ackSequenceNumber = sequenceNumber + 1`; the pong's own sequence number
   is 0 (the SS keeps no per-session sequence space).
+- **`sipCall` / `sipMessage`** — shared wire payload types used only by the
+  separate `/api/sip/ws`; they are not SS Provider requests.
 
 ### SS → client (`s2CEv`)
 
 Carries `endpoint`, `err`, `registerResult`, `profile`, `channelProfile`, `pong`,
-`channelMbsListResult`, or `channelListResult`. **Every upgraded WebSocket
+`channelMbsListResult`, or `channelListResult`. **Every upgraded SS WebSocket
 starts with a connection-local endpoint hello**: its `from` is the SS service,
 `to` and `s2CEv.endpoint` are the same complete
 `{userId,userSessionId}` authenticated for this exact connection, and its
@@ -152,6 +156,19 @@ Every ordinary reply comes `from` the Provider's own configured `EPAddr`, is add
 | 3    | `ChannelNotFound`          | channel not found (only the main channel is implemented) |
 | 4    | `UsernameTaken`            | username already taken in the channel                    |
 | 5    | `NoSubscriberIdAvailable`  | no subscriber id free in the 1000-1999 auto-assign range |
+
+### Separate user-SIP endpoint
+
+The external **user-level SIP service** uses `SIPProxyHandler` at `/api/sip/ws`.
+It does not pass through `WebSocketSSHandler`, Switch, channel membership, or
+`SimpleOnMemorySSProvider`. The browser sends structured `sipCall`/`sipMessage`,
+not raw SIP. `cmd/server` injects the service into the proxy; its return path
+uses `FanoutSIP` for all of a user's SIP sockets or `SendSIP` for one exact
+`deliveryID`. That ID belongs only to `SIPProxyHandler`, not to `WebSocketPort`.
+
+This is separate from `pkg/rtc/sipbot`, which is an ordinary channel client whose
+call dialog travels in `c2CEv.call` through Provider relay. See
+[User-level SIP subsystem](user-sip-subsystem.md) for the external service.
 
 ### Client ↔ client relay (`c2CEv`)
 
@@ -628,9 +645,11 @@ reconnect; changing the XML requires a process restart.
 - The provider is the server-side component that routes subscriber addresses;
   it resolves `(channel, subscriberId)` → `EPAddr` through ARP while retaining
   all existing registration and membership rules.
-- The WebSocket handler **never learns subscriber ids**. It authenticates and
-  normalizes input, including ARP reply `epAddr`, then attaches a WS `Port` to
-  the Switch. The Switch eagerly learns the authenticated
+- The WebSocket handler **never learns subscriber ids**. It resolves session
+  identity and injects it into an opaque `WebSocketPort`; each raw connection
+  has its own Port directly attached to Switch, rather than one aggregated
+  Handler-to-Switch data line. The port normalizes input, including ARP reply
+  `epAddr`, before the Switch sees it. The Switch eagerly learns the authenticated
   `(userId,userSessionId)` pair before the connection's hello is written and
   retains source learning from subsequent inbound `from` fields.
 - Provider ARP requests are flooded to every connection. The handler never
@@ -693,29 +712,40 @@ using it (evicting that single entry if it has expired).
 
 ## Concurrency model
 
-Both stateful components follow the CSP pattern — no mutexes on any data
-path:
+Provider and Handler use serialized goroutines; Switch protects its small
+Port/CAM critical sections for direct concurrent Port input:
 
 - **Provider** (`SimpleOnMemorySSProvider`): the single `Run` goroutine
   owns all state (channels → subscribers and pending ARP) on its own stack and
   is fed by `inMsg` plus the ARP retry ticker; replies and relays go to `outMsg`,
   which `Run` closes on return. `Shutdown` is idempotent (`sync.Once`) and takes
   priority over buffered input. Buffered channels provide natural backpressure.
-- **Switch** (`Switch`): the Handler serializes calls to its synchronous Port
-  and CAM operations. The Switch owns generic attachments, unicast/flood and
-  slow-port removal; it has no HTTP, authentication, SIP or registration logic.
+- **Switch** (`Switch`): concurrent Port input and Handler forwarding are
+  synchronized internally. The Switch owns generic attachments, unicast/flood
+  and slow-port removal; it has no HTTP, authentication, SIP or registration logic.
+  Its `ProviderPort` is independently owned: currently a local `ChannelPort`,
+  later a loopback-WS adapter can attach a Provider in another process.
 - **Handler** (`WebSocketSSHandler`): one protocol-coordination goroutine owns
-  WS lifecycle and SIP delivery and serializes Switch access; each connection has a read pump
-  (parse JSON, populate `from`, forward to the hub's ingress channel) and
-  a write pump (drain a per-connection queue, write deadline configurable
-  via `WriteTimeout`, default 10s). Connection registration is acknowledged
+  WS lifecycle. `WebSocketPort.RunInput` sends input directly to Switch and uses
+  the Handler only for lifecycle. The port itself owns raw WS
+  parsing, MITM normalization, its outbound queue and write pump (write deadline
+  configurable via `WriteTimeout`, default 10s). Connection registration is acknowledged
   by the hub before the pumps start, which orders eager CAM learning before
   the already-queued endpoint hello. A full queue makes a slow consumer get dropped rather than
-  stall the hub. The hub exits on context cancellation or provider
-  shutdown, closing every queue, which cascades to connection closure.
+  stall the hub. The hub exits on its own context cancellation, closing every
+  client queue, which cascades to connection closure.
   WS connections and the Provider's bidirectional Go channel both implement the
   independent public `Port` interface; `inMsg`/`outMsg` are the two directions
   of that `ChannelPort`.
+
+`cmd/server` constructs and runs the Provider separately from the Handler.
+Provider shutdown closes only its ProviderPort and does not stop the Handler;
+Handler shutdown does not stop the Provider. The future remote-Provider adapter
+therefore needs no Handler lifecycle change.
+
+`SIPProxyHandler` has a separate connection map and mutex, and implements
+`sipregistration.Bridge`. Its `/api/sip/ws` lifecycle and delivery IDs never
+appear in Switch or `/api/ss/ws`.
 
 One integration detail: `pkg/log`'s logging `responseWriter` implements
 `Hijack` explicitly, because `gorilla/websocket`'s upgrader type-asserts
@@ -734,12 +764,12 @@ one never reaches the handler (the auth middleware answers `401`), and a
 session carrying no identity (an empty subject or session id) is
 rejected with `400` before the upgrade.
 
-The session is trusted, the wire is not: the handler **overrides** the
-`from` EPAddr of every inbound message with the connection's session
-identity — a client-supplied `from` is untrusted input and is discarded
-— and applies the same discipline to the register event's `username`,
-overridden with the session's username (the JWT's username claim), so a
-client never picks its own display name. Machine clients that cannot log
+The session is trusted, the wire is not: the handler injects the connection's
+session identity into `WebSocketPort`, whose `Normalize` method **overrides** the
+`from` EPAddr and ARP reply `epAddr` of every inbound message. A client-supplied
+address is untrusted input and is discarded. The same discipline applies to the
+register event's `username`, overridden with the session's username (the JWT's
+username claim), so a client never picks its own display name. Machine clients that cannot log
 in interactively (the built-in bots) carry a static session token issued
 by the server binary's `sign` subcommand; to the endpoint they are
 ordinary authenticated sessions.

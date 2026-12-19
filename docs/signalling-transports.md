@@ -10,6 +10,7 @@ signalling; business payloads and their direct flow control are not.
 | Exchange                               | Path                                                   | Current use                                                                                                             |
 | -------------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
 | Browser ↔ signalling server            | WebSocket `/api/ss/ws`, JSON `SignallingEvent`         | Registration, roaming, member/channel discovery, keepalive, SS ping/pong                                                |
+| Browser ↔ user SIP service             | Dedicated `/api/sip/ws`, `SIPProxyHandler`              | External user-level SIP service; separate socket/path, no SS Handler, Switch or Provider involvement                           |
 | Provider ↔ terminals                   | `broadcast.arp` on the same WS path                    | Layer-3 `(channelId,subscriberId)` → layer-2 `EPAddr`; the Switch floods requests and never answers                      |
 | Browser ↔ browser                      | The same SS WebSocket relay, `c2CEv`                   | SDP offer/answer, Trickle ICE, ICE-restart request, SIP-subset call dialog, call-status amendments                      |
 | Browser ↔ echo/music/SIP bot           | Exactly the same WS c2c relay                          | The bot is an ordinary authenticated `HeadlessRTCClient`, not an in-process signalling shortcut                         |
@@ -105,7 +106,9 @@ must be deployed together. Chat/file compatibility is unaffected.
 ## Implementation references
 
 - Wire types: `web/site/src/api/ss/types.ts`, `pkg/models/ss/ss.go`
-- WS endpoint/identity/SIP adaptation: `pkg/api/websocket_ss/websocket_ss.go`
+- WS endpoint/SIP adaptation: `pkg/api/websocket_ss/websocket_ss.go`
+- Raw WS Port and identity normalization: `pkg/api/websocket_ss/websocket_port.go`
+- Dedicated user-SIP proxy: `pkg/api/websocket_sip/sip_proxy.go` at `/api/sip/ws`
 - Switch and Port/CAM relay: `pkg/api/websocket_ss/switch.go`, `pkg/api/websocket_ss/port.go`, `pkg/models/ss/ss.go`
 - Browser demux/output: `web/site/src/api/ss/peersessions.tsx`
 - Browser call store/dialog: `web/site/src/api/ss/datachannel.tsx`,

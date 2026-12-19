@@ -18,7 +18,7 @@ vi.mock("react", () => ({
     (mocks.runtime.current as HookRuntime).state(initial),
 }));
 
-vi.mock("./react", () => ({ useSSProxy: () => mocks.proxy }));
+vi.mock("./sipProxy", () => ({ useSIPProxy: () => mocks.proxy }));
 import type { AudioGraph } from "@/api/audio/audiograph";
 import type { CameraController } from "@/api/media/camera";
 import {

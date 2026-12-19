@@ -24,6 +24,7 @@ import (
 	pkgapilogout "personal-site/pkg/api/logout"
 	pkgapiprofile "personal-site/pkg/api/profile"
 	pkgapisipcredentials "personal-site/pkg/api/sipcredentials"
+	pkgapiwebsocketsip "personal-site/pkg/api/websocket_sip"
 	pkgapiwebsocketss "personal-site/pkg/api/websocket_ss"
 	pkgauth "personal-site/pkg/auth"
 	pkgcookie "personal-site/pkg/cookie"
@@ -198,8 +199,13 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 	// configuration's allowed origins alongside same-origin requests: in
 	// development the browser's origin is the frontend dev server proxying
 	// /api/* here, which the default origin check would reject.
-	ssHandler := pkgapiwebsocketss.NewWebSocketSSHandler(
-		context.Background(), pkgmodelsss.NewSimpleOnMemorySSProviderWithAging(pkgmodelsss.EPAddr{}, cmd.SSAging), sm)
+	ssProvider := pkgmodelsss.NewSimpleOnMemorySSProviderWithAging(pkgmodelsss.EPAddr{}, cmd.SSAging)
+	ssIn := make(chan *pkgmodelsss.SignallingEvent, 64)
+	ssOut := make(chan *pkgmodelsss.SignallingEvent, 64)
+	ssSwitch := pkgapiwebsocketss.NewSwitch(pkgapiwebsocketss.NewChannelPort(ssProvider.EPAddr(), ssIn, ssOut))
+	ssHandler := pkgapiwebsocketss.NewWebSocketSSHandler(context.Background(), ssSwitch, sm)
+	go ssProvider.Run(context.Background(), ssIn, ssOut)
+	defer ssProvider.Shutdown()
 	ssHandler.Upgrader.CheckOrigin = pkgapiwebsocketss.CheckOriginAllowing(allowedOrigins)
 	if serverCfg != nil {
 		ssHandler.UnknownMessageFlood = serverCfg.UnknownMessageFlood
@@ -223,12 +229,15 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 	}
 
 	// Both halves are constructed before the HTTP server accepts requests. The
-	// service owns user SIP calls/messages; the hub only provides bounded event
-	// delivery and never waits for SIP network operations on its own goroutine.
+	// service owns user SIP calls/messages; the independent SIP proxy only provides
+	// bounded event delivery on /api/sip/ws and never waits for SIP network I/O.
 	// Every browser-facing answerer has an empty ICE server list.
 	sipService := sipregistration.NewService(sipRegistrations, logger, sipregistration.WithUDPMux(sipUDPMux))
-	sipService.SetBridge(ssHandler)
-	ssHandler.SetSIPHandler(sipService)
+	sipProxy := pkgapiwebsocketsip.NewSIPProxyHandler(context.Background(), sm)
+	sipProxy.Upgrader.CheckOrigin = pkgapiwebsocketss.CheckOriginAllowing(allowedOrigins)
+	sipService.SetBridge(sipProxy)
+	sipProxy.SetSIPHandler(sipService)
+	muxHandlerDyn.Handle(pkgapiwebsocketsip.Path, sipProxy)
 
 	// The home page's live stream endpoint serves the <homeLiveWHEPURL/>
 	// element of the configuration document: the Live section reads its

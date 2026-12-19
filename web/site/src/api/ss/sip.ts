@@ -5,8 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { AudioGraph } from "@/api/audio/audiograph";
 import type { CameraController } from "@/api/media/camera";
 import { dialerForSender, type DialerHandle } from "../dtmf";
-import { useSSProxy } from "./react";
-import type { SSProxy } from "./proxy";
+import { useSIPProxy, type SIPProxy } from "./sipProxy";
 import {
   WELLKNOWN_SVC_ID_SIP,
   type SIPCallAction,
@@ -271,7 +270,7 @@ function failureAbortAction(call: ExternalSIPCall): SIPCallAction {
 /**
  * Browser adapter for the external SIP service. It emits only c2s SIP-service
  * events; SIP itself remains entirely on the server. One instance belongs to
- * one SSProxy incarnation and owns all of its peer connections and media.
+ * one SIPProxy incarnation and owns all of its peer connections and media.
  */
 export class ExternalSIPClient {
   private readonly transport: ExternalSIPTransport;
@@ -1010,15 +1009,15 @@ export interface UseExternalSIPResult extends ExternalSIPSnapshot {
   sendMessage: (input: ExternalSIPMessageInput) => Promise<string | null>;
 }
 
-/** React binding: one client per proxy incarnation, torn down on unmount. */
+/** React binding: one client per SIP proxy incarnation, torn down on unmount. */
 export function useExternalSIP(
   audio: AudioGraph | null = null,
   camera: CameraController | null = null,
 ): UseExternalSIPResult {
-  const proxy: SSProxy | null = useSSProxy();
+  const proxy: SIPProxy | null = useSIPProxy();
   const clientRef = useRef<ExternalSIPClient | null>(null);
   const [snapshotState, setSnapshotState] = useState<{
-    proxy: SSProxy | null;
+    proxy: SIPProxy | null;
     value: ExternalSIPSnapshot;
   }>({ proxy: null, value: EMPTY_EXTERNAL_SIP_SNAPSHOT });
 

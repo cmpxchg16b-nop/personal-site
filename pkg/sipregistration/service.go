@@ -368,7 +368,7 @@ func (s *Service) SetBridge(bridge Bridge) {
 	}
 }
 
-// HandleSIP implements websocket_ss.SIPHandler without waiting on the service
+// HandleSIP implements websocket_sip.SIPHandler without waiting on the service
 // queue or performing any network operation on the hub goroutine.
 func (s *Service) HandleSIP(userID ss.UserId, deliveryID string, call *ss.SIPCallEvent, message *ss.SIPMessageEvent) {
 	if (call == nil) == (message == nil) {
@@ -384,7 +384,7 @@ func (s *Service) HandleSIP(userID ss.UserId, deliveryID string, call *ss.SIPCal
 	s.enqueue(work)
 }
 
-// SIPDisconnected implements websocket_ss.SIPHandler. Delivery ownership is
+// SIPDisconnected implements websocket_sip.SIPHandler. Delivery ownership is
 // resolved asynchronously against the current call generation.
 func (s *Service) SIPDisconnected(deliveryID string) {
 	s.enqueue(serviceWork{kind: serviceWorkDisconnect, deliveryID: deliveryID})
