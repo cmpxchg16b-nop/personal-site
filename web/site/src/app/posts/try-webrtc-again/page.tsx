@@ -104,8 +104,8 @@ export default function TryWebRTCAgain() {
         连接。所以，这里，实际上 handler 就是那台「交换机」。
       </P>
       <P>
-        subscriber id 类比为 ip 地址，channel id 类比为 vlan，然后 endpoint
-        address 类比为 mac 地址，SS 服务类类比为路由器，handler 类比为交换机。
+        channel id 是信令系统内层地址的 prefix，与 subscriber id 组合成完整的内层地址；
+        endpoint address 则是外层信封地址。
       </P>
       <P>
         在前端，使用了单例模式，就是整个 app 只有一个 instance/object 实际复制到

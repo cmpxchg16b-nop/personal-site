@@ -173,11 +173,10 @@ The SDP and ICE structures use `github.com/pion/webrtc/v4` types, which
 marshal to the corresponding browser JSON shapes. The call structures mirror
 `ClientToClientCallEv` in `pkg/models/ss/ss.go` and `types.ts`.
 
-Think of a subscriber id as an IP address and the channel as the VLAN it
-lives in: a subscriber id alone does not determine an endpoint, only
-`(channelId, subscriberId)` does. There is deliberately a single channel
-id — no from/to pair — because caller and callee are expected to be
-registered in the same channel.
+`channelId` is the prefix of both inner signalling addresses: a subscriber id
+alone does not determine an endpoint, only `(channelId, subscriberId)` does.
+There is deliberately a single channel id — no from/to pair — because caller
+and callee are expected to be registered in the same channel.
 
 The sender addresses the event **to the SS**; the SS translates
 `(channel, subscriber)` addressing into an `EPAddr` — learned from each

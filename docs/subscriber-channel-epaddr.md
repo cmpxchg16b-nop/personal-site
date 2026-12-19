@@ -9,7 +9,7 @@ I can respond now. Should source refs clickable with line numbers? Project paths
 
 Structure:
 "一句话：channel 是信令层的成员命名空间/发现范围；subscriber 是某客户端在某个 channel 中的一次注册身份。二者属于 SS 信令层，不是 WebRTC 标准里的发布/订阅或 RTCDataChannel。"
-Analogy: channel room/VLAN, subscriber seat/room-local number. Full address (channelId, subscriberId).
+Address structure: channelId is the inner signalling address prefix; subscriberId identifies a member under that prefix. Full address (channelId, subscriberId).
 Detailed:
 1 subscriber:
 
@@ -42,10 +42,10 @@ Detailed:
 > **Channel 是信令系统里的“成员空间”；Subscriber 是某个客户端在这个空间里的注册身份。**  
 > 它们首先属于这个项目的 **Signalling Server（SS，信令服务器）**，不是 WebRTC 本身的标准概念。
 
-可以把它类比成：
+地址结构是：
 
-- **Channel**：房间或 VLAN
-- **Subscriber**：房间里的一个成员及其房间内部编号
+- **ChannelId**：信令系统内层地址的 prefix
+- **SubscriberId**：该 prefix 下的成员标识
 - 完整地址不是单独的 `subscriberId`，而是 **`(channelId, subscriberId)`**
 
 ## 1. Subscriber 是什么？
@@ -169,7 +169,7 @@ type channelState struct {
 对应的 WebSocket 连接
 ```
 
-所以 subscriber ID 只需要在 channel 内唯一。不同 channel 中即使出现相同的 subscriber ID，也代表不同成员。代码中的类比就是“subscriber ID 像 IP 地址，channel 像它所在的 VLAN”，见 `docs/signalling-server.md:160` 和 `pkg/models/ss/ss.go:766`。
+所以 subscriber ID 只需要在 channel 内唯一。`channelId` 在这里只是信令系统内层地址的 prefix：不同 prefix 下，即使 subscriber ID 相同，组成的完整地址也不同。
 
 目前服务器是原型实现，**只有固定的 `main` channel**，状态也只保存在内存里，见 `pkg/models/ss/ss.go:470`。
 

@@ -306,11 +306,10 @@ export interface ClientToClientEv {
   toSubscriber: SubscriberId;
 
   /**
-   * The channel scoping the two subscriber ids — think of a subscriber id as
-   * an IP address and the channel as the VLAN it lives in: a subscriber id
-   * alone does not determine an endpoint, only (channelId, subscriberId)
-   * does. There is deliberately a single channel id, no from/to pair: caller
-   * and callee are expected to be registered in the same channel.
+   * The prefix of both inner signalling addresses. A subscriber id alone
+   * does not determine an endpoint, only (channelId, subscriberId) does.
+   * There is deliberately a single channel id, no from/to pair: caller and
+   * callee are expected to be registered in the same channel.
    */
   channelId: ChannelId;
 

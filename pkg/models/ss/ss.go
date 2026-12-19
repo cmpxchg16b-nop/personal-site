@@ -406,8 +406,7 @@ type ClientToClientEv struct {
 	FromSubscriber SubscriberId `json:"fromSubscriber"`
 	ToSubscriber   SubscriberId `json:"toSubscriber"`
 
-	// ChannelId scopes the two subscriber ids — think of a subscriber id
-	// as an IP address and the channel as the VLAN it lives in: a
+	// ChannelId is the prefix of both inner signalling addresses. A
 	// subscriber id alone does not determine an endpoint, only
 	// (ChannelId, SubscriberId) does. There is deliberately a single
 	// channel id, no from/to pair: caller and callee are expected to be
