@@ -1,13 +1,14 @@
-# The multi-stage Dockerfile needs the Go source and the pre-built web export
-# (web/site/out) for //go:embed. Exclude everything else to shrink context.
+# The multi-stage Dockerfile needs the Go source and the web source (it builds
+# the Next.js export itself). Exclude everything else, including local build
+# outputs, to shrink the context and avoid stale artifacts.
 .git
 .ai
 .github
 **/node_modules
 web/site/.next
-web/site/src
-web/site/public
+web/site/out
 web/site/tsconfig.tsbuildinfo
+web/site/next-env.d.ts
 bin/
 **/.DS_Store
 .env

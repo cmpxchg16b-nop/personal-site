@@ -13,13 +13,13 @@
 #     sysroot (unpacking runs no target code or maintainer scripts).
 # pkg-config is pointed at that sysroot through /opt/cross.env.
 #
+# The Next.js static export is also built here, in a Node stage pinned to
+# $BUILDPLATFORM. Its output is copied into the Go builder for //go:embed, so
+# the build context does not need a prebuilt web/site/out.
+#
 # Every command stage uses $BUILDPLATFORM; only the final scratch stage stays on
 # the target platform. The resulting Go binary is fully static, so the runtime
 # remains scratch.
-#
-# The web assets (web/site/out) must exist in the build context; they are
-# embedded into the binary at compile time via //go:embed all:web/site/out.
-# Build them first (cd web/site && npm ci && npm run build) or let CI do it.
 #
 # Build a multi-arch image:
 #   docker buildx build --platform linux/amd64,linux/arm64 -t personal-site .
@@ -37,6 +37,26 @@ COPY go.mod go.sum ./
 COPY third_party/diago/go.mod third_party/diago/go.mod
 COPY third_party/webrtc/go.mod third_party/webrtc/go.mod
 RUN go mod download
+
+# --- Web static export (native) ----------------------------------------------
+FROM --platform=$BUILDPLATFORM node:22-bookworm AS web-deps
+
+WORKDIR /web
+ENV NEXT_TELEMETRY_DISABLED=1
+
+COPY web/site/package.json web/site/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+FROM --platform=$BUILDPLATFORM web-deps AS web-build
+
+# Local node_modules, .next, out, and tsbuildinfo are excluded by .dockerignore.
+COPY web/site/ ./
+RUN npm run build \
+    && test -f out/index.html
+
+FROM scratch AS web-export
+
+COPY --from=web-build /web/out /out
 
 # --- Target C toolchain and libraries (native) -------------------------------
 FROM --platform=$BUILDPLATFORM golang:1.25 AS ctoolchain
@@ -97,8 +117,11 @@ WORKDIR /src
 # Reuse the module cache downloaded natively by the modules stage.
 COPY --from=modules /go/pkg/mod /go/pkg/mod
 
-# Rest of the source, including web/site/out for the embed.
+# Rest of the source (the web export is added from the web-build stage below).
 COPY . .
+
+# The export is produced by the web-build stage, not taken from the context.
+COPY --from=web-export /out web/site/out
 
 # Declared here (after the module and toolchain layers) so those layers stay
 # cached across target architectures.

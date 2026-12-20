@@ -326,10 +326,12 @@ go run ./cmd/server serve --config-xml=serverConfig.xml   # in another terminal
 ## Container image
 
 ```sh
-cd web/site && npm ci && npm run build && cd ../..
 docker build -t personal-site .
 docker run --rm -p 8080:8080 personal-site
 ```
+
+The Dockerfile builds the Next.js static export in its own stage, so
+`web/site/out` does not need to exist beforehand.
 
 The image defines a `HEALTHCHECK` probing `GET /api/healthz`. Because the
 runtime stage is `FROM scratch` (no shell, no curl), the probe is the server

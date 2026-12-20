@@ -3,9 +3,9 @@ name: build
 # Builds the single-binary personal-site (linux/amd64 + linux/arm64) and a
 # single multi-arch OCI image whenever code lands on main.
 #
-# The web assets (Next.js static export) are embedded into the Go binary at
-# compile time via //go:embed, so they are built once and shared with every
-# downstream job rather than rebuilding Next.js repeatedly.
+# The Next.js static export is built by the Dockerfile's web-export stage. The
+# build-web job runs that stage once for the non-container test and binary
+# jobs; the image job builds the export inside its own Docker build.
 
 on:
   push:
@@ -23,31 +23,30 @@ concurrency:
 
 env:
   GO_VERSION: "1.24"
-  NODE_VERSION: "22"
 
 jobs:
-  # Build the Next.js static export (web/site/out) once. This directory is
-  # gitignored and therefore absent from a fresh checkout, but the Go binary's
-  # //go:embed directive requires it to exist at compile time.
+  # The Dockerfile owns the Next.js build. Run its web-export target once and
+  # share the out/ tree with the test and binary jobs, which do not build an
+  # image and therefore cannot get the export from the Docker build itself.
   build-web:
     name: Build web assets
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: web/site/package-lock.json
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
       - name: Build Next.js static export
-        working-directory: web/site
         run: |
-          npm ci
-          npm run build
+          docker buildx build \
+            --target web-export \
+            --output type=local,dest=web/site \
+            --cache-from type=gha,scope=web \
+            --cache-to type=gha,mode=max,scope=web \
+            .
           # Fail early if the export didn't land where //go:embed expects it.
-          test -f out/index.html
+          test -f web/site/out/index.html
 
       - name: Upload web export
         uses: actions/upload-artifact@v4
@@ -173,22 +172,16 @@ jobs:
           path: bin/personal-site
 
   # Build a single multi-arch OCI image (linux/amd64 + linux/arm64) and push it
-  # to GHCR under one tag. The Dockerfile uses $BUILDPLATFORM + Go cross-
-  # compilation, so no QEMU is needed and both arches build natively.
+  # to GHCR under one tag. The Dockerfile builds the web export and cross-
+  # compiles with $BUILDPLATFORM, so no QEMU is needed and both arches build
+  # natively.
   build-image:
     name: Multi-arch OCI image
-    needs: build-web
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-
-      - name: Download web export
-        uses: actions/download-artifact@v4
-        with:
-          name: web-out
-          path: web/site/out
 
       - name: Login to GHCR
         uses: docker/login-action@v3
