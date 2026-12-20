@@ -1,9 +1,21 @@
 # Multi-stage build for the personal-site server.
 #
-# The builder runs on each target platform so cgo can compile and statically
-# link libopus for the music bot's linear PCM path. Buildx uses the host's
-# registered emulation when a target differs from the build host. The resulting
-# Go binary is fully static, so the runtime remains scratch.
+# Every stage that runs a command is pinned to $BUILDPLATFORM, so apt, the Go
+# toolchain, go mod download, the C compiler, and the linker all run natively on
+# the build host for every target architecture. No target-architecture binary is
+# executed during the build and no QEMU/binfmt emulation is required.
+#
+# The cgo opus encoder (the music bot's linear PCM path) is cross-compiled:
+#   - when TARGETARCH differs from the build host, Debian's cross gcc and cross
+#     libc are installed; otherwise the native gcc is used;
+#   - the target-architecture libopus-dev/libopusfile-dev/libogg-dev packages
+#     are downloaded with the native apt and unpacked with dpkg-deb -x into a
+#     sysroot (unpacking runs no target code or maintainer scripts).
+# pkg-config is pointed at that sysroot through /opt/cross.env.
+#
+# Every command stage uses $BUILDPLATFORM; only the final scratch stage stays on
+# the target platform. The resulting Go binary is fully static, so the runtime
+# remains scratch.
 #
 # The web assets (web/site/out) must exist in the build context; they are
 # embedded into the binary at compile time via //go:embed all:web/site/out.
@@ -12,12 +24,8 @@
 # Build a multi-arch image:
 #   docker buildx build --platform linux/amd64,linux/arm64 -t personal-site .
 
-# --- Builder -----------------------------------------------------------------
-FROM golang:1.25 AS builder
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libopus-dev libopusfile-dev pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+# --- Go modules (native) -----------------------------------------------------
+FROM --platform=$BUILDPLATFORM golang:1.25 AS modules
 
 WORKDIR /src
 
@@ -30,17 +38,78 @@ COPY third_party/diago/go.mod third_party/diago/go.mod
 COPY third_party/webrtc/go.mod third_party/webrtc/go.mod
 RUN go mod download
 
+# --- Target C toolchain and libraries (native) -------------------------------
+FROM --platform=$BUILDPLATFORM golang:1.25 AS ctoolchain
+
+ARG TARGETARCH
+
+RUN set -eux; \
+    native_arch="$(dpkg --print-architecture)"; \
+    case "$TARGETARCH" in \
+      amd64) \
+        triplet=x86_64-linux-gnu; \
+        cross_gcc=gcc-x86-64-linux-gnu; \
+        cross_libc=libc6-dev-amd64-cross; \
+        ;; \
+      arm64) \
+        triplet=aarch64-linux-gnu; \
+        cross_gcc=gcc-aarch64-linux-gnu; \
+        cross_libc=libc6-dev-arm64-cross; \
+        ;; \
+      *) \
+        echo "unsupported target architecture: $TARGETARCH" >&2; \
+        exit 1; \
+        ;; \
+    esac; \
+    if [ "$TARGETARCH" != "$native_arch" ]; then \
+        dpkg --add-architecture "$TARGETARCH"; \
+    fi; \
+    apt-get update; \
+    if [ "$TARGETARCH" = "$native_arch" ]; then \
+        cc=gcc; \
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates pkg-config; \
+    else \
+        cc="${triplet}-gcc"; \
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates pkg-config "$cross_gcc" "$cross_libc"; \
+    fi; \
+    mkdir -p /tmp/target-libs /sysroot; \
+    cd /tmp/target-libs; \
+    apt-get download \
+        "libopus-dev:${TARGETARCH}" \
+        "libopusfile-dev:${TARGETARCH}" \
+        "libogg-dev:${TARGETARCH}"; \
+    for deb in ./*.deb; do dpkg-deb -x "$deb" /sysroot; done; \
+    printf '%s\n' \
+        "export CC=${cc}" \
+        "export PKG_CONFIG_SYSROOT_DIR=/sysroot" \
+        "export PKG_CONFIG_LIBDIR=/sysroot/usr/lib/${triplet}/pkgconfig:/sysroot/usr/share/pkgconfig" \
+        "export PKG_CONFIG_PATH=" \
+        > /opt/cross.env; \
+    rm -rf /var/lib/apt/lists/* /tmp/target-libs
+
+# --- Builder (native cross-compile) ------------------------------------------
+FROM --platform=$BUILDPLATFORM ctoolchain AS builder
+
+WORKDIR /src
+
+# Reuse the module cache downloaded natively by the modules stage.
+COPY --from=modules /go/pkg/mod /go/pkg/mod
+
 # Rest of the source, including web/site/out for the embed.
 COPY . .
 
-# Declared here (after go mod download) so preceding layers stay cached across
-# target architectures.
+# Declared here (after the module and toolchain layers) so those layers stay
+# cached across target architectures.
 ARG TARGETOS
 ARG TARGETARCH
-RUN CGO_ENABLED=1 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -tags=netgo,osusergo -trimpath \
-    -ldflags="-s -w -linkmode=external -extldflags '-static -lm -logg -lopus'" \
-    -o /personal-site ./cmd/server
+RUN set -eux; \
+    . /opt/cross.env; \
+    CGO_ENABLED=1 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+        go build -tags=netgo,osusergo -trimpath \
+        -ldflags="-s -w -linkmode=external -extldflags '-static -lm -logg -lopus'" \
+        -o /personal-site ./cmd/server
 
 # --- Runtime -----------------------------------------------------------------
 FROM scratch
