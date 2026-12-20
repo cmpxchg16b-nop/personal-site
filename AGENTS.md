@@ -52,6 +52,10 @@ execution diaries in notes. Record only key decisions, outcomes, and risks.
 - When debugging the frontend, prefer the dev server with hot reload instead
   of rebuilding the static export after every change. Build only when a build
   artifact is actually needed.
+- Avoid manual host builds: they install toolchains and leave generated state
+  that pollutes the host environment. Use Docker for build toolchains and
+  artifacts whenever practical, including frontend exports; do not install
+  build-only dependencies on the host merely to produce an image or bundle.
 
 ## Privacy and naming
 
