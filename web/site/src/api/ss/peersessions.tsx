@@ -44,6 +44,7 @@ import {
   createPeerDiagnostics,
   summarizeSessionDescription,
 } from "./diagnostics";
+import { isPermanentSSConnectorNACK } from "./connector_client";
 import { sameEndpointIdentity, type EndpointIdentity } from "./identity";
 import { PerfectNegotiator } from "./negotiate";
 import type { SSProxy } from "./proxy";
@@ -170,9 +171,16 @@ function createPeerSignallingOutput(
           // A stale network write may never settle. setProxy rejects this race
           // so its replacement is not blocked behind the old transport.
           await Promise.race([writer.write(next.event), cancelled]);
-        } catch {
-          // Keep the event at the head of the queue. A proxy swap retries it;
-          // later writes cannot overtake it.
+        } catch (error) {
+          if (isPermanentSSConnectorNACK(error)) {
+            // Expired/overflow/invalid submissions are deliberately forgotten,
+            // not silently retained forever by the outer reconnect queue.
+            pending.shift();
+            next.reject(error);
+            continue;
+          }
+          // Keep a transiently unsent event at the head. A proxy swap retries
+          // it; later writes cannot overtake it.
           break;
         } finally {
           cancelWrite = null;
@@ -201,7 +209,25 @@ function createPeerSignallingOutput(
       void flush();
     });
   };
-  const stream = new WritableStream<SignallingEvent>({ write });
+  const stream = new WritableStream<SignallingEvent>({
+    // Rejecting an underlying write permanently errors a WritableStream. A
+    // single expired candidate must not kill the negotiator's long-lived output.
+    // Direct output.write callers (calls, retransmission) still receive the NACK.
+    async write(event) {
+      try {
+        await write(event);
+      } catch (error) {
+        if (isPermanentSSConnectorNACK(error)) {
+          console.warn("peersessions: permanently dropped signalling event", {
+            msgId: event.msgId,
+            code: error.code,
+          });
+          return;
+        }
+        throw error;
+      }
+    },
+  });
 
   return {
     stream,

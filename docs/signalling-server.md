@@ -17,23 +17,24 @@ sip/sip-bot identity channels exist, and all state lives in process memory.
 | Recovery guide   | `docs/webrtc-reconnect.md`         | Browser and bot WebSocket reconnect, registration roaming, peer-session lifecycle, and ICE auto-restart policy.                                                                                           |
 | Headless client  | `pkg/rtc` (`client.go`)            | `HeadlessRTCClient` — the Go counterpart of `useSignalling` + `usePeerSessions`: a bot peer driving one session per channel member, over a caller-supplied channel pair (see below).                      |
 | Client transport | `pkg/rtc` (`transport.go`)         | `SignallingTransport`, the client's SSProxy: pumps a channel pair to/from the SS; `WebSocketSignallingTransport` is the production one.                                                                   |
+| Browser connector | `web/site/src/api/ss/connector_*.ts` | Dedicated Worker owns the physical connection; local frame submissions receive ACK/NACK. WebTransport is preferred and WS is the fallback. See [the connector design](signalling-connector-webtransport.md). |
 | Echo bot         | `pkg/rtc/echobot`                  | The reference data-channel stack of an echo-purpose bot on `HeadlessRTCClient`: serves the well-known `dcmsg`/`dcbin` labels (see below).                                                                 |
 | Bot DC layer     | `pkg/rtc/msg_handler`              | The data-channel layer of a bot: `Server` serves `dcmsg`/`dcbin` (echo rule, transfer reassembly and acks, the call log's status amends) and distills frames into bot messages for a `BotMessageHandler`. |
 | Music bot        | `pkg/rtc/musicbot`                 | A music-purpose `BotMessageHandler`: chat CLI (`/help`, `/list-songs`, `/play`), voice calls answered with a song of the injected songbook (PCMU or opus, see `pkg/models/audiosource`), video declined.  |
-| Transport        | `pkg/api/websocket_ss`             | `WebSocketSSHandler` upgrades requests and resolves identity; `WebSocketPort` wraps raw WS connections and performs normalized read/write.                                                              |
+| Transport        | `pkg/api/websocket_ss`             | `WebSocketSSHandler` upgrades WS; `WebTransportSSHandler` redeems a one-time ticket and upgrades HTTP/3 sessions. Both Port types share identity normalization, hello, bounded output and cleanup.       |
 | User SIP tunnel  | `pkg/siptunnel`                    | The `sip` subcommand's signalling client: registers the service address in the invisible sip channel, answers ARP, owns user-SIP delivery IDs and implements `sipregistration.Bridge`. See [the tunnel design](user-sip-tunnel-design.md). |
 | Bot SIP bridge   | `pkg/sipbridge`                    | Strict sip-bot/v1 messages between the adapter and user-sip over the separate invisible sip-bot identity channel. |
-| Switch           | `pkg/api/websocket_ss` (`switch.go`, `snooping.go`, `port.go`, `websocket_port.go`) | Complete-EPAddr CAM, direct unicast, explicit flood, optional DHCP-snooped bindings, DAI and source guard; WS and Provider Go-channel ports share the public interface. |
-| Wiring           | `cmd/server/main.go`               | Mounts the handler at `/api/ss/ws`, backed by the in-memory provider; when the configuration document carries an `<echoBot/>` or `<musicBot/>` element, also hosts the bots as clients of the endpoint.   |
-| E2E tests        | `e2e/websocket_ss_test.go`, `e2e/user_sip_tunnel_test.go` | Drives the real server binary over WebSocket — the first with deliberately independent wire views, the second with the real `sip` subcommand and a loopback PBX. |
+| Switch           | `pkg/api/websocket_ss` (`switch.go`, `snooping.go`, `client_port.go`, `websocket_port.go`, `webtransport_port.go`) | Complete-EPAddr CAM, direct unicast, explicit flood, optional DHCP-snooped bindings, DAI and source guard; WS, WT and Provider Go-channel ports share the public interface. |
+| Wiring           | `cmd/server/main.go`, `cmd/server/transport.go` | Mounts WS at `/api/ss/ws`; with `--webtransport-addr` plus TLS cert/key, serves `/api/ss/wt` on UDP/HTTP3 and `/api/ss/wt/ticket` through the existing authenticated HTTP stack. `--https` optionally enables HTTPS on the TCP listener. |
+| E2E tests        | `e2e/websocket_ss_test.go`, `e2e/webtransport_test.go`, `e2e/user_sip_tunnel_test.go` | Drives the real server binary over WS and actual QUIC/HTTP3 WebTransport, plus the real `sip` subcommand and a loopback PBX. |
 
 ```mermaid
 graph TD
-    A[browser client A] <-->|raw WebSocket| W["WebSocketPort: one independent Port per connection"]
-    B[browser client B] <-->|raw WebSocket| W
+    A[browser client A] <-->|Worker: WebTransport or WebSocket| W["WS/WT Port: one independent Port per connection"]
+    B[browser client B] <-->|Worker: WebTransport or WebSocket| W
     C["echo bot (cmd/server, pkg/rtc/echobot)"] <-->|raw WebSocket| W
     D["music bot (cmd/server, pkg/rtc/musicbot)"] <-->|raw WebSocket| W
-    H["WebSocketSSHandler: upgrade/auth + opaque Port factory"] -.->|construct + inject identity| W
+    H["WS/WT handlers: ticket/auth/Origin + Port factory"] -.->|construct + inject identity| W
     W <-->|independent Ports + normalized input| S["Switch: generic Ports + CAM"]
     S -->|ChannelPort inMsg| P["SimpleOnMemorySSProvider: single Run goroutine owns all state"]
     P -->|ChannelPort outMsg| S
@@ -48,6 +49,13 @@ Every message is a single envelope, `SignallingEvent`:
   unicast address includes its globally unique `linkId`. A client may leave `from` empty — and
   anything it does send is discarded: the server handler overrides `from`
   with the request's session identity (see _Identity_).
+- **Physical transport and authentication** — The browser never exposes a raw
+  socket to business code. A Dedicated Worker wraps only the main-thread hop in
+  a local submission/ACK/NACK protocol. WS authenticates with the existing
+  session cookie; WT CONNECT uses a 30-second single-use bearer ticket issued by
+  `POST /api/ss/wt/ticket`, because browser WT credentials mode is `omit`.
+  Both endpoints verify Origin and stamp the same authenticated identity.
+  Neither local connector messages nor tickets alter `SignallingEvent`.
 - **Immutability** — Go components deep-copy an event and every nested mutable
   field before identity normalization, address stamping, registration, or relay
   rewriting. Switch forwarding and WS JSON writers treat events as read-only.

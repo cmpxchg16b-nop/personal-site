@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SSProxy } from "./proxy";
+import { DirectSSConnector } from "./connector_testkit";
 import {
   SipServiceUnavailableError,
   SipTunnel,
@@ -68,7 +69,7 @@ class MockWebSocket {
 
 function connect(): { ws: MockWebSocket; proxy: SSProxy } {
   const ws = new MockWebSocket();
-  const proxy = new SSProxy(ws as unknown as WebSocket, ENDPOINT, PROVIDER);
+  const proxy = new SSProxy(new DirectSSConnector(ws), ENDPOINT, PROVIDER);
   return { ws, proxy };
 }
 

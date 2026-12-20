@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/quic-go/quic-go/http3"
+
 	"personal-site/pkg/session"
 	"personal-site/pkg/utils"
 )
@@ -51,6 +53,32 @@ func (rw *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return nil, nil, fmt.Errorf("response writer does not implement http.Hijacker")
 	}
 	return h.Hijack()
+}
+
+// ReceivedSettings, Settings and HTTPStream preserve the HTTP/3 capabilities
+// that webtransport.Server.Upgrade accesses through direct type assertions.
+// Unwrap alone cannot help those assertions. The nil fallbacks are unreachable
+// for a valid WebTransport request (which already requires an HTTP/3 QUIC
+// connection) and avoid falsely inventing settings for an HTTP/1 writer.
+func (rw *responseWriter) ReceivedSettings() <-chan struct{} {
+	if writer, ok := rw.ResponseWriter.(http3.Settingser); ok {
+		return writer.ReceivedSettings()
+	}
+	return nil
+}
+
+func (rw *responseWriter) Settings() *http3.Settings {
+	if writer, ok := rw.ResponseWriter.(http3.Settingser); ok {
+		return writer.Settings()
+	}
+	return nil
+}
+
+func (rw *responseWriter) HTTPStream() *http3.Stream {
+	if writer, ok := rw.ResponseWriter.(http3.HTTPStreamer); ok {
+		return writer.HTTPStream()
+	}
+	return nil
 }
 
 // WriteHeader records the first status code reported and forwards it. Repeated

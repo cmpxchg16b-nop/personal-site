@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EndpointIdentity } from "./identity";
 import { SS_IDENTITY_STORAGE_KEY } from "./identity";
 import { closeSSProxy, getSSProxy, type SSProxy } from "./proxy";
+import { MockConnectorWorker } from "./connector_testkit";
 import {
   L2_FLOOD_ADDRESS,
   WELLKNOWN_SVC_ID_SS,
@@ -153,8 +154,10 @@ async function connect(
 
 beforeEach(() => {
   MockWebSocket.instances = [];
+  MockConnectorWorker.instances = [];
   stubStorage();
   vi.stubGlobal("WebSocket", MockWebSocket);
+  vi.stubGlobal("Worker", MockConnectorWorker);
 });
 
 afterEach(() => {
@@ -194,6 +197,28 @@ describe("endpoint hello", () => {
     attempt.ws.receiveJSON(hello());
     const proxy = await attempt.promise;
     expect(await getSSProxy()).toBe(proxy);
+  });
+
+  it("accepts a buffered hello and preserves both following business frames", async () => {
+    const promise = getSSProxy();
+    const ws = MockWebSocket.instances.at(-1);
+    if (ws === undefined) throw new Error("no WebSocket was constructed");
+    // No microtask between open and these frames: WorkerClient has to retain
+    // them until connectSSProxy installs its hello and then proxy handlers.
+    ws.open();
+    ws.receiveJSON(hello());
+    ws.receiveJSON(c2c(ENDPOINT, "buffered-1"));
+    ws.receiveJSON(c2c(ENDPOINT, "buffered-2"));
+
+    const proxy = await promise;
+    const reader = proxy.getReadStream({ replayEarlyC2C: true }).getReader();
+    expect(await readAndAcknowledge(proxy, reader)).toMatchObject({
+      msgId: "buffered-1",
+    });
+    expect(await readAndAcknowledge(proxy, reader)).toMatchObject({
+      msgId: "buffered-2",
+    });
+    await reader.cancel();
   });
 
   it("accepts a custom provider with a non-empty service id", async () => {

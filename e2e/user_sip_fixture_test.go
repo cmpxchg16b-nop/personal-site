@@ -46,6 +46,20 @@ func TestUserSipBrowserFixture(t *testing.T) {
 		}
 		serveArgs = append(serveArgs, "--config-xml", path)
 	}
+	webTransportURL := ""
+	if addr := os.Getenv("PERSONAL_SITE_BROWSER_FIXTURE_WEBTRANSPORT_ADDR"); addr != "" {
+		certFile := os.Getenv("PERSONAL_SITE_BROWSER_FIXTURE_TLS_CERT_FILE")
+		keyFile := os.Getenv("PERSONAL_SITE_BROWSER_FIXTURE_TLS_KEY_FILE")
+		if certFile == "" || keyFile == "" {
+			t.Fatal("browser fixture WebTransport requires both TLS certificate and key files")
+		}
+		serveArgs = append(serveArgs,
+			"--webtransport-addr", addr,
+			"--tls-cert-file", certFile,
+			"--tls-key-file", keyFile,
+		)
+		webTransportURL = browserFixtureWebTransportURL(t, addr, fixturePublicIP(t))
+	}
 	topo := newUserSipTopology(t, serveArgs...)
 	// The browser reaches the sip subcommand's WebRTC answerer on a routable
 	// host address, not on loopback.
@@ -65,6 +79,9 @@ func TestUserSipBrowserFixture(t *testing.T) {
 		"pbxServer": topo.pbx.address,
 		"publicIP":  topo.udpPublicIP,
 	}
+	if webTransportURL != "" {
+		info["webTransportURL"] = webTransportURL
+	}
 	data, err := json.MarshalIndent(info, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -79,6 +96,27 @@ func TestUserSipBrowserFixture(t *testing.T) {
 	defer stop()
 	<-ctx.Done()
 	t.Log("browser fixture stopping")
+}
+
+func browserFixtureWebTransportURL(t *testing.T, listenAddr, publicIP string) string {
+	t.Helper()
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		t.Fatalf("browser fixture WebTransport address %q: %v", listenAddr, err)
+	}
+	if host == "" || net.ParseIP(host) != nil && net.ParseIP(host).IsUnspecified() {
+		host = publicIP
+	}
+	return "https://" + net.JoinHostPort(host, port) + "/api/ss/wt"
+}
+
+func TestBrowserFixtureWebTransportURL(t *testing.T) {
+	if got := browserFixtureWebTransportURL(t, ":9443", "192.0.2.10"); got != "https://192.0.2.10:9443/api/ss/wt" {
+		t.Fatalf("wildcard WebTransport URL = %q", got)
+	}
+	if got := browserFixtureWebTransportURL(t, "127.0.0.1:9443", "192.0.2.10"); got != "https://127.0.0.1:9443/api/ss/wt" {
+		t.Fatalf("loopback WebTransport URL = %q", got)
+	}
 }
 
 // fixturePublicIP picks the address the browser can reach: the

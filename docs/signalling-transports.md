@@ -9,22 +9,31 @@ signalling; business payloads and their direct flow control are not.
 
 | Exchange                               | Path                                                   | Current use                                                                                                             |
 | -------------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
-| Browser ↔ signalling server            | WebSocket `/api/ss/ws`, JSON `SignallingEvent`         | Registration, roaming, member/channel discovery, keepalive, SS ping/pong                                                |
-| Browser ↔ user SIP service             | The same `/api/ss/ws`, `c2CEv.opaque` in the invisible sip channel | External user-level SIP service in the independent `sip` subcommand; the main process relays the opaque string without interpreting it (see [tunnel design](user-sip-tunnel-design.md)) |
-| Provider ↔ terminals                   | `broadcast.arp` on the same WS path, outer L2 flood    | Layer-3 `(channelId,subscriberId)` → layer-2 `EPAddr`; the Switch floods only the explicit flood address and never answers |
-| Browser ↔ browser                      | The same SS WebSocket relay, `c2CEv`                   | SDP offer/answer, Trickle ICE, ICE-restart request, SIP-subset call dialog, call-status amendments                      |
-| Browser ↔ echo/music bot              | Exactly the same WS c2c relay                          | Ordinary authenticated `HeadlessRTCClient` call/negotiation paths                                                       |
+| Browser ↔ signalling server            | Dedicated Worker; WebTransport `/api/ss/wt` preferred, WebSocket `/api/ss/ws` fallback; unchanged JSON `SignallingEvent` | Registration, roaming, member/channel discovery, keepalive, SS ping/pong                                                |
+| Browser ↔ user SIP service             | The same selected SS connection, `c2CEv.opaque` in the invisible sip channel | External user-level SIP service in the independent `sip` subcommand; the main process relays the opaque string without interpreting it (see [tunnel design](user-sip-tunnel-design.md)) |
+| Provider ↔ terminals                   | `broadcast.arp` on the same selected SS path, outer L2 flood | Layer-3 `(channelId,subscriberId)` → layer-2 `EPAddr`; the Switch floods only the explicit flood address and never answers |
+| Browser ↔ browser                      | The same SS relay, `c2CEv`                             | SDP offer/answer, Trickle ICE, ICE-restart request, SIP-subset call dialog, call-status amendments                      |
+| Browser ↔ echo/music bot              | Exactly the same SS c2c relay                          | Ordinary authenticated `HeadlessRTCClient` call/negotiation paths                                                       |
 | Browser ↔ sip-bot                     | Main-channel dcmsg + `c2CEv.opaque`                    | Chat commands plus direct `browser.dial` / bot-call DTMF control; no external SIP or RTP in the bot                    |
 | sip-bot ↔ user SIP service            | `c2CEv.opaque` in the invisible sip-bot identity channel | Versioned bot requests/events; authenticated delegation of the real user owner; ARP still resolves L3→L2                |
 | Go UA / test UA ↔ bot or another Go UA | `WebSocketSignallingTransport` + the same SS c2c relay | Same wire types and negotiation rules as the browser                                                                    |
 | Chat and file metadata                 | `dcmsg` on the pair's existing RTCPeerConnection       | Plain text, file-transfer status, ordinary text/file chat-control and their business echoes                             |
 | File bytes and chunk ACKs              | `dcbin`                                                | `FILE` chunks and `FACK` cumulative acknowledgements; ACK is part of the file-transfer protocol, not session signalling |
-| Audio/video                            | RTP over the existing RTCPeerConnection                | Media tracks added/removed after call acceptance; SDP for those changes is still on WS                                  |
+| Audio/video                            | RTP over the existing RTCPeerConnection                | Media tracks added/removed after call acceptance; SDP for those changes is still on the selected SS transport            |
 | DTMF                                   | RFC 4733 RTP `telephone-event`                         | Not WebSocket, not DataChannel                                                                                          |
 | User SIP service ↔ external SIP UA/PBX | sipgo/diago SIP sockets + RTP                          | REGISTER, INVITE, ACK, CANCEL, BYE, MESSAGE and RTP exist only in the independent `sip` subcommand                       |
 | WHEP playback                          | HTTP POST/PATCH/DELETE                                 | A separate HTTP signalling API, not part of the SS/DataChannel subsystem                                                |
 
-## WebSocket wire protocol
+## SS wire protocol (WebTransport and WebSocket)
+
+The browser's real connection is owned only by a Dedicated Worker. Main-thread
+`SSProxy` serializes the original event before adding a local submission
+envelope; the Worker unwraps it and sends only that original JSON. Dedicated
+ACK/NACK messages settle local writes and never enter the network or the SS read
+streams. WebTransport uses one reliable client-created bidirectional stream with
+a four-byte big-endian length per JSON frame; WebSocket retains one text message
+per frame. See [Worker and WebTransport design](signalling-connector-webtransport.md)
+for queue expiry, one-time WT tickets, TLS and fallback rules.
 
 Every SS message is a JSON `SignallingEvent` with `from`, `to`, required `ttl`,
 `msgId`, optional `inReplyTo`, and one of `c2SEv`, `s2CEv`, `c2CEv`,

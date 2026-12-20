@@ -68,7 +68,7 @@ type WebSocketSSHandler struct {
 	sm           pkgsession.SessionManager
 	providerAddr ss.EPAddr
 	sw           *Switch
-	conns        map[*WebSocketPort]struct{}
+	conns        map[clientPort]struct{}
 	ctx          context.Context
 	inMsg        chan *ss.SignallingEvent // events from all connections, to the provider
 	outMsg       chan *ss.SignallingEvent // events emitted by the provider
@@ -85,13 +85,13 @@ func NewWebSocketSSHandler(ctx context.Context, sw *Switch, sm pkgsession.Sessio
 		sm:           sm,
 		providerAddr: sw.ProviderEPAddr(),
 		sw:           sw,
-		conns:        make(map[*WebSocketPort]struct{}),
+		conns:        make(map[clientPort]struct{}),
 		ctx:          ctx,
 		ingress:      make(chan hubNote, ingressBufferSize),
 		hubDone:      make(chan struct{}),
 	}
 	sw.OnRemoved = func(p Port) {
-		if c, ok := p.(*WebSocketPort); ok {
+		if c, ok := p.(clientPort); ok {
 			// The Switch detached this slow direct-forwarding destination.
 			// Reuse the hub's idempotent close path; RunInput's own close note
 			// may arrive later and finds no active connection.
@@ -106,17 +106,8 @@ func NewWebSocketSSHandler(ctx context.Context, sw *Switch, sm pkgsession.Sessio
 // identity (no subject id or no session id) are answered 400; all other
 // requests are upgraded to WebSocket.
 func (h *WebSocketSSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	var userId ss.UserId
-	var sessionId ss.UserSessionId
-	var username string
-	var identitySubscriberID ss.SubscriberId
-	if sess, ok := h.sm.GetSessionFromContext(r.Context()); ok {
-		userId = ss.UserId(sess.SubjectId())
-		sessionId = ss.UserSessionId(sess.Id())
-		username = sess.Username()
-		identitySubscriberID = ss.IdentitySubscriberID(sess.Email(), sess.SubjectId())
-	}
-	if userId == "" || sessionId == "" {
+	identity, ok := ticketIdentityFromRequest(r, h.sm)
+	if !ok {
 		http.Error(w, "session carries no identity (subject id or session id is empty)", http.StatusBadRequest)
 		return
 	}
@@ -126,20 +117,13 @@ func (h *WebSocketSSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// A raw connection is a new L1 attachment even when the authenticated
 	// user/session is unchanged. The linkId makes its complete EPAddr unique.
-	endpoint := ss.EPAddr{UserId: userId, UserSessionId: sessionId, LinkId: ss.NewLinkId()}
-	c := NewWebSocketPort(conn, endpoint, username, identitySubscriberID, h.writeTimeout())
-	// The hello is connection-local and is queued before registration can
-	// make any provider event eligible for delivery, so it is always first.
-	c.EnqueueHello(&ss.SignallingEvent{
-		From:  h.providerAddr,
-		To:    endpoint,
-		TTL:   ss.DefaultTTL,
-		MsgId: ss.MsgId(uuid.NewString()),
-		S2CEv: &ss.SSToClientEv{Endpoint: &endpoint},
-	})
+	endpoint := ss.EPAddr{
+		UserId: ss.UserId(identity.SubjectId), UserSessionId: ss.UserSessionId(identity.SessionId), LinkId: ss.NewLinkId(),
+	}
+	c := NewWebSocketPort(conn, endpoint, identity.Username, ss.IdentitySubscriberID(identity.Email, identity.SubjectId), h.writeTimeout())
 	// Do not start either pump until the hub has eagerly learned the injected endpoint.
 	// Thus observing the hello also proves that eager CAM learning finished.
-	if !h.register(c) {
+	if !h.registerWithHello(c) {
 		conn.Close()
 		return
 	}
@@ -150,9 +134,23 @@ func (h *WebSocketSSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 }
 
-// hub coordinates protocol-specific work with the independent Switch. The
-// Switch performs all CAM learning and forwarding; the handler only keeps
-// WebSocket lifecycle here. Provider closure does not stop the Handler.
+// registerWithHello queues the first frame before registration can make any
+// provider event eligible for delivery. Both transports use this exact path.
+func (h *WebSocketSSHandler) registerWithHello(c clientPort) bool {
+	endpoint := c.Endpoint()
+	c.EnqueueHello(&ss.SignallingEvent{
+		From:  h.providerAddr,
+		To:    endpoint,
+		TTL:   ss.DefaultTTL,
+		MsgId: ss.MsgId(uuid.NewString()),
+		S2CEv: &ss.SSToClientEv{Endpoint: &endpoint},
+	})
+	return h.register(c)
+}
+
+// hub coordinates transport-neutral client lifecycle with the independent
+// Switch. The Switch performs all CAM learning and forwarding; Provider closure
+// does not stop the Handler.
 func (h *WebSocketSSHandler) hub() {
 	defer close(h.hubDone)
 	if h.sw == nil {
@@ -165,7 +163,7 @@ func (h *WebSocketSSHandler) hub() {
 		h.sw = NewSwitch(NewChannelPort(h.providerAddr, h.inMsg, h.outMsg))
 	}
 	if h.conns == nil {
-		h.conns = make(map[*WebSocketPort]struct{})
+		h.conns = make(map[clientPort]struct{})
 	}
 	defer func() {
 		for c := range h.conns {
@@ -208,7 +206,7 @@ func (h *WebSocketSSHandler) hub() {
 }
 
 // dropConn detaches and closes one client Port.
-func (h *WebSocketSSHandler) dropConn(c *WebSocketPort) {
+func (h *WebSocketSSHandler) dropConn(c clientPort) {
 	delete(h.conns, c)
 	h.sw.Detach(c)
 	c.CloseQueue()
@@ -217,7 +215,7 @@ func (h *WebSocketSSHandler) dropConn(c *WebSocketPort) {
 // cleanupRemoved finishes transport cleanup after Switch removes slow ports.
 func (h *WebSocketSSHandler) cleanupRemoved(ports []Port) {
 	for _, p := range ports {
-		if c, ok := p.(*WebSocketPort); ok {
+		if c, ok := p.(clientPort); ok {
 			if _, active := h.conns[c]; active {
 				h.dropConn(c)
 			}
@@ -240,7 +238,7 @@ func (h *WebSocketSSHandler) note(n hubNote) bool {
 
 // register waits until the hub has added c and learned its immutable CAM
 // key. It also returns when shutdown prevents that acknowledgement.
-func (h *WebSocketSSHandler) register(c *WebSocketPort) bool {
+func (h *WebSocketSSHandler) register(c clientPort) bool {
 	done := make(chan struct{})
 	if !h.note(hubNote{kind: noteRegister, conn: c, done: done}) {
 		return false
@@ -277,7 +275,7 @@ const (
 // of one connection arrive in the order they happened.
 type hubNote struct {
 	kind noteKind
-	conn *WebSocketPort
+	conn clientPort
 	ev   *ss.SignallingEvent
 	// done is closed after a register note has been fully applied.
 	done chan struct{}

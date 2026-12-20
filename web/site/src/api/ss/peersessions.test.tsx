@@ -43,6 +43,7 @@ vi.mock("@/api/profile", () => ({
 }));
 
 import { usePeerSessions } from "./peersessions";
+import { SSConnectorNACKError } from "./connector_client";
 
 type Effect = () => void | (() => void);
 type Cleanup = void | (() => void);
@@ -1347,6 +1348,43 @@ describe("usePeerSessions startup lifecycle", () => {
       thirdProxy.outgoing.filter(
         (event) => event.c2CEv?.rtcICECandidate === secondCandidate,
       ),
+    ).toHaveLength(1);
+  });
+
+  it("permanently drops an expired connector submission instead of retrying it", async () => {
+    const me = self("1000");
+    runtime.render(me, listing([peer]), 1, [channelId]);
+    await flushMicrotasks();
+    const pc = MockPeerConnection.instances[0];
+    const expired = { candidate: "candidate:permanently-expired", sdpMid: "0" };
+    proxy.onWrite = () =>
+      Promise.reject(
+        new SSConnectorNACKError(
+          "connection",
+          "command",
+          "expired",
+          "submission expired",
+          true,
+        ),
+      );
+    pc.onicecandidate?.({ candidate: expired as RTCIceCandidate });
+    await flushMicrotasks();
+    expect(proxy.outgoing).toHaveLength(0);
+
+    // The next event must be able to proceed. If the outer peer queue retained
+    // the permanent NACK, it would send the expired candidate here instead.
+    proxy.onWrite = vi.fn();
+    const next = { candidate: "candidate:after-permanent-nack", sdpMid: "0" };
+    pc.onicecandidate?.({ candidate: next as RTCIceCandidate });
+    await flushMicrotasks();
+    expect(proxy.onWrite).toHaveBeenCalledOnce();
+    expect(
+      proxy.outgoing.filter(
+        (event) => event.c2CEv?.rtcICECandidate === expired,
+      ),
+    ).toHaveLength(0);
+    expect(
+      proxy.outgoing.filter((event) => event.c2CEv?.rtcICECandidate === next),
     ).toHaveLength(1);
   });
 

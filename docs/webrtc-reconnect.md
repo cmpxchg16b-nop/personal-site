@@ -17,14 +17,22 @@ The wire fields and registration model are documented in
 [Signalling server](signalling-server.md). This document describes the recovery
 behavior implemented around them.
 
-## Signalling WebSocket auto-reconnect
+## Signalling transport auto-reconnect
 
 ### Browser: preserve the in-page incarnation
 
-`SSProxy` wraps one open WebSocket. When it closes, `SSProxyProvider` starts a
+`SSProxy` wraps one open physical connection owned by a Dedicated Worker. When it closes, `SSProxyProvider` starts a
 replacement immediately. If a connection attempt itself fails, the provider
 retries after a fixed **2 seconds**; this loop does not use ICE's exponential
 backoff.
+
+The Worker owns WebTransport selection, initial WebSocket fallback, a serial
+64-entry send queue and five-second submission expiry. It does **not** reconnect
+or replay across links: the existing React/registration and peer-output layers
+remain the sole reconnect owners. ACK means only that the physical transport
+accepted a write; NACK does not prove remote non-receipt. Permanently expired
+submissions are not retried, but one such drop does not error the negotiator's
+long-lived WritableStream. See [the connector design](signalling-connector-webtransport.md).
 
 A network switch can instead leave a stale socket that still reports `OPEN`.
 The browser therefore pings the SS every **500 milliseconds** and recycles the
@@ -64,7 +72,7 @@ channelId)` tuple, the SS accepts this as a roaming refresh. A new page load
 4. **Queue signalling, but do not send too early.** Each peer has an ordered
    in-memory output queue. SDP, candidates, and restart requests produced while
    disconnected wait there. Output remains detached until registration on the
-   current replacement socket succeeds, because an open WebSocket alone does not
+   current replacement socket succeeds, because an open physical connection alone does not
    prove that the subscriber registration is still valid. A proxy swap also
    cancels an unsettled write on the old transport, so repeated network changes
    cannot leave later ICE messages blocked behind it.
@@ -91,7 +99,8 @@ force an ICE restart just because the WebSocket reconnected: if the direct ICE
 path stayed healthy, audio, music, and data channels can continue without that
 extra renegotiation.
 
-Implementation: `web/site/src/api/ss/proxy.ts`, `react.tsx`, and
+Implementation: `web/site/src/api/ss/connector_client.ts`,
+`connector_core.ts`, `connector_transport.ts`, `proxy.ts`, `react.tsx`, and
 `peersessions.tsx` under `web/site/src/api/ss/`.
 
 ### Go bots: reconnect and rebuild the run
@@ -306,6 +315,7 @@ actual `RTCPeerConnection` object are not dumped into the console.
 | Browser SS ping / pong liveness timeout            | 500ms / 3s                 |
 | Go WebSocket ping / pong read deadline             | 500ms / 3s                 |
 | Browser registration reply timeout                 | 5s                         |
+| Worker send queue / submission expiry               | 64 entries / 5s            |
 | Browser retry after transient registration failure | 2s fixed                   |
 | Browser channel keepalive / member listing         | 5s / 5s                    |
 | SS subscriber aging                                | 30s (`--ss-aging`)         |

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/quic-go/quic-go/http3"
+
 	pkglog "personal-site/pkg/log"
 	"personal-site/pkg/session"
 	pkgutils "personal-site/pkg/utils"
@@ -430,4 +432,38 @@ func TestHijackDelegatesThroughWrapper(t *testing.T) {
 	if !inner.hijacked {
 		t.Error("Hijack did not reach the underlying writer")
 	}
+}
+
+type http3CapableResponseWriter struct {
+	*httptest.ResponseRecorder
+	settings *http3.Settings
+	stream   *http3.Stream
+	received chan struct{}
+}
+
+func (w *http3CapableResponseWriter) ReceivedSettings() <-chan struct{} { return w.received }
+func (w *http3CapableResponseWriter) Settings() *http3.Settings         { return w.settings }
+func (w *http3CapableResponseWriter) HTTPStream() *http3.Stream         { return w.stream }
+
+func TestHTTP3CapabilitiesDelegateThroughWrapper(t *testing.T) {
+	inner := &http3CapableResponseWriter{
+		ResponseRecorder: httptest.NewRecorder(), settings: &http3.Settings{EnableDatagrams: true},
+		stream: &http3.Stream{}, received: make(chan struct{}),
+	}
+	close(inner.received)
+	h := pkglog.WithOverallLog(nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		settingser, ok := w.(http3.Settingser)
+		if !ok {
+			t.Error("wrapped writer does not implement http3.Settingser")
+			return
+		}
+		if settingser.ReceivedSettings() != inner.received || settingser.Settings() != inner.settings {
+			t.Error("HTTP/3 settings did not reach the underlying writer")
+		}
+		streamer, ok := w.(http3.HTTPStreamer)
+		if !ok || streamer.HTTPStream() != inner.stream {
+			t.Error("HTTP/3 stream did not reach the underlying writer")
+		}
+	}))
+	h.ServeHTTP(inner, httptest.NewRequest(http.MethodConnect, "/api/ss/wt", nil))
 }

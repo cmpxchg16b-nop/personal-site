@@ -7,6 +7,7 @@ vi.mock("@/api/profile", () => ({
 vi.mock("./siptunnelProvider", () => ({ useSipTunnel: () => null }));
 
 import { SSProxy } from "./proxy";
+import { DirectSSConnector } from "./connector_testkit";
 import {
   SIP_BOT_PROTOCOL,
   SIP_BOT_SUBSCRIBER_ID,
@@ -143,7 +144,7 @@ function setup(
 ) {
   const ws = new MockWebSocket();
   const proxy = new SSProxy(
-    ws as unknown as WebSocket,
+    new DirectSSConnector(ws),
     ENDPOINT,
     PROVIDER,
   );

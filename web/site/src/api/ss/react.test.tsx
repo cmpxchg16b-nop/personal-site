@@ -25,6 +25,7 @@ vi.mock("@/api/profile", () => ({
 }));
 
 import { closeSSProxy, getSSProxy } from "./proxy";
+import { MockConnectorWorker } from "./connector_testkit";
 import { SSProxyProvider } from "./react";
 import { WELLKNOWN_SVC_ID_SS, type SignallingEvent } from "./types";
 
@@ -207,6 +208,7 @@ beforeEach(() => {
   mocks.runtime.current = runtime;
   stubWindow();
   vi.stubGlobal("WebSocket", MockWebSocket);
+  vi.stubGlobal("Worker", MockConnectorWorker);
 });
 
 afterEach(async () => {

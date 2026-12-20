@@ -64,6 +64,50 @@ func TestBotCommandsParseIndependentRuntimeConfig(t *testing.T) {
 	}
 }
 
+func TestServeCommandParsesWebTransportAndHTTPSFlags(t *testing.T) {
+	var cli CLI
+	parser, err := kong.New(&cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = parser.Parse([]string{
+		"serve", "--addr=127.0.0.1:9443", "--webtransport-addr=127.0.0.1:9443",
+		"--https", "--tls-cert-file=loopback.pem", "--tls-key-file=loopback-key.pem",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve := cli.Serve
+	if serve.Addr != "127.0.0.1:9443" || serve.WebTransportAddr != serve.Addr || !serve.HTTPS ||
+		serve.TLSCertFile != "loopback.pem" || serve.TLSKeyFile != "loopback-key.pem" {
+		t.Fatalf("WebTransport serve config = %#v", serve)
+	}
+}
+
+func TestConfigureServeTLSValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cmd  ServeCmd
+		want string
+	}{
+		{name: "HTTPS without pair", cmd: ServeCmd{HTTPS: true}, want: "requires --tls-cert-file"},
+		{name: "WebTransport without pair", cmd: ServeCmd{WebTransportAddr: "127.0.0.1:9443"}, want: "requires --tls-cert-file"},
+		{name: "certificate without key", cmd: ServeCmd{TLSCertFile: "cert.pem"}, want: "both --tls-cert-file"},
+		{name: "key without certificate", cmd: ServeCmd{TLSKeyFile: "key.pem"}, want: "both --tls-cert-file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config, err := configureServeTLS(&tc.cmd)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || config != nil {
+				t.Fatalf("configureServeTLS = %#v, %v; want error containing %q", config, err, tc.want)
+			}
+		})
+	}
+	config, err := configureServeTLS(&ServeCmd{})
+	if err != nil || config != nil {
+		t.Fatalf("plain HTTP TLS config = %#v, %v; want nil, nil", config, err)
+	}
+}
+
 func TestBotCommandsRejectMissingWrongOrEmptySections(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

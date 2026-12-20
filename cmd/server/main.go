@@ -2,10 +2,8 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -44,6 +42,9 @@ import (
 	"github.com/alecthomas/kong"
 	"github.com/joho/godotenv"
 	"github.com/pion/webrtc/v4"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
+	"github.com/quic-go/webtransport-go"
 )
 
 // logger is the application-wide structured logger used by the HTTP logging
@@ -68,6 +69,12 @@ type CLI struct {
 type ServeCmd struct {
 	Addr      string `name:"addr" help:"Listening address." env:"ADDR" default:":8080"`
 	ConfigXML string `name:"config-xml" help:"Path to the server configuration XML document (see serverConfig.xsd)." env:"CONFIG_XML" type:"existingfile"`
+	// WebTransportAddr enables a separate UDP HTTP/3 listener. It may use the
+	// same numeric port as Addr because TCP and UDP have independent sockets.
+	WebTransportAddr string `name:"webtransport-addr" help:"UDP address for WebTransport over HTTP/3; empty disables it." env:"WEBTRANSPORT_ADDR"`
+	TLSCertFile      string `name:"tls-cert-file" help:"TLS certificate PEM used by WebTransport and optional HTTPS." env:"TLS_CERT_FILE"`
+	TLSKeyFile       string `name:"tls-key-file" help:"TLS private key PEM used by WebTransport and optional HTTPS." env:"TLS_KEY_FILE"`
+	HTTPS            bool   `name:"https" help:"Serve the existing TCP listener with HTTPS using the configured certificate pair." env:"HTTPS"`
 	// Deprecated: user-level SIP moved to the `sip` subcommand, which owns its
 	// own UDPMux. These flags are still accepted so an existing deployment's
 	// `serve` arguments keep starting, but they no longer do anything.
@@ -93,11 +100,18 @@ type ServeCmd struct {
 // Run serves. cli carries the root flags shared with the other subcommands.
 func (cmd *ServeCmd) Run(cli *CLI) error {
 	if cmd.HealthzProbe {
-		return runHealthzProbe(cmd.Addr)
+		return runHealthzProbe(cmd.Addr, cmd.HTTPS, cmd.TLSCertFile)
 	}
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
+	serveCtx, stopServe := context.WithCancel(ctx)
+	defer stopServe()
+
+	tlsConfig, err := configureServeTLS(cmd)
+	if err != nil {
+		return err
+	}
 
 	if cmd.WebRTCUDPMuxListenAddress != "" || len(cmd.WebRTCPublicIPs) > 0 {
 		logger.Warn("serve: --webrtc-udp-mux-listen-address and --webrtc-public-ip are deprecated and ignored; user-level SIP runs in the `sip` subcommand")
@@ -144,7 +158,7 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 	}
 	tokenIssuer := pkgauth.NewStaticKeyJWTIssuer(keyProvider, cli.JWTIssuer)
 	tickIssuer := pkgauth.NewSharedTickingTicketGenerator(cmd.VisitorSessionTicketGenIntv)
-	tickIssuer.Run(ctx)
+	tickIssuer.Run(serveCtx)
 	cookieBuilder := &pkgcookie.SimpleCookieBuilder{}
 
 	// The session manager resolves the request-scoped session object from the
@@ -195,7 +209,7 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 	ssIn := make(chan *pkgmodelsss.SignallingEvent, 64)
 	ssOut := make(chan *pkgmodelsss.SignallingEvent, 64)
 	ssSwitch := pkgapiwebsocketss.NewSwitch(pkgapiwebsocketss.NewChannelPort(ssProvider.EPAddr(), ssIn, ssOut))
-	ssHandler := pkgapiwebsocketss.NewWebSocketSSHandler(context.Background(), ssSwitch, sm)
+	ssHandler := pkgapiwebsocketss.NewWebSocketSSHandler(serveCtx, ssSwitch, sm)
 	if serverCfg != nil {
 		ssProvider.DHCPBinding = serverCfg.DHCPSnooping
 		ssSwitch.DHCPSnooping = serverCfg.DHCPSnooping
@@ -203,13 +217,33 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 		ssSwitch.SourceGuard = serverCfg.SourceGuard
 		ssSwitch.BindingTTL = cmd.SSAging
 	}
-	go ssProvider.Run(context.Background(), ssIn, ssOut)
+	go ssProvider.Run(serveCtx, ssIn, ssOut)
 	defer ssProvider.Shutdown()
 	ssHandler.Upgrader.CheckOrigin = pkgapiwebsocketss.CheckOriginAllowing(allowedOrigins)
 	if serverCfg != nil {
 		ssSwitch.AllowFlood = serverCfg.AllowFlood == nil || *serverCfg.AllowFlood
 	}
 	muxHandlerDyn.Handle("/api/ss/ws", ssHandler)
+
+	// WebTransport uses an independent UDP HTTP/3 server but the same session
+	// middleware, Switch, Provider and generic client hub as WebSocket.
+	var wtServer *webtransport.Server
+	if cmd.WebTransportAddr != "" {
+		tickets := pkgapiwebsocketss.NewTicketActor(serveCtx)
+		h3Server := &http3.Server{
+			Addr:      cmd.WebTransportAddr,
+			TLSConfig: http3.ConfigureTLSConfig(tlsConfig.Clone()),
+			QUICConfig: &quic.Config{
+				EnableDatagrams:                  true,
+				EnableStreamResetPartialDelivery: true,
+			},
+		}
+		wtServer = &webtransport.Server{H3: h3Server}
+		wtHandler := pkgapiwebsocketss.NewWebTransportSSHandler(ssHandler, tickets, wtServer)
+		wtHandler.CheckOrigin = pkgapiwebsocketss.CheckOriginAllowing(allowedOrigins)
+		muxHandlerDyn.Handle("POST /api/ss/wt/ticket", pkgapiwebsocketss.NewWebTransportTicketHandler(sm, tickets))
+		muxHandlerDyn.Handle("/api/ss/wt", wtHandler)
+	}
 
 	// The home page's live stream endpoint serves the <homeLiveWHEPURL/>
 	// element of the configuration document: the Live section reads its
@@ -360,6 +394,11 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 		"GET /api/comments",
 		"GET /api/comments/",
 	}
+	if wtServer != nil {
+		// Only the CONNECT endpoint skips long-lived JWT parsing. Its handler
+		// still requires a valid one-time ticket; the ticket POST stays protected.
+		whList = append(whList, "/api/ss/wt")
+	}
 
 	// Detailed per-request middleware applies only to dynamic (api) endpoints.
 	var dynHandler http.Handler = muxHandlerDyn
@@ -392,29 +431,13 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 	handler := pkglog.WithLogTraceId(pkglog.WithOverallLog(logger, muxHandlerGeneral))
 
 	server := &http.Server{Addr: cmd.Addr, Handler: handler}
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- server.ListenAndServe() }()
-	logger.Info("listening", "addr", cmd.Addr)
-
-	select {
-	case err := <-serveErr:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
-	case <-ctx.Done():
-		logger.Info("shutting down")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			_ = server.Close()
-			return fmt.Errorf("HTTP server shutdown: %w", err)
-		}
-		if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-		return nil
+	if cmd.HTTPS {
+		server.TLSConfig = tlsConfig.Clone()
 	}
+	if wtServer != nil {
+		wtServer.H3.Handler = handler
+	}
+	return serveHTTPAndWebTransport(serveCtx, server, wtServer, cmd.HTTPS)
 }
 
 func (cli *CLI) getJWTSecret() ([]byte, error) {
@@ -670,27 +693,6 @@ func loadDotEnvFiles() {
 		os.Exit(1)
 	}
 	logger.Info("loaded dot env files", "files", existing)
-}
-
-// runHealthzProbe GETs the server's health endpoint over the loopback
-// interface and reports the outcome via the process exit code. addr is the
-// server's listening address (same value as --addr); only its port is used.
-func runHealthzProbe(addr string) error {
-	_, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return fmt.Errorf("health probe: invalid listening address %q: %w", addr, err)
-	}
-	url := "http://127.0.0.1:" + port + "/api/healthz"
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(url)
-	if err != nil {
-		return fmt.Errorf("health probe: %s: %w", url, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("health probe: %s returned %s", url, resp.Status)
-	}
-	return nil
 }
 
 func getJWTSecFromSomewhere(envVar string, filePath string) ([]byte, error) {

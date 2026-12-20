@@ -1,8 +1,8 @@
 "use client";
 
 /**
- * SSProxy is the browser-side transport to the signalling server: it
- * wraps one connected WebSocket and vends it as native streams — inbound
+ * SSProxy is the browser-side facade to the signalling server: it
+ * wraps one connected Dedicated Worker and vends it as native streams — inbound
  * SignallingEvents fanned out to per-consumer ReadableStreams: every
  * getReadStream() call returns a brand new stream that duplicates every
  * SS message, so any number of consumers (e.g. useSignalling and a
@@ -27,6 +27,11 @@ import {
   type EndpointIdentity,
 } from "./identity";
 import {
+  WorkerConnectorClient,
+  type SSConnector,
+} from "./connector_client";
+import type { SSConnectorOptions } from "./connector_protocol";
+import {
   DEFAULT_TTL,
   isFloodEPAddr,
   isUnicastEPAddr,
@@ -37,9 +42,9 @@ import {
 } from "./types";
 
 /**
- * The default signalling server endpoint. A path is resolved against the
- * page origin by the WebSocket constructor (http→ws upgrade implied); in
- * development next.config.ts proxies /api/* to the Go server.
+ * The default WebSocket endpoint and URL derivation input. The Worker resolves
+ * it, tries an HTTPS WebTransport endpoint when configured/supported, and
+ * otherwise uses this WS path. Development next.config.ts proxies /api/*.
  */
 export const DEFAULT_SS_URL = "/api/ss/ws";
 
@@ -61,7 +66,7 @@ export class SSProxy {
    */
   ondisconnect: ((reason: SSProxyDisconnectReason) => void) | null = null;
 
-  private readonly ws: WebSocket;
+  private readonly connector: SSConnector;
   // Every getReadStream() call registers one subscriber controller;
   // inbound events are duplicated to all of them.
   private readonly subscribers = new Set<
@@ -77,12 +82,11 @@ export class SSProxy {
   private destroyedFlag = false;
 
   /**
-   * Wraps an already-connected WebSocket whose first-frame endpoint hello has
-   * been validated, taking over its close and message handlers; the proxy owns
-   * the socket from here on.
+   * Wraps an already-open connector whose first-frame endpoint hello has been
+   * validated. The proxy owns this Worker connection from here on.
    */
-  constructor(ws: WebSocket, endpoint: EPAddr, provider: EPAddr) {
-    this.ws = ws;
+  constructor(connector: SSConnector, endpoint: EPAddr, provider: EPAddr) {
+    this.connector = connector;
     this.endpoint = Object.freeze({ ...endpoint });
     this.identity = Object.freeze({
       userId: endpoint.userId!,
@@ -90,14 +94,14 @@ export class SSProxy {
     });
     this.provider = Object.freeze({ ...provider });
 
-    ws.onclose = () => this.destroy("reconnect");
-    ws.onmessage = (m) => {
-      if (this.destroyedFlag || typeof m.data !== "string") {
+    connector.setCloseHandler(() => this.destroy("reconnect"));
+    connector.setFrameHandler((frame) => {
+      if (this.destroyedFlag || frame === null) {
         return;
       }
       let ev: SignallingEvent;
       try {
-        const parsed: unknown = JSON.parse(m.data);
+        const parsed: unknown = JSON.parse(frame);
         if (parsed === null || typeof parsed !== "object") return;
         ev = parsed as SignallingEvent;
       } catch {
@@ -129,7 +133,12 @@ export class SSProxy {
           // the subscriber cancelled between its cancel callback and here
         }
       }
-    };
+    });
+  }
+
+  /** Diagnostic only; consumers never branch on the physical transport. */
+  get transport() {
+    return this.connector.transport;
   }
 
   /**
@@ -198,7 +207,7 @@ export class SSProxy {
    * WritableStream whose writes all funnel into the socket — the fan-in
    * counterpart of getReadStream's fan-out, so any number of writers
    * (e.g. useSignalling and several PerfectNegotiators) can write
-   * concurrently. Writes reject once the socket is no longer open;
+   * concurrently. Writes settle on the Worker's transport ACK/NACK;
    * closing a stream only retires that writer, never the socket.
    */
   getWriteStream(): WritableStream<SignallingEvent> {
@@ -208,13 +217,16 @@ export class SSProxy {
   }
 
   /**
-   * Writes one event to the socket in the caller's own task, without going
-   * through a WritableStream's asynchronous queue. For callers that must
-   * write before the socket closes in the same task — a pagehide or logout
-   * notice, for instance.
+   * Posts one event in the caller's own task, without a WritableStream queue.
+   * The physical ACK/NACK is necessarily asynchronous; this is only for
+   * best-effort pagehide/logout notices. Normal callers use send()/write().
    */
   sendNow(ev: SignallingEvent): void {
-    this.send(ev);
+    void this.send(ev).catch((error) => {
+      if (!this.destroyedFlag) {
+        console.error("SSProxy: best-effort write failed", error);
+      }
+    });
   }
 
   /** True once the connection has dropped and this proxy is unusable. */
@@ -231,8 +243,9 @@ export class SSProxy {
     this.destroy(reason);
   }
 
-  private send(ev: SignallingEvent): void {
-    if (this.destroyedFlag || this.ws.readyState !== WebSocket.OPEN) {
+  /** Serialize and submit one original event, resolving only on transport ACK. */
+  send(ev: SignallingEvent): Promise<void> {
+    if (this.destroyedFlag) {
       throw new Error("SSProxy: the connection is not open");
     }
     if (
@@ -242,7 +255,7 @@ export class SSProxy {
       ev = { ...ev, to: { ...this.provider } };
     }
     if (ev.ttl === undefined) ev = { ...ev, ttl: DEFAULT_TTL };
-    this.ws.send(JSON.stringify(ev));
+    return this.connector.sendFrame(JSON.stringify(ev));
   }
 
   /** Whether addr is exactly the Provider learned from this socket's hello. */
@@ -257,7 +270,7 @@ export class SSProxy {
       return;
     }
     try {
-      this.send({
+      void this.send({
         from: {},
         to: { ...ev.from },
         ttl: DEFAULT_TTL,
@@ -275,7 +288,7 @@ export class SSProxy {
             },
           },
         },
-      });
+      }).catch(() => {});
     } catch {
       // A closing socket cannot deliver the asynchronous network error.
     }
@@ -284,7 +297,7 @@ export class SSProxy {
   /**
    * Tears the connection down exactly once: closes every subscriber stream
    * (so pending readers see done), makes writes fail, closes the socket,
-   * then notifies ondisconnect.
+   * then notifies ondisconnect. The Worker drains briefly before termination.
    */
   private destroy(reason: SSProxyDisconnectReason): void {
     if (this.destroyedFlag) return;
@@ -299,44 +312,12 @@ export class SSProxy {
     this.subscribers.clear();
     this.earlyC2C = [];
     try {
-      this.ws.close();
+      this.connector.close();
     } catch {
       // ignore
     }
     this.ondisconnect?.(reason);
   }
-}
-
-// connectWebSocket opens a WebSocket to url and resolves with it once the
-// connection is established; it rejects when the connection fails before
-// that. The WebSocket constructor itself can throw synchronously (e.g. on
-// an unparseable URL) — that is converted to a rejection, so callers only
-// ever deal with the promise.
-function connectWebSocket(url: string | URL): Promise<WebSocket> {
-  console.info(`SSProxy: connecting to ${url}`);
-  return new Promise<WebSocket>((resolve, reject) => {
-    let ws: WebSocket;
-    try {
-      ws = new WebSocket(url);
-    } catch (err) {
-      console.error(`SSProxy: connecting to ${url} threw`, err);
-      reject(err);
-      return;
-    }
-    ws.onopen = () => {
-      // Detach the connection-phase handlers before handing the socket
-      // over; the SSProxy assigns its own.
-      ws.onopen = ws.onerror = ws.onclose = null;
-      console.info(`SSProxy: connected to ${ws.url}`);
-      resolve(ws);
-    };
-    const fail = (what: string) => {
-      console.warn(`SSProxy: connecting to ${ws.url} failed: ${what}`);
-      reject(new Error(`SSProxy: connecting to ${ws.url} failed: ${what}`));
-    };
-    ws.onerror = () => fail("websocket error");
-    ws.onclose = (e) => fail(`closed before open (code ${e.code})`);
-  });
 }
 
 const ENDPOINT_HELLO_TIMEOUT_MS = 5000;
@@ -347,34 +328,35 @@ interface EndpointHello {
   provider: EPAddr;
 }
 
-// The first frame must prove the exact session bound to this socket and identify
+// The first frame must prove the exact session bound to this Worker and identify
 // its provider. Ordinary events are deliberately not buffered or interpreted
 // before that proof.
-function waitForEndpointHello(ws: WebSocket): Promise<EndpointHello> {
+function waitForEndpointHello(connector: SSConnector): Promise<EndpointHello> {
   return new Promise<EndpointHello>((resolve, reject) => {
     let settled = false;
     const cleanup = () => {
       clearTimeout(timeoutId);
-      ws.onmessage = ws.onerror = ws.onclose = null;
+      connector.setFrameHandler(null);
+      connector.setCloseHandler(null);
     };
     const fail = (what: string) => {
       if (settled) return;
       settled = true;
       cleanup();
       try {
-        ws.close();
+        connector.close();
       } catch {
         // The failed handshake is already unusable.
       }
       reject(new Error(`SSProxy: endpoint hello failed: ${what}`));
     };
 
-    ws.onmessage = (m) => {
+    const onFrame = (frame: string | null) => {
       if (settled) return;
       let ev: SignallingEvent;
       try {
-        if (typeof m.data !== "string") throw new Error("binary first frame");
-        const parsed: unknown = JSON.parse(m.data);
+        if (frame === null) throw new Error("binary first frame");
+        const parsed: unknown = JSON.parse(frame);
         if (parsed === null || typeof parsed !== "object") {
           throw new Error("non-object first frame");
         }
@@ -413,12 +395,14 @@ function waitForEndpointHello(ws: WebSocket): Promise<EndpointHello> {
         provider: { ...ev.from },
       });
     };
-    ws.onerror = () => fail("websocket error");
-    ws.onclose = (e) => fail(`closed before hello (code ${e.code})`);
     const timeoutId = setTimeout(
       () => fail(`timed out after ${ENDPOINT_HELLO_TIMEOUT_MS}ms`),
       ENDPOINT_HELLO_TIMEOUT_MS,
     );
+    connector.setCloseHandler((message) => fail(`closed before hello: ${message}`));
+    // Installing this handler may synchronously drain an already-buffered hello;
+    // timeoutId must therefore be initialized before this call.
+    connector.setFrameHandler(onFrame);
   });
 }
 
@@ -456,6 +440,7 @@ export function subscribeSSProxyShutdown(cb: () => void): () => void {
  */
 export function getSSProxy(
   url: string | URL = DEFAULT_SS_URL,
+  options?: SSConnectorOptions,
 ): Promise<SSProxy> {
   // Share the live instance — or the in-flight attempt, whose proxy is
   // not assigned yet.
@@ -465,7 +450,7 @@ export function getSSProxy(
   // Read the stale-allowed hint before dialing, but never use it to validate
   // this connection or filter its events. The server hello below replaces it.
   readIdentityHint();
-  const promise = connectSSProxy(url).then(
+  const promise = connectSSProxy(url, options).then(
     (proxy) => {
       // A discarded logout/401 attempt must neither repopulate the cleared
       // identity cache nor publish itself; closeSSProxy() closes its result.
@@ -495,11 +480,19 @@ export function getSSProxy(
  */
 export function connectSSProxy(
   url: string | URL = DEFAULT_SS_URL,
+  options?: SSConnectorOptions,
 ): Promise<SSProxy> {
-  return connectWebSocket(url).then(async (ws) => {
-    const hello = await waitForEndpointHello(ws);
-    return new SSProxy(ws, hello.endpoint, hello.provider);
-  });
+  return (async () => {
+    const connector = new WorkerConnectorClient();
+    try {
+      await connector.connect(String(url), options);
+      const hello = await waitForEndpointHello(connector);
+      return new SSProxy(connector, hello.endpoint, hello.provider);
+    } catch (error) {
+      connector.close();
+      throw error;
+    }
+  })();
 }
 
 /**

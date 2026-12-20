@@ -390,10 +390,9 @@ export class SipTunnel {
         this.pendingWrites.push({ envelope, resolve, reject });
       });
     }
-    if (!this.writeEnvelope(envelope)) {
-      return Promise.reject(new Error("The SIP tunnel write failed"));
-    }
-    return Promise.resolve();
+    // A postMessage is not a successful network write. Resolve only after the
+    // connector reports that WebSocket/WebTransport accepted this exact frame.
+    return this.writeEnvelope(envelope);
   }
 
   getWriteStream(): WritableStream<SipTunnelEnvelope> {
@@ -502,7 +501,7 @@ export class SipTunnel {
       const reply = this.awaitReply(msgId, this.timings.registerReplyTimeoutMs);
       // The subscriber id is the transport's to stamp: in the sip channel it
       // is the session's authenticated identity, never the wire value.
-      this.writeRaw({
+      void this.writeRaw({
         from: {}, ttl: DEFAULT_TTL,
         to: {},
         msgId,
@@ -514,7 +513,7 @@ export class SipTunnel {
             username: "",
           },
         },
-      });
+      }).catch(() => {});
       const ev = await reply;
       if (this.stopped) return;
       const result = ev?.s2CEv?.registerResult;
@@ -567,14 +566,16 @@ export class SipTunnel {
     const pending = this.pendingWrites;
     this.pendingWrites = [];
     for (const write of pending) {
-      if (this.writeEnvelope(write.envelope)) write.resolve();
-      else write.reject(new Error("The SIP tunnel write failed"));
+      void this.writeEnvelope(write.envelope).then(
+        () => write.resolve(),
+        () => write.reject(new Error("The SIP tunnel write failed")),
+      );
     }
   }
 
   private sendKeepAlive(): void {
     if (this.self === null) return;
-    this.writeRaw({
+    void this.writeRaw({
       from: {}, ttl: DEFAULT_TTL,
       to: {},
       msgId: this.randomUUID(),
@@ -584,15 +585,15 @@ export class SipTunnel {
           subscriberId: this.self,
         },
       },
-    });
+    }).catch(() => {});
   }
 
   private sendHello(): void {
-    this.writeEnvelope({
+    void this.writeEnvelope({
       deliveryId: this.deliveryId,
       hello:
         this.supersedes !== undefined ? { replaces: this.supersedes } : {},
-    });
+    }).catch(() => {});
     if (this.helloTimer === null && !this.helloAcked) {
       this.helloTimer = setInterval(() => {
         if (this.helloAcked) {
@@ -615,7 +616,7 @@ export class SipTunnel {
     const msgId = this.randomUUID();
     const seq = this.nextProbeSeq;
     this.probe = { msgId, seq };
-    this.writeRaw({
+    void this.writeRaw({
       from: {}, ttl: DEFAULT_TTL,
       to: {},
       msgId,
@@ -625,7 +626,7 @@ export class SipTunnel {
         toSubscriber: WELLKNOWN_SIP_USER_ID,
         ping: { pingId: this.probePingId, sequenceNumber: seq, ackSequenceNumber: 0 },
       },
-    });
+    }).catch(() => {});
     if (this.probeTimeoutTimer !== null) clearTimeout(this.probeTimeoutTimer);
     this.probeTimeoutTimer = setTimeout(() => {
       this.probeTimeoutTimer = null;
@@ -677,7 +678,7 @@ export class SipTunnel {
         arp.channelId === WELLKNOWN_CH_ID_SIP &&
         arp.subscriberId === this.self
       ) {
-        this.writeRaw({
+        void this.writeRaw({
           from: {}, ttl: DEFAULT_TTL,
           to: ev.from,
           msgId: this.randomUUID(),
@@ -692,7 +693,7 @@ export class SipTunnel {
               epAddr: { ...this.proxy.endpoint },
             },
           },
-        });
+        }).catch(() => {});
       }
       return;
     }
@@ -772,14 +773,14 @@ export class SipTunnel {
     if (envelope.ping !== undefined) {
       // The service's delivery probe: answered at once, never gated on the
       // service's own availability status.
-      this.writeEnvelope({
+      void this.writeEnvelope({
         deliveryId: this.deliveryId,
         pong: {
           pingId: envelope.ping.pingId,
           sequenceNumber: envelope.ping.sequenceNumber,
           ackSequenceNumber: envelope.ping.sequenceNumber + 1,
         },
-      });
+      }).catch(() => {});
       return;
     }
     if (envelope.credentialsResult !== undefined) {
@@ -818,22 +819,25 @@ export class SipTunnel {
     };
   }
 
-  private writeEnvelope(envelope: SipTunnelEnvelope): boolean {
+  private writeEnvelope(envelope: SipTunnelEnvelope): Promise<void> {
     return this.writeRaw(this.c2cEvent(envelope));
   }
 
-  private writeRaw(ev: SignallingEvent): boolean {
-    if (this.stopped || this.proxy.destroyed) return false;
+  private writeRaw(ev: SignallingEvent): Promise<void> {
+    if (this.stopped || this.proxy.destroyed) {
+      return Promise.reject(new Error("The SIP tunnel is closed"));
+    }
     try {
-      this.proxy.sendNow(ev);
-      return true;
-    } catch {
-      return false;
+      return this.proxy.send(ev);
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
     }
   }
 
   private sendBye(): void {
     if (this.self === null) return;
-    this.writeEnvelope({ deliveryId: this.deliveryId, bye: true });
+    void this.writeEnvelope({ deliveryId: this.deliveryId, bye: true }).catch(
+      () => {},
+    );
   }
 }
