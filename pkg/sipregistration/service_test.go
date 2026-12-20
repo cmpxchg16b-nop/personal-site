@@ -709,10 +709,9 @@ func TestServiceOutboundOwnershipAndCredentialReplacement(t *testing.T) {
 	bridge.waitEvent(t, "accepted before replacement", callStateEvent(callID, "origin", "accepted"))
 	// Delete/Close increment revision before cancelWorker. Runtime-pointer
 	// matching must still terminate the older leased call, not a replacement.
-	manager.mu.Lock()
-	current.revision++
-	manager.mu.Unlock()
-	manager.cancelWorker(current)
+	if err := manager.Delete("user-alice", current.credential.ID); err != nil {
+		t.Fatal(err)
+	}
 	ended := bridge.waitEvent(t, "replacement terminal event", callStateEvent(callID, "origin", "ended"))
 	if ended.call.Reason != "credential replaced" && ended.call.Reason != "credential unavailable" {
 		t.Fatalf("replacement reason = %q", ended.call.Reason)
@@ -900,7 +899,15 @@ func TestServiceInboundCancelTimeoutAndDisconnect(t *testing.T) {
 		bridge := newServiceFakeBridge("tab-one")
 		service, _, current, runtime, _, _ := newServiceForTest(t, bridge, WithRingTimeout(15*time.Millisecond))
 		dialog := newServiceFakeServerDialog()
-		callID, done := startServiceInbound(t, service, current, runtime, dialog)
+		done := make(chan struct{})
+		go func() {
+			service.serveInboundInvite(current.credential, runtime, current.revision, dialog)
+			close(done)
+		}()
+		ringing := bridge.waitEvent(t, "short-deadline ringing", func(event serviceRecordedEvent) bool {
+			return event.fanout && event.call != nil && event.call.State == "ringing"
+		})
+		callID := ringing.call.CallId
 		bridge.waitEvent(t, "ring-timeout terminal event", callStateEvent(callID, "tab-one", "cancelled"))
 		waitServiceRoutine(t, done, "ring-timeout serve return")
 		if codes := dialog.responseCodes(); len(codes) != 1 || codes[0] != statusTemporarilyUnavailable {
@@ -1117,10 +1124,9 @@ func TestServiceMessageSendResultsAndInboundStatus(t *testing.T) {
 }
 
 func currentCredentialForTest(service *Service) Credential {
-	service.manager.mu.RLock()
-	defer service.manager.mu.RUnlock()
-	for _, current := range service.manager.entries {
-		return cloneCredential(current.credential)
+	credentials := service.manager.List("user-alice")
+	if len(credentials) != 0 {
+		return credentials[0]
 	}
 	return Credential{}
 }

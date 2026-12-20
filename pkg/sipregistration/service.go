@@ -343,11 +343,7 @@ func NewService(manager *Manager, logger *slog.Logger, options ...ServiceOption)
 		option(service)
 	}
 	if manager != nil {
-		manager.mu.Lock()
-		previous := manager.service
-		manager.service = service
-		closed := manager.closed
-		manager.mu.Unlock()
+		previous, closed := manager.installService(service)
 		if previous != nil && previous != service {
 			previous.Close()
 		}
@@ -501,11 +497,7 @@ func (s *Service) Close() error {
 		}
 		<-s.workerDone
 		if s.manager != nil {
-			s.manager.mu.Lock()
-			if s.manager.service == s {
-				s.manager.service = nil
-			}
-			s.manager.mu.Unlock()
+			s.manager.detachService(s)
 		}
 	})
 	return nil

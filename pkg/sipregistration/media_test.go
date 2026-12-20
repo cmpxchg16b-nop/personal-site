@@ -967,7 +967,7 @@ func connectPionBrowserUsingMux(t *testing.T, selection negotiatedSelection, onT
 	var pc *webrtc.PeerConnection
 	var err error
 	if len(extraInterceptors) == 0 && selection.DTMF == nil {
-		pc, err = webrtc.NewPeerConnection(webrtc.Configuration{})
+		pc, err = webrtc.NewAPI(webrtc.WithSettingEngine(loopbackBrowserSettings())).NewPeerConnection(webrtc.Configuration{})
 	} else {
 		engine := &webrtc.MediaEngine{}
 		if err := engine.RegisterDefaultCodecs(); err != nil {
@@ -986,6 +986,7 @@ func connectPionBrowserUsingMux(t *testing.T, selection negotiatedSelection, onT
 			registry.Add(factory)
 		}
 		pc, err = webrtc.NewAPI(
+			webrtc.WithSettingEngine(loopbackBrowserSettings()),
 			webrtc.WithMediaEngine(engine),
 			webrtc.WithInterceptorRegistry(registry),
 		).NewPeerConnection(webrtc.Configuration{})

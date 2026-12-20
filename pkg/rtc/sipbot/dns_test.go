@@ -8,6 +8,7 @@ package sipbot
 
 import (
 	"context"
+	"errors"
 	"net"
 	"slices"
 	"strconv"
@@ -113,14 +114,9 @@ func newFakeDNS(t *testing.T, aNames map[string][]string, srvNames map[string][]
 	f := &fakeDNS{aNames: aNames, srvNames: srvNames, truncate: truncate}
 	mux := dns.NewServeMux()
 	mux.HandleFunc(".", f.serve)
-	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	udpConn, tcpLn, err := listenDNSPair("127.0.0.1", net.ListenPacket, net.Listen)
 	if err != nil {
-		t.Fatalf("the fake DNS's UDP socket: %v", err)
-	}
-	port := udpConn.LocalAddr().(*net.UDPAddr).Port
-	tcpLn, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-	if err != nil {
-		t.Fatalf("the fake DNS's TCP socket: %v", err)
+		t.Fatalf("the fake DNS's sockets: %v", err)
 	}
 	f.addr = udpConn.LocalAddr().String()
 	f.udp = &dns.Server{PacketConn: udpConn, Net: "udp", Handler: mux}
@@ -132,6 +128,63 @@ func newFakeDNS(t *testing.T, aNames map[string][]string, srvNames map[string][]
 		_ = f.tcp.Shutdown()
 	})
 	return f
+}
+
+func TestListenDNSPairRetriesWholePairAfterTCPConflict(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	port := occupied.Addr().(*net.TCPAddr).Port
+	firstUDP, err := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	attempts := 0
+	udpConn, tcpLn, err := listenDNSPair("127.0.0.1", func(network, address string) (net.PacketConn, error) {
+		attempts++
+		if attempts == 1 {
+			return firstUDP, nil
+		}
+		return net.ListenPacket(network, address)
+	}, net.Listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+	defer tcpLn.Close()
+	if attempts < 2 {
+		t.Fatalf("bind attempts = %d, want retry after TCP conflict", attempts)
+	}
+	if err := firstUDP.Close(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("first UDP socket was not released: %v", err)
+	}
+	if udpConn.LocalAddr().(*net.UDPAddr).Port != tcpLn.Addr().(*net.TCPAddr).Port {
+		t.Fatalf("UDP/TCP ports differ: %v / %v", udpConn.LocalAddr(), tcpLn.Addr())
+	}
+}
+
+func TestListenDNSPairReturnsOtherErrorsAndClosesUDP(t *testing.T) {
+	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	injected := errors.New("injected TCP listen failure")
+	tcpCalls := 0
+	_, _, err = listenDNSPair("127.0.0.1", func(_, _ string) (net.PacketConn, error) {
+		return udpConn, nil
+	}, func(_, _ string) (net.Listener, error) {
+		tcpCalls++
+		return nil, injected
+	})
+	if !errors.Is(err, injected) || tcpCalls != 1 {
+		t.Fatalf("listenDNSPair error = %v, TCP calls = %d", err, tcpCalls)
+	}
+	if err := udpConn.Close(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("UDP socket was not released after TCP error: %v", err)
+	}
 }
 
 // serve answers one query from the tables.

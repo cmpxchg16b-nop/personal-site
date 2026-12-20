@@ -39,11 +39,13 @@ package sipbot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -150,6 +152,40 @@ func normalizeDNSResAddr(s string) (string, error) {
 // attempts budget.
 const upstreamExchangeTimeout = 5 * time.Second
 
+const dnsSocketBindAttempts = 16
+
+type listenPacketFunc func(network, address string) (net.PacketConn, error)
+type listenFunc func(network, address string) (net.Listener, error)
+
+// listenDNSPair reserves one loopback port for both DNS transports. UDP and
+// TCP have independent port namespaces, so a successful UDP bind says nothing
+// about TCP availability. Retry the whole pair on EADDRINUSE and never leak the
+// UDP half of a failed attempt.
+func listenDNSPair(host string, listenPacket listenPacketFunc, listen listenFunc) (net.PacketConn, net.Listener, error) {
+	var lastErr error
+	for range dnsSocketBindAttempts {
+		udpConn, err := listenPacket("udp", net.JoinHostPort(host, "0"))
+		if err != nil {
+			return nil, nil, fmt.Errorf("listen DNS UDP socket: %w", err)
+		}
+		udpAddr, ok := udpConn.LocalAddr().(*net.UDPAddr)
+		if !ok {
+			_ = udpConn.Close()
+			return nil, nil, fmt.Errorf("listen DNS UDP socket returned %T", udpConn.LocalAddr())
+		}
+		tcpLn, err := listen("tcp", net.JoinHostPort(host, strconv.Itoa(udpAddr.Port)))
+		if err == nil {
+			return udpConn, tcpLn, nil
+		}
+		_ = udpConn.Close()
+		lastErr = err
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			return nil, nil, fmt.Errorf("listen DNS TCP socket: %w", err)
+		}
+	}
+	return nil, nil, fmt.Errorf("listen DNS TCP socket after %d attempts: %w", dnsSocketBindAttempts, lastErr)
+}
+
 // filteringResolver is the bot's family-filtering DNS reverse proxy: one
 // per bot (shared by every account — the filter is stateless), bound to
 // an ephemeral loopback port, relaying to the configured upstream
@@ -176,17 +212,9 @@ func startFilteringResolver(pref IPPreference, upstreamResAddr string) (*filteri
 	mux := dns.NewServeMux()
 	mux.HandleFunc(".", r.serveDNS)
 
-	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	udpConn, tcpLn, err := listenDNSPair("127.0.0.1", net.ListenPacket, net.Listen)
 	if err != nil {
-		return nil, fmt.Errorf("the filtering DNS proxy's UDP socket: %w", err)
-	}
-	port := udpConn.LocalAddr().(*net.UDPAddr).Port
-	// The Go resolver retries a truncated UDP answer over TCP, on the
-	// same port.
-	tcpLn, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-	if err != nil {
-		_ = udpConn.Close()
-		return nil, fmt.Errorf("the filtering DNS proxy's TCP socket: %w", err)
+		return nil, fmt.Errorf("start filtering DNS proxy: %w", err)
 	}
 	r.udp = &dns.Server{PacketConn: udpConn, Net: "udp", Handler: mux}
 	r.tcp = &dns.Server{Listener: tcpLn, Net: "tcp", Handler: mux}

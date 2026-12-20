@@ -163,8 +163,9 @@ transaction.
   ±20% jitter.
 - Editing any enabled field, or disable → enable, replaces the worker. The old
   worker is cancelled, its calls are terminated, its in-flight attempt ends,
-  and its de-REGISTER completes before the new worker starts. AOR-bucket locks
-  reserve the old and target identities throughout this wait.
+  and its de-REGISTER completes before the new worker starts. The manager actor
+  reserves the old and target identities throughout this wait without holding a
+  lock across network I/O; see [sip-registration-actor-design.md](sip-registration-actor-design.md).
 - Disable and delete stop future attempts, cancel that exact runtime's calls,
   and remove reachability immediately. The runtime's operation context is
   cancelled before unregister, but its listener remains alive until the

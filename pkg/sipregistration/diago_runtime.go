@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -39,6 +40,13 @@ type diagoRuntime struct {
 }
 
 func newDiagoRuntime(credential Credential, manager *Manager) (runtime, error) {
+	return newDiagoRuntimeContext(context.Background(), credential, manager)
+}
+
+func newDiagoRuntimeContext(ctx context.Context, credential Credential, manager *Manager) (runtime, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dialHost := strings.Trim(credential.registrarHost, "[]")
 	port := credential.registrarPort
 	if port == 0 {
@@ -64,13 +72,24 @@ func newDiagoRuntime(credential Credential, manager *Manager) (runtime, error) {
 		return nil, err
 	}
 	stackCtx, stopServing := context.WithCancel(context.Background())
+	// Cancel setup with the worker, but detach that callback before handing out
+	// the runtime. Worker cancellation initiates de-REGISTER; the listener must
+	// stay alive until that transaction has finished.
+	stopSetupCancellation := context.AfterFunc(ctx, stopServing)
+	// Every setup return releases the callback; the successful handoff below
+	// explicitly stops it before worker cancellation can affect live serving.
+	defer stopSetupCancellation()
 	operationCtx, stopOperations := context.WithCancel(stackCtx)
 	closeStack := func() {
 		stopOperations()
 		stopServing()
 		_ = ua.Close()
 	}
-	bindHost := sourceAddressFor(dialHost, port)
+	bindHost := sourceAddressForContext(ctx, dialHost, port)
+	if err := ctx.Err(); err != nil {
+		closeStack()
+		return nil, err
+	}
 	mediaBindIP := net.ParseIP(bindHost)
 	if mediaBindIP == nil || mediaBindIP.IsUnspecified() {
 		network := "ip4"
@@ -123,6 +142,16 @@ func newDiagoRuntime(credential Credential, manager *Manager) (runtime, error) {
 		closeStack()
 		return nil, fmt.Errorf("start SIP listener: %w", err)
 	}
+	if credential.Transport == TransportUDP {
+		if err := waitDiagoUDPConnection(ctx, ua, bindHost); err != nil {
+			closeStack()
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		closeStack()
+		return nil, err
+	}
 
 	scheme := "sip"
 	if credential.Transport == TransportTLS {
@@ -137,7 +166,7 @@ func newDiagoRuntime(credential Credential, manager *Manager) (runtime, error) {
 		Port:      port,
 		UriParams: params,
 	}
-	transaction, err := dg.RegisterTransaction(context.Background(), recipient, diago.RegisterOptions{
+	transaction, err := dg.RegisterTransaction(ctx, recipient, diago.RegisterOptions{
 		Username:  credential.Username,
 		Password:  credential.Password,
 		ProxyHost: net.JoinHostPort(dialHost, strconv.Itoa(port)),
@@ -156,7 +185,43 @@ func newDiagoRuntime(credential Credential, manager *Manager) (runtime, error) {
 	// Keep the Contact user equal to the AOR user even if the UA default changes.
 	transaction.Origin.Contact().Address.User = credential.Username
 	runtime.transaction = transaction
+	if !stopSetupCancellation() {
+		closeStack()
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		closeStack()
+		return nil, err
+	}
 	return runtime, nil
+}
+
+// waitDiagoUDPConnection closes Diago's startup gap: ListenReady fires after
+// the socket bind but before sipgo's ServeUDP registers that socket in its
+// connection pool. A first REGISTER/INVITE must not attempt a second bind of
+// the same local address while that registration is still in flight.
+func waitDiagoUDPConnection(ctx context.Context, ua *sipgo.UserAgent, bindHost string) error {
+	ctx, cancel := context.WithTimeout(ctx, defaultAttemptTimeout)
+	defer cancel()
+	pool := ua.TransportLayer().Pool("udp")
+	if pool == nil {
+		return errors.New("SIP UDP transport has no connection pool")
+	}
+	for {
+		ports := ua.TransportLayer().ListenPorts("udp")
+		if len(ports) == 1 {
+			address := net.JoinHostPort(bindHost, strconv.Itoa(ports[0]))
+			if connection := pool.Get(address); connection != nil {
+				_, _ = connection.TryClose()
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("wait for SIP UDP listener connection: %w", ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
 }
 
 func (r *diagoRuntime) Register(ctx context.Context) error {
@@ -195,18 +260,18 @@ func defaultRegistrarPort(transport Transport) int {
 // the registrar. A UDP dial performs route selection without sending traffic;
 // that answer is also appropriate for TCP/TLS/WS listener binding.
 func sourceAddressFor(host string, port int) string {
+	return sourceAddressForContext(context.Background(), host, port)
+}
+
+func sourceAddressForContext(ctx context.Context, host string, port int) string {
 	bareHost := strings.Trim(host, "[]")
 	fallback := "0.0.0.0"
 	if ip := net.ParseIP(bareHost); ip != nil && ip.To4() == nil {
 		fallback = "::"
 	}
-	address, err := net.ResolveUDPAddr("udp", net.JoinHostPort(bareHost, strconv.Itoa(port)))
-	if err != nil || address.IP == nil {
-		return fallback
-	}
-	connection, err := net.DialUDP("udp", nil, address)
+	connection, err := (&net.Dialer{}).DialContext(ctx, "udp", net.JoinHostPort(bareHost, strconv.Itoa(port)))
 	if err != nil {
-		if address.IP.To4() == nil {
+		if ip := net.ParseIP(bareHost); ip != nil && ip.To4() == nil {
 			return "::"
 		}
 		return fallback

@@ -199,6 +199,7 @@ func TestDiagoRuntimeRegisterRefreshRouteAndUnregister(t *testing.T) {
 	t.Cleanup(func() { _ = manager.Close() })
 	defer func() {
 		if t.Failed() {
+			_ = manager.Close()
 			t.Logf("manager credentials: %+v", manager.List("user-alice"))
 			t.Logf("SIP logs:\n%s", logs.String())
 		}
@@ -256,11 +257,20 @@ func TestDiagoRuntimeRegisterRefreshRouteAndUnregister(t *testing.T) {
 
 func TestDiagoRuntimeOutboundMessageUsesPinnedProxyAndOwnedDigest(t *testing.T) {
 	registrar := newLoopbackRegistrar(t)
-	manager := NewManager(slog.New(slog.DiscardHandler))
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	manager := NewManager(logger)
 	manager.registrationExpiry = time.Minute
 	manager.attemptTimeout = time.Second
 	manager.unregisterTimeout = time.Second
 	t.Cleanup(func() { _ = manager.Close() })
+	defer func() {
+		if t.Failed() {
+			_ = manager.Close()
+			t.Logf("manager credentials: %+v", manager.List("user-alice"))
+			t.Logf("SIP logs:\n%s", logs.String())
+		}
+	}()
 
 	created, err := manager.Create("user-alice", Input{
 		Server: registrar.address, Username: "1001", Password: "secret", Transport: TransportUDP, Enabled: true,

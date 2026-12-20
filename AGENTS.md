@@ -62,6 +62,22 @@ execution diaries in notes. Record only key decisions, outcomes, and risks.
 - Penalty for any recurrence: manually check every line of text in all past
   commits without scripts until you are 100% certain that no problems remain.
 
+## Concurrency and ownership
+
+- Treat mutex-heavy synchronization as a design defect, not a puzzle to solve by
+  adding more locks. Do not build protocols out of nested mutexes, lock ordering,
+  or locks held across network waits.
+- For shared mutable state with multiple callbacks or lifecycles, prefer one
+  actor goroutine that exclusively owns the state and receives every operation
+  through a service channel. Use explicit request/reply and completion messages;
+  return snapshots rather than exposing mutable state.
+- Keep blocking I/O and external callbacks outside the actor. Workers report
+  results back through its channel, and shutdown must drain or reject queued work
+  deterministically without reintroducing hidden lock ownership.
+- A small lock around one trivial, self-contained value is acceptable only when
+  an actor would add no useful ownership boundary. Never extend a lock simply to
+  preserve an already complicated locking scheme: refactor the ownership first.
+
 ## Code-review rules
 
 1. Reviews must not be overly theoretical. Every reported issue must be

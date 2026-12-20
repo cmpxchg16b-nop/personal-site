@@ -14,6 +14,7 @@ import (
 	"github.com/emiago/diago"
 	"github.com/emiago/diago/media"
 	diagosdp "github.com/emiago/diago/media/sdp"
+	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
@@ -287,6 +288,18 @@ func registerBrowserCodec(engine *webrtc.MediaEngine, codec rtpCodec, kind strin
 	return nil
 }
 
+// loopbackBrowserSettings makes the nil-mux/local-only path deterministic. The
+// default Pion gatherer otherwise advertises every host interface and starts
+// mDNS, producing large numbers of unusable candidate pairs in tests and local
+// fixtures. An explicit production UDPMux supplies its own independent policy.
+func loopbackBrowserSettings() webrtc.SettingEngine {
+	var settings webrtc.SettingEngine
+	settings.SetIncludeLoopbackCandidate(true)
+	settings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
+	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	return settings
+}
+
 func newBrowserMedia(
 	offer webrtc.SessionDescription,
 	selection negotiatedSelection,
@@ -320,6 +333,9 @@ func newBrowserMedia(
 		return nil, fmt.Errorf("register browser interceptors: %w", err)
 	}
 	settings := udpMux.SettingEngine()
+	if udpMux == nil {
+		settings = loopbackBrowserSettings()
+	}
 	// An actpass browser offer receives setup:active, allowing answer and DTLS
 	// handshake to proceed in parallel. Explicit remote roles still take priority.
 	if err := settings.SetAnsweringDTLSRole(webrtc.DTLSRoleClient); err != nil {

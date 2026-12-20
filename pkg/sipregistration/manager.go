@@ -4,14 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"log/slog"
 	"math/rand/v2"
-	"sort"
 	"sync"
 	"time"
-
-	"github.com/google/uuid"
 )
 
 const (
@@ -22,7 +18,6 @@ const (
 	defaultRetryMax           = time.Minute
 	defaultMaxPerUser         = 8
 	defaultMaxCredentials     = 64
-	aorLockBuckets            = 256
 )
 
 // runtime is one SIP protocol stack and one REGISTER transaction. A runtime is
@@ -36,37 +31,36 @@ type runtime interface {
 	Close() error
 }
 
-type runtimeFactory func(Credential, *Manager) (runtime, error)
+// runtimeFactory receives the worker's setup context. Implementations must
+// honor cancellation during construction, but a successfully returned runtime
+// owns an independent serving lifetime so de-REGISTER can run before Close.
+type runtimeFactory func(context.Context, Credential, *Manager) (runtime, error)
 
 type credentialKey struct {
 	ownerID string
 	id      string
 }
 
+// entry is actor-owned state. Tests may seed one before concurrent operations;
+// runtime code must use manager commands instead of accessing these fields.
 type entry struct {
-	lifecycle sync.Mutex
-
 	key        credentialKey
-	credential Credential // guarded by Manager.mu
-	revision   uint64     // guarded by Manager.mu
-	runtime    runtime    // guarded by Manager.mu
+	credential Credential
+	revision   uint64
+	runtime    runtime
 	cancel     context.CancelFunc
 	done       chan struct{}
 }
 
 // Manager is the in-memory authority for credentials, observed registration
-// state, and the canonical AOR → user/credential routing table. Network I/O is
-// never performed while mu is held; entry.lifecycle serializes replacements of
-// the same account without blocking operations on other users.
+// state, and the canonical AOR → user/credential routing table. All mutable
+// fields below the worker group belong to runActor. Blocking SIP work is done
+// by credential workers and lifecycle goroutines, never by the actor itself.
 type Manager struct {
 	logger *slog.Logger
 
-	mu       sync.RWMutex
-	entries  map[credentialKey]*entry
-	aors     map[string]credentialKey
-	closed   bool
-	aorLocks [aorLockBuckets]sync.Mutex
-
+	commands  chan managerCommand
+	actorDone chan struct{}
 	closeOnce sync.Once
 	workers   sync.WaitGroup
 
@@ -81,19 +75,35 @@ type Manager struct {
 
 	maxPerUser     int
 	maxCredentials int
-	service        *Service // guarded by mu; installed by NewService
+
+	// Actor-owned state. Keeping these records in Manager preserves the package's
+	// test fixtures; production access goes through managerCommand messages.
+	entries         map[credentialKey]*entry
+	aors            map[string]credentialKey
+	reservedAORs    map[string]credentialKey
+	busyEntries     map[credentialKey]bool
+	pending         []managerCommand
+	activeLifecycle int
+	closed          bool
+	resourcesClosed bool
+	closeReply      chan managerResult
+	stopActor       bool
+	service         *Service
 }
 
-// NewManager constructs an empty in-memory manager. Credentials begin their
-// REGISTER lifecycle when created enabled; no process-wide SIP account exists.
+// NewManager constructs an empty in-memory manager and starts its state actor.
 func NewManager(logger *slog.Logger) *Manager {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	m := &Manager{
 		logger:             logger,
+		commands:           make(chan managerCommand),
+		actorDone:          make(chan struct{}),
 		entries:            make(map[credentialKey]*entry),
 		aors:               make(map[string]credentialKey),
+		reservedAORs:       make(map[string]credentialKey),
+		busyEntries:        make(map[credentialKey]bool),
 		now:                time.Now,
 		attemptTimeout:     defaultAttemptTimeout,
 		unregisterTimeout:  defaultUnregisterTimeout,
@@ -104,64 +114,11 @@ func NewManager(logger *slog.Logger) *Manager {
 		maxPerUser:         defaultMaxPerUser,
 		maxCredentials:     defaultMaxCredentials,
 	}
-
-	m.newRuntime = func(credential Credential, manager *Manager) (runtime, error) {
-		return newDiagoRuntime(credential, manager)
+	m.newRuntime = func(ctx context.Context, credential Credential, manager *Manager) (runtime, error) {
+		return newDiagoRuntimeContext(ctx, credential, manager)
 	}
+	go m.runActor()
 	return m
-}
-
-// List returns only owner's credentials, ordered deterministically. Returned
-// values are copies; callers cannot mutate manager state.
-func (m *Manager) List(ownerID string) []Credential {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	credentials := make([]Credential, 0)
-	for _, current := range m.entries {
-		if current.key.ownerID != ownerID {
-			continue
-		}
-		credentials = append(credentials, cloneCredential(current.credential))
-	}
-	sort.Slice(credentials, func(i, j int) bool {
-		if credentials[i].SIPURI == credentials[j].SIPURI {
-			return credentials[i].ID < credentials[j].ID
-		}
-		return credentials[i].SIPURI < credentials[j].SIPURI
-	})
-	return credentials
-}
-
-// Get returns one credential only when it belongs to ownerID.
-func (m *Manager) Get(ownerID, id string) (Credential, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	current, ok := m.entries[credentialKey{ownerID: ownerID, id: id}]
-	if !ok {
-		return Credential{}, ErrNotFound
-	}
-	return cloneCredential(current.credential), nil
-}
-
-// LookupAOR resolves a SIP URI to its owning user and credential. The mapping
-// exists for configured credentials (including disabled ones), so inbound
-// signaling can distinguish an unknown AOR from a known but offline account.
-func (m *Manager) LookupAOR(rawURI string) (Credential, bool) {
-	aor, err := canonicalURI(rawURI)
-	if err != nil {
-		return Credential{}, false
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	key, ok := m.aors[aor]
-	if !ok {
-		return Credential{}, false
-	}
-	current, ok := m.entries[key]
-	if !ok {
-		return Credential{}, false
-	}
-	return cloneCredential(current.credential), true
 }
 
 func canonicalURI(raw string) (string, error) {
@@ -175,221 +132,9 @@ func canonicalURI(raw string) (string, error) {
 	return canonicalAOR(uri.User, uri.Host), nil
 }
 
-// Create stores a credential and, when enabled, starts its asynchronous
-// registration worker. A successful Create means the desired configuration is
-// authoritative, not that the remote registrar has accepted it.
-func (m *Manager) Create(ownerID string, input Input) (Credential, error) {
-	if ownerID == "" {
-		return Credential{}, fmt.Errorf("%w: owner is required", ErrInvalidInput)
-	}
-	normalized, err := normalizeInput(input)
-	if err != nil {
-		return Credential{}, err
-	}
-	normalized.OwnerID = ownerID
-	key := credentialKey{ownerID: ownerID, id: uuid.NewString()}
-	normalized.ID = key.id
-	normalized.OwnerID = ownerID
-	normalized.Registration = Registration{State: RegistrationDisabled}
-	if normalized.Enabled {
-		normalized.Registration.State = RegistrationRegistering
-	}
-	current := &entry{key: key, credential: normalized, revision: 1}
-
-	unlockAOR := m.lockAORs(normalized.SIPURI)
-	defer unlockAOR()
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return Credential{}, ErrClosed
-	}
-	if _, exists := m.aors[normalized.SIPURI]; exists {
-		m.mu.Unlock()
-		return Credential{}, ErrConflict
-	}
-	ownerCredentials := 0
-	for existingKey := range m.entries {
-		if existingKey.ownerID == ownerID {
-			ownerCredentials++
-		}
-	}
-	if ownerCredentials >= m.maxPerUser || len(m.entries) >= m.maxCredentials {
-		m.mu.Unlock()
-		return Credential{}, ErrQuota
-	}
-	m.entries[key] = current
-	m.aors[normalized.SIPURI] = key
-	if normalized.Enabled {
-		m.startWorkerLocked(current)
-	}
-	result := cloneCredential(current.credential)
-	m.mu.Unlock()
-	return result, nil
-}
-
-// Update replaces the desired configuration. Blank passwords retain the stored
-// secret. Every update restarts an enabled registration: the old worker and its
-// de-REGISTER finish before the replacement starts. AOR-bucket lifecycle locks
-// reserve both old and target identities throughout that wait.
-func (m *Manager) Update(ownerID, id string, input Input) (Credential, error) {
-	// Validate everything except password/enabled inheritance before taking locks.
-	normalized, err := normalizeInput(input)
-	if err != nil {
-		return Credential{}, err
-	}
-	normalized.OwnerID = ownerID
-	key := credentialKey{ownerID: ownerID, id: id}
-	m.mu.RLock()
-	current := m.entries[key]
-	m.mu.RUnlock()
-	if current == nil {
-		return Credential{}, ErrNotFound
-	}
-
-	current.lifecycle.Lock()
-	defer current.lifecycle.Unlock()
-
-	m.mu.RLock()
-	if m.entries[key] != current {
-		m.mu.RUnlock()
-		return Credential{}, ErrNotFound
-	}
-	if m.closed {
-		m.mu.RUnlock()
-		return Credential{}, ErrClosed
-	}
-	if normalized.Password == "" {
-		normalized.Password = current.credential.Password
-	}
-	if input.PreserveEnabled {
-		normalized.Enabled = current.credential.Enabled
-	}
-	oldAOR := current.credential.SIPURI
-	m.mu.RUnlock()
-
-	// Reserve both identities across the de-REGISTER wait. A concurrent create
-	// or update of either AOR cannot slip into that window; unrelated AORs only
-	// share work in the rare case of a hash-bucket collision.
-	unlockAORs := m.lockAORs(oldAOR, normalized.SIPURI)
-	defer unlockAORs()
-	m.mu.RLock()
-	if m.entries[key] != current {
-		m.mu.RUnlock()
-		return Credential{}, ErrNotFound
-	}
-	if m.closed {
-		m.mu.RUnlock()
-		return Credential{}, ErrClosed
-	}
-	if owner, conflict := m.aors[normalized.SIPURI]; conflict && owner != key {
-		m.mu.RUnlock()
-		return Credential{}, ErrConflict
-	}
-	m.mu.RUnlock()
-
-	m.stopWorker(current)
-
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return Credential{}, ErrClosed
-	}
-	if owner, conflict := m.aors[normalized.SIPURI]; conflict && owner != key {
-		m.mu.Unlock()
-		return Credential{}, ErrConflict
-	}
-	normalized.ID = id
-	normalized.Registration = Registration{State: RegistrationDisabled}
-	if normalized.Enabled {
-		normalized.Registration.State = RegistrationRegistering
-	}
-	delete(m.aors, oldAOR)
-	m.aors[normalized.SIPURI] = key
-	current.credential = normalized
-	current.revision++
-	if normalized.Enabled {
-		m.startWorkerLocked(current)
-	}
-	result := cloneCredential(current.credential)
-	m.mu.Unlock()
-	return result, nil
-}
-
-// Delete removes the credential and its AOR route before waiting for the
-// de-REGISTER. Subsequent inbound signaling is therefore logged as unmatched.
-func (m *Manager) Delete(ownerID, id string) error {
-	key := credentialKey{ownerID: ownerID, id: id}
-	m.mu.RLock()
-	current := m.entries[key]
-	m.mu.RUnlock()
-	if current == nil {
-		return ErrNotFound
-	}
-
-	current.lifecycle.Lock()
-	defer current.lifecycle.Unlock()
-	m.mu.RLock()
-	if m.entries[key] != current {
-		m.mu.RUnlock()
-		return ErrNotFound
-	}
-	aor := current.credential.SIPURI
-	m.mu.RUnlock()
-	unlockAOR := m.lockAORs(aor)
-	defer unlockAOR()
-	m.mu.Lock()
-	if m.entries[key] != current {
-		m.mu.Unlock()
-		return ErrNotFound
-	}
-	delete(m.entries, key)
-	delete(m.aors, current.credential.SIPURI)
-	current.revision++
-	m.mu.Unlock()
-	m.stopWorker(current)
-	return nil
-}
-
-// Close removes all routes, stops retries, best-effort de-REGISTERs every
-// account whose REGISTER may have reached a registrar, and closes its SIP stack.
-// It is safe to call more than once.
-func (m *Manager) Close() error {
-	m.closeOnce.Do(func() {
-		m.mu.Lock()
-		m.closed = true
-		entries := make([]*entry, 0, len(m.entries))
-		for key, current := range m.entries {
-			current.revision++
-			entries = append(entries, current)
-			delete(m.entries, key)
-		}
-		clear(m.aors)
-		service := m.service
-		m.mu.Unlock()
-
-		// Stop accepting browser work and terminate calls before any registrar
-		// teardown can remove the runtimes those calls depend on.
-		if service != nil {
-			_ = service.Close()
-		}
-
-		// Cancel every generation before waiting for any unregister. Otherwise N
-		// unresponsive registrars make shutdown take N times the unregister timeout.
-		for _, current := range entries {
-			current.lifecycle.Lock()
-			m.cancelWorker(current)
-		}
-		for _, current := range entries {
-			m.stopWorker(current)
-			current.lifecycle.Unlock()
-		}
-		m.workers.Wait()
-	})
-	return nil
-}
-
-// startWorkerLocked starts one generation. m.mu must be held.
-func (m *Manager) startWorkerLocked(current *entry) {
+// startWorker starts one generation. It is called only by runActor, which also
+// guarantees that Close cannot race a WaitGroup Add against Wait.
+func (m *Manager) startWorker(current *entry) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	current.cancel = cancel
@@ -405,37 +150,27 @@ func (m *Manager) startWorkerLocked(current *entry) {
 }
 
 func (m *Manager) cancelWorker(current *entry) {
-	m.mu.RLock()
-	cancel := current.cancel
-	rt := current.runtime
-	service := m.service
-	m.mu.RUnlock()
-	if operations, ok := rt.(operationRuntime); ok && service != nil {
+	snapshot := m.request(managerCommand{kind: managerCommandWorkerSnapshot, current: current})
+	if operations, ok := snapshot.workerRuntime.(operationRuntime); ok && snapshot.service != nil {
 		// Match the exact runtime pointer, not a newly installed generation with
 		// the same credential ID. Delete/Close may already have bumped revision.
-		service.cancelCallsForRuntime(operations)
+		snapshot.service.cancelCallsForRuntime(operations)
 	}
-	if operations, ok := rt.(interface{ StopOperations() }); ok {
+	if operations, ok := snapshot.workerRuntime.(interface{ StopOperations() }); ok {
 		operations.StopOperations()
 	}
-	if cancel != nil {
-		cancel()
+	if snapshot.cancel != nil {
+		snapshot.cancel()
 	}
 }
 
 func (m *Manager) stopWorker(current *entry) {
 	m.cancelWorker(current)
-	m.mu.RLock()
-	done := current.done
-	m.mu.RUnlock()
-	if done == nil {
-		return
+	snapshot := m.request(managerCommand{kind: managerCommandWorkerSnapshot, current: current})
+	if snapshot.done != nil {
+		<-snapshot.done
 	}
-	<-done
-	m.mu.Lock()
-	current.cancel = nil
-	current.done = nil
-	m.mu.Unlock()
+	m.request(managerCommand{kind: managerCommandClearWorker, current: current, done: snapshot.done})
 }
 
 func (m *Manager) runWorker(ctx context.Context, current *entry, revision uint64, credential Credential) {
@@ -445,11 +180,7 @@ func (m *Manager) runWorker(ctx context.Context, current *entry, revision uint64
 	failures := 0
 	var registeredAt, expiresAt *time.Time
 	defer func() {
-		m.mu.Lock()
-		if current.runtime == rt {
-			current.runtime = nil
-		}
-		m.mu.Unlock()
+		m.request(managerCommand{kind: managerCommandClearRuntime, current: current, runtime: rt})
 		if rt == nil {
 			return
 		}
@@ -470,8 +201,12 @@ func (m *Manager) runWorker(ctx context.Context, current *entry, revision uint64
 	for ctx.Err() == nil {
 		if rt == nil {
 			var err error
-			rt, err = m.newRuntime(credential, m)
+			rt, err = m.newRuntime(ctx, credential, m)
 			if err != nil {
+				if ctx.Err() != nil {
+					rt = nil
+					return
+				}
 				failures++
 				delay := m.retryDelay(failures)
 				m.publishFailure(current, revision, credential, failures, delay, fmt.Errorf("start SIP stack: %w", err), registeredAt, expiresAt)
@@ -481,13 +216,10 @@ func (m *Manager) runWorker(ctx context.Context, current *entry, revision uint64
 				rt = nil
 				continue
 			}
-			m.mu.Lock()
-			currentGeneration := !m.closed && ctx.Err() == nil && m.entries[current.key] == current && current.revision == revision
-			if currentGeneration {
-				current.runtime = rt
-			}
-			m.mu.Unlock()
-			if !currentGeneration {
+			installed := m.request(managerCommand{
+				kind: managerCommandInstallRuntime, current: current, revision: revision, runtime: rt, workerCtx: ctx,
+			}).ok
+			if !installed {
 				return
 			}
 		}
@@ -562,12 +294,7 @@ func (m *Manager) publishFailure(current *entry, revision uint64, credential Cre
 }
 
 func (m *Manager) publish(current *entry, revision uint64, status Registration) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed || m.entries[current.key] != current || current.revision != revision {
-		return
-	}
-	current.credential.Registration = cloneRegistration(status)
+	m.request(managerCommand{kind: managerCommandPublish, current: current, revision: revision, status: status})
 }
 
 func (m *Manager) retryDelay(failures int) time.Duration {
@@ -600,33 +327,5 @@ func waitContext(ctx context.Context, delay time.Duration) bool {
 		return false
 	case <-timer.C:
 		return true
-	}
-}
-
-// lockAORs serializes lifecycle operations that can unregister/register the
-// same SIP identity. Buckets avoid a process-wide network wait while keeping
-// the lock table bounded. Multiple AORs are locked in bucket order to prevent
-// two cross-updates from deadlocking.
-func (m *Manager) lockAORs(aors ...string) func() {
-	buckets := make([]int, 0, len(aors))
-	seen := make(map[int]struct{}, len(aors))
-	for _, aor := range aors {
-		hash := fnv.New32a()
-		_, _ = hash.Write([]byte(aor))
-		bucket := int(hash.Sum32() % aorLockBuckets)
-		if _, duplicate := seen[bucket]; duplicate {
-			continue
-		}
-		seen[bucket] = struct{}{}
-		buckets = append(buckets, bucket)
-	}
-	sort.Ints(buckets)
-	for _, bucket := range buckets {
-		m.aorLocks[bucket].Lock()
-	}
-	return func() {
-		for index := len(buckets) - 1; index >= 0; index-- {
-			m.aorLocks[buckets[index]].Unlock()
-		}
 	}
 }

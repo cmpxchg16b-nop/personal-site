@@ -98,7 +98,7 @@ type fakeRuntimeFactory struct {
 	registerErr error
 }
 
-func (f *fakeRuntimeFactory) new(Credential, *Manager) (runtime, error) {
+func (f *fakeRuntimeFactory) new(context.Context, Credential, *Manager) (runtime, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rt := &fakeRuntime{name: fmt.Sprintf("rt%d", len(f.runtimes)+1), expiry: 80 * time.Millisecond, events: f.events, registerErr: f.registerErr}
@@ -282,7 +282,7 @@ func TestManagerCloseCancelsFactoryRetry(t *testing.T) {
 	m.retryMax = time.Hour
 	m.jitter = func() float64 { return 0.5 }
 	factoryCalls := make(chan struct{}, 1)
-	m.newRuntime = func(Credential, *Manager) (runtime, error) {
+	m.newRuntime = func(context.Context, Credential, *Manager) (runtime, error) {
 		factoryCalls <- struct{}{}
 		return nil, errors.New("cannot bind")
 	}
@@ -306,6 +306,34 @@ func TestManagerCloseCancelsFactoryRetry(t *testing.T) {
 	}
 	if _, err := m.Create("user-alice", testInput("pbx.example", "1002", false)); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Create after Close = %v", err)
+	}
+}
+
+func TestManagerCloseCancelsRuntimeFactory(t *testing.T) {
+	m := NewManager(slog.New(slog.DiscardHandler))
+	factoryStarted := make(chan struct{})
+	m.newRuntime = func(ctx context.Context, _ Credential, _ *Manager) (runtime, error) {
+		close(factoryStarted)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if _, err := m.Create("user-alice", testInput("pbx.example", "1001", true)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-factoryStarted:
+	case <-time.After(time.Second):
+		t.Fatal("runtime factory was not called")
+	}
+	closed := make(chan struct{})
+	go func() {
+		_ = m.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not cancel the runtime factory")
 	}
 }
 
@@ -433,6 +461,30 @@ func TestDeleteReservesAORUntilOldUnregisterFinishes(t *testing.T) {
 		t.Fatal("old unregister did not start")
 	}
 
+	secondDelete := make(chan error, 1)
+	go func() { secondDelete <- m.Delete("user-alice", created.ID) }()
+	select {
+	case err := <-secondDelete:
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("second Delete error = %v, want ErrNotFound", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second Delete waited for the removed entry's de-REGISTER")
+	}
+	secondUpdate := make(chan error, 1)
+	go func() {
+		_, err := m.Update("user-alice", created.ID, testInput("other.example", "1001", true))
+		secondUpdate <- err
+	}()
+	select {
+	case err := <-secondUpdate:
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Update after Delete began error = %v, want ErrNotFound", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Update waited for the removed entry's de-REGISTER")
+	}
+
 	recreated := make(chan error, 1)
 	go func() {
 		_, err := m.Create("user-bob", testInput("pbx.example", "1001", true))
@@ -547,5 +599,155 @@ func TestCredentialQuotaAndPrivateRegistrarAcceptance(t *testing.T) {
 	}
 	if _, err := m.Create("user-bob", testInput("one.example:70000", "1002", false)); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("out-of-range port error = %v", err)
+	}
+}
+
+func TestManagerCloseDuringBlockedUpdateCancelsEveryWorker(t *testing.T) {
+	m, factory := newFakeManager(t)
+	first, err := m.Create("user-alice", testInput("one.example", "1001", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "first worker registered", func() bool {
+		credential, err := m.Get("user-alice", first.ID)
+		return err == nil && credential.Registration.State == RegistrationRegistered && len(factory.all()) == 1
+	})
+	if _, err := m.Create("user-alice", testInput("two.example", "1002", true)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "both workers registered", func() bool {
+		credentials := m.List("user-alice")
+		return len(credentials) == 2 && credentials[0].Registration.State == RegistrationRegistered && credentials[1].Registration.State == RegistrationRegistered
+	})
+	runtimes := factory.all()
+	if len(runtimes) != 2 {
+		t.Fatalf("runtime count = %d, want two", len(runtimes))
+	}
+	for _, rt := range runtimes {
+		rt.unregisterStarted = make(chan struct{}, 1)
+		rt.unregisterRelease = make(chan struct{})
+	}
+	var releaseOnce [2]sync.Once
+	defer func() {
+		for index, rt := range runtimes {
+			releaseOnce[index].Do(func() { close(rt.unregisterRelease) })
+		}
+	}()
+
+	updated := make(chan error, 1)
+	go func() {
+		_, err := m.Update("user-alice", first.ID, testInput("replacement.example", "1001", true))
+		updated <- err
+	}()
+	select {
+	case <-runtimes[0].unregisterStarted:
+	case <-time.After(time.Second):
+		t.Fatal("update did not start the first de-REGISTER")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		_ = m.Close()
+		close(closed)
+	}()
+	select {
+	case <-runtimes[1].unregisterStarted:
+	case <-time.After(time.Second):
+		t.Fatal("Close waited for the updating entry instead of cancelling the other worker")
+	}
+	if credentials := m.List("user-alice"); len(credentials) != 0 {
+		t.Fatalf("credentials visible during Close = %+v, want none", credentials)
+	}
+
+	releaseOnce[0].Do(func() { close(runtimes[0].unregisterRelease) })
+	releaseOnce[1].Do(func() { close(runtimes[1].unregisterRelease) })
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not finish after both de-REGISTERs were released")
+	}
+	select {
+	case err := <-updated:
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("Update crossing Close error = %v, want ErrClosed", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Update did not finish after Close")
+	}
+	if got := len(factory.all()); got != 2 {
+		t.Fatalf("runtime count after Close = %d, want no replacement", got)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("repeated Close: %v", err)
+	}
+}
+
+func TestManagerCloseDrainsDeleteAndRejectsPendingCreate(t *testing.T) {
+	m, factory := newFakeManager(t)
+	created, err := m.Create("user-alice", testInput("pbx.example", "1001", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "registration before delete", func() bool {
+		credential, err := m.Get("user-alice", created.ID)
+		return err == nil && credential.Registration.State == RegistrationRegistered && len(factory.all()) == 1
+	})
+	old := factory.all()[0]
+	old.unregisterStarted = make(chan struct{}, 1)
+	old.unregisterRelease = make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(old.unregisterRelease) })
+
+	deleted := make(chan error, 1)
+	go func() { deleted <- m.Delete("user-alice", created.ID) }()
+	select {
+	case <-old.unregisterStarted:
+	case <-time.After(time.Second):
+		t.Fatal("Delete did not start de-REGISTER")
+	}
+	normalized, err := normalizeInput(testInput("pbx.example", "1001", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := credentialKey{ownerID: "user-bob", id: "pending-create"}
+	normalized.OwnerID = key.ownerID
+	normalized.ID = key.id
+	normalized.Registration = Registration{State: RegistrationRegistering}
+	createdAgain := make(chan managerResult, 1)
+	// Inject in actor order rather than inferring queue state from a sleep. The
+	// Create is pending behind Delete's AOR reservation when Close is received.
+	m.commands <- managerCommand{kind: managerCommandCreate, key: key, credential: normalized, reply: createdAgain}
+	closed := make(chan managerResult, 1)
+	m.commands <- managerCommand{kind: managerCommandClose, reply: closed}
+	select {
+	case result := <-createdAgain:
+		if !errors.Is(result.err, ErrClosed) {
+			t.Fatalf("pending Create error = %v, want ErrClosed", result.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("pending Create was not answered by Close")
+	}
+	releaseOnce.Do(func() { close(old.unregisterRelease) })
+	select {
+	case err := <-deleted:
+		if err != nil {
+			t.Fatalf("Delete crossing Close: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Delete did not drain through Close")
+	}
+	select {
+	case result := <-closed:
+		if result.err != nil {
+			t.Fatalf("Close: %v", result.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not wait for active Delete cleanup")
+	}
+	if got := len(factory.all()); got != 1 {
+		t.Fatalf("runtime count = %d, pending Create started a worker", got)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("public Close after actor shutdown: %v", err)
 	}
 }

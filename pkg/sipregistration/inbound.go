@@ -33,9 +33,7 @@ func (m *Manager) handleRuntimeInboundInvite(runtime *diagoRuntime, dialog *diag
 		status = statusTemporarilyUnavailable
 		phrase = "Temporarily Unavailable"
 	} else {
-		m.mu.RLock()
-		service = m.service
-		m.mu.RUnlock()
+		service = m.serviceSnapshot()
 		if service == nil {
 			// 501 is reserved for a registration-only manager with no Service.
 			status = sip.StatusNotImplemented
@@ -74,9 +72,7 @@ func (m *Manager) handleRuntimeInboundMessage(runtime *diagoRuntime, request *si
 		status = statusTemporarilyUnavailable
 		phrase = "Temporarily Unavailable"
 	} else {
-		m.mu.RLock()
-		service := m.service
-		m.mu.RUnlock()
+		service := m.serviceSnapshot()
 		if service == nil {
 			status = sip.StatusNotImplemented
 			phrase = "Not Implemented"
@@ -120,17 +116,8 @@ func (m *Manager) resolveInboundForRuntime(runtime *diagoRuntime, method string,
 	if runtime == nil {
 		return m.resolveInbound(method, request)
 	}
-	m.mu.RLock()
-	var credential Credential
-	matchedRuntime := false
-	for _, current := range m.entries {
-		if current.runtime == runtime {
-			credential = cloneCredential(current.credential)
-			matchedRuntime = true
-			break
-		}
-	}
-	m.mu.RUnlock()
+	resolved := m.request(managerCommand{kind: managerCommandResolveRuntime, diago: runtime})
+	credential, matchedRuntime := resolved.credential, resolved.ok
 	if !matchedRuntime || credential.Username != inboundUsername(request) {
 		m.logger.Warn("unmatched inbound SIP signaling for runtime", "method", method, "aor", inboundAOR(request), "configured_aor", credential.SIPURI, "request_uri", request.Recipient.String(), "source", request.Source())
 		return Credential{}, false

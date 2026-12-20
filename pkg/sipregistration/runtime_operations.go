@@ -356,18 +356,8 @@ func parseSIPTarget(credential Credential, raw string) (sip.Uri, string, error) 
 }
 
 func (m *Manager) acquireOperation(ownerID, credentialID string) (Credential, operationRuntime, uint64, error) {
-	m.mu.RLock()
-	current := m.entries[credentialKey{ownerID: ownerID, id: credentialID}]
-	if current == nil {
-		m.mu.RUnlock()
-		return Credential{}, nil, 0, ErrNotFound
-	}
-	credential, operations, revision, ok := m.operationLeaseLocked(current, m.now())
-	m.mu.RUnlock()
-	if !ok {
-		return Credential{}, nil, 0, ErrOffline
-	}
-	return credential, operations, revision, nil
+	result := m.request(managerCommand{kind: managerCommandAcquire, key: credentialKey{ownerID: ownerID, id: credentialID}})
+	return result.credential, result.operations, result.revision, result.err
 }
 
 // leaseForRuntime resolves the exact current runtime pointer for an inbound
@@ -376,20 +366,14 @@ func (m *Manager) leaseForRuntime(rt *diagoRuntime) (Credential, operationRuntim
 	if rt == nil {
 		return Credential{}, nil, 0, false
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for _, current := range m.entries {
-		if current.runtime != rt {
-			continue
-		}
-		return m.operationLeaseLocked(current, m.now())
-	}
-	return Credential{}, nil, 0, false
+	result := m.request(managerCommand{kind: managerCommandLeaseRuntime, diago: rt})
+	return result.credential, result.operations, result.revision, result.ok
 }
 
-// operationLeaseLocked checks desired state and the latest observed binding.
-// Registering/failed refresh states remain usable until that binding expires.
-func (m *Manager) operationLeaseLocked(current *entry, now time.Time) (Credential, operationRuntime, uint64, bool) {
+// operationLease checks desired state and the latest observed binding. The
+// manager actor calls it while owning current; registering/failed refresh states
+// remain usable until that binding expires.
+func (m *Manager) operationLease(current *entry, now time.Time) (Credential, operationRuntime, uint64, bool) {
 	if current == nil || current.runtime == nil || !current.credential.Enabled {
 		return Credential{}, nil, 0, false
 	}

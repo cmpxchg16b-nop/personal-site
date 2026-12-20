@@ -311,10 +311,11 @@ func TestDiagoRuntimeInviteDialogFailureClosesMediaOnce(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ports := serverUA.TransportLayer().ListenPorts("udp")
-	if len(ports) != 1 {
-		t.Fatalf("server UDP ports = %v, want one", ports)
-	}
+	var ports []int
+	waitFor(t, "server UDP listener", func() bool {
+		ports = serverUA.TransportLayer().ListenPorts("udp")
+		return len(ports) == 1
+	})
 
 	manager := NewManager(slog.New(slog.DiscardHandler))
 	credential, err := normalizeInput(testInput(net.JoinHostPort("127.0.0.1", strconv.Itoa(ports[0])), "1001", true))
