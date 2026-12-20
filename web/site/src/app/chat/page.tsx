@@ -12,6 +12,7 @@ import { useBinaryDataChannel } from "@/api/ss/binarydatachannel";
 import { usePeerSessions } from "@/api/ss/peersessions";
 import { useSignalling } from "@/api/ss/react";
 import { isExternalSIPCallActive, useExternalSIP } from "@/api/ss/sip";
+import { useSipBotControl } from "@/api/ss/sipbot";
 import ChatApp from "@/components/chat/ChatApp";
 import { buildMagicControl, parseMagicCommand } from "@/components/chat/magic";
 import { conversationKey, type TransferKind } from "@/components/chat/types";
@@ -88,6 +89,10 @@ export default function ChatPage() {
   const audio = useAudioGraph();
   const camera = useCameraController();
   const externalSIP = useExternalSIP(audio, camera);
+  useSipBotControl(
+    externalSIP,
+    registrationReady ? (me?.subscriberId ?? null) : null,
+  );
   const { calls, startCall, acceptCall, rejectCall, hangupCall } =
     usePhoneCalls(me, dcMsgs, sessions, sendTo, audio);
   const {

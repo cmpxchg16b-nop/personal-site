@@ -14,6 +14,7 @@ import (
 	"personal-site/pkg/models/serverconfig"
 	"personal-site/pkg/models/ss"
 	"personal-site/pkg/rtc"
+	"personal-site/pkg/sipbridge"
 	"personal-site/pkg/sipregistration"
 	"personal-site/pkg/siptunnel"
 )
@@ -86,6 +87,13 @@ func (cmd *SipCmd) Run(cli *CLI) error {
 		PongTimeout:       pongTimeout,
 	})
 	service.SetBridge(tunnel)
+	botConn := sipbridge.NewConn(sipbridge.Config{
+		URL: cfg.UserSip.URL, Token: cfg.UserSip.JWT, ChannelID: ss.WellKnownChIdSIPBot,
+		SelfID: siptunnel.ServiceSubscriberID, PeerUserID: sipbridge.AdapterUserID,
+		PeerSubscriberID: sipbridge.AdapterSubscriberID, Logger: logger,
+		KeepAliveInterval: keepAliveInterval, ReplyTimeout: replyTimeout,
+	})
+	botServer := sipregistration.NewBotServer(manager, service, botConn, logger)
 	tunnel.SetHandler(&sipTunnelHandler{
 		service:     service,
 		credentials: sipregistration.NewCredentialAuthority(manager),
@@ -113,6 +121,20 @@ func (cmd *SipCmd) Run(cli *CLI) error {
 			if time.Since(lostSince) >= pongTimeout {
 				tunnel.DropDeliveries()
 				lostSince = time.Time{}
+			}
+		}
+	}()
+	go func() {
+		for ctx.Err() == nil {
+			err := botServer.Run(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			logger.Warn("sip: bot bridge ended, reconnecting", "err", err, "retryIn", reconnectInterval)
+			select {
+			case <-time.After(reconnectInterval):
+			case <-ctx.Done():
+				return
 			}
 		}
 	}()
@@ -152,27 +174,32 @@ func (h *sipTunnelHandler) HandleCredentials(userID ss.UserId, request *siptunne
 // every service event untrustworthy. The signature itself is the main
 // process's business; only the claims are read here.
 func checkSipServiceToken(token string) error {
+	return checkStaticSessionToken(token, siptunnel.ServiceUserID, "sip")
+}
+
+// checkStaticSessionToken checks a machine token's subject and expiry before
+// serving. Signature verification remains the main process's responsibility.
+func checkStaticSessionToken(token string, wantSubject ss.UserId, command string) error {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return fmt.Errorf("sip: the userSip jwt is not a JWT")
+		return fmt.Errorf("%s: the machine jwt is not a JWT", command)
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return fmt.Errorf("sip: the userSip jwt payload is not base64url: %w", err)
+		return fmt.Errorf("%s: the machine jwt payload is not base64url: %w", command, err)
 	}
 	var claims struct {
 		Subject string `json:"sub"`
 		Expiry  int64  `json:"exp"`
 	}
 	if err := json.Unmarshal(payload, &claims); err != nil {
-		return fmt.Errorf("sip: the userSip jwt payload is not JSON: %w", err)
+		return fmt.Errorf("%s: the machine jwt payload is not JSON: %w", command, err)
 	}
-	if ss.UserId(claims.Subject) != siptunnel.ServiceUserID {
-		return fmt.Errorf("sip: the userSip jwt must be signed with --sub %s (got %q); browsers authenticate the service by that identity",
-			siptunnel.ServiceUserID, claims.Subject)
+	if ss.UserId(claims.Subject) != wantSubject {
+		return fmt.Errorf("%s: the machine jwt must be signed with --sub %s (got %q)", command, wantSubject, claims.Subject)
 	}
 	if claims.Expiry != 0 && time.Now().Unix() >= claims.Expiry {
-		return fmt.Errorf("sip: the userSip jwt expired at %s", time.Unix(claims.Expiry, 0).UTC().Format(time.RFC3339))
+		return fmt.Errorf("%s: the machine jwt expired at %s", command, time.Unix(claims.Expiry, 0).UTC().Format(time.RFC3339))
 	}
 	return nil
 }

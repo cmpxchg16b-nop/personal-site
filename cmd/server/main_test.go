@@ -15,7 +15,7 @@ import (
 )
 
 func TestStereoOpusPCFactoryUsesEmptyICE(t *testing.T) {
-	pc, err := stereoOpusPCFactory(nil, false)(false)
+	pc, err := stereoOpusPCFactory(nil)(false)
 	if err != nil {
 		t.Fatalf("stereoOpusPCFactory: %v", err)
 	}

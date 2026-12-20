@@ -48,6 +48,13 @@ type Bridge interface {
 	SendSIP(context.Context, string, *siptunnel.SIPCallEvent, *siptunnel.SIPMessageEvent) (bool, error)
 }
 
+// BotEventSink mirrors selected service events to the sip-bot backend. The
+// implementation applies owner subscriptions and bounded delivery; Service
+// never implements a second SIP state machine for the bot.
+type BotEventSink interface {
+	SendBotSIP(context.Context, ss.UserId, *siptunnel.SIPCallEvent, *siptunnel.SIPMessageEvent) (bool, error)
+}
+
 // ServiceOption configures a user SIP Service before it starts serving work.
 type ServiceOption func(*Service)
 
@@ -191,11 +198,12 @@ const (
 )
 
 type serviceWork struct {
-	kind       serviceWorkKind
-	userID     ss.UserId
-	deliveryID string
-	call       *siptunnel.SIPCallEvent
-	message    *siptunnel.SIPMessageEvent
+	kind          serviceWorkKind
+	userID        ss.UserId
+	deliveryID    string
+	call          *siptunnel.SIPCallEvent
+	message       *siptunnel.SIPMessageEvent
+	messageResult chan<- *siptunnel.SIPMessageEvent
 }
 
 type callTermination struct {
@@ -252,6 +260,7 @@ type outboundMessage struct {
 	id         string
 	ownerID    ss.UserId
 	deliveryID string
+	result     chan<- *siptunnel.SIPMessageEvent
 	credential Credential
 	target     string
 	text       string
@@ -275,6 +284,7 @@ type Service struct {
 	mu          sync.Mutex
 	closed      bool
 	bridge      Bridge
+	botEvents   BotEventSink
 	calls       map[string]*serviceCall
 	messages    map[string]*outboundMessage
 	udpMux      *rtc.UDPMux
@@ -366,6 +376,15 @@ func (s *Service) SetBridge(bridge Bridge) {
 	}
 }
 
+// SetBotEvents installs the optional owner-scoped bot event router.
+func (s *Service) SetBotEvents(sink BotEventSink) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.botEvents = sink
+	}
+}
+
 // HandleSIP is the sip side of siptunnel.Handler: it enqueues the browser
 // event without waiting on the service queue or performing any network
 // operation on the tunnel's read loop.
@@ -402,17 +421,20 @@ func cloneSIPCallEvent(event *siptunnel.SIPCallEvent) *siptunnel.SIPCallEvent {
 	return &copy
 }
 
-func (s *Service) enqueue(work serviceWork) {
+func (s *Service) enqueue(work serviceWork) bool {
 	select {
 	case <-s.ctx.Done():
-		return
+		return false
 	default:
 	}
 	select {
 	case s.queue <- work:
+		return true
 	case <-s.ctx.Done():
+		return false
 	default:
 		s.logger.Warn("drop SIP browser work on full service queue", "delivery_id", work.deliveryID)
+		return false
 	}
 }
 
@@ -475,7 +497,7 @@ func (s *Service) process(work serviceWork) {
 		return
 	}
 	if work.message != nil {
-		s.processMessage(work.userID, work.deliveryID, work.message)
+		s.processMessage(work.userID, work.deliveryID, work.message, work.messageResult)
 	}
 }
 
@@ -512,6 +534,15 @@ func (s *Service) bridgeSnapshot() Bridge {
 	return s.bridge
 }
 
+func (s *Service) botEventSnapshot() BotEventSink {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	return s.botEvents
+}
+
 func hubContext(parent context.Context) (context.Context, context.CancelFunc) {
 	if parent == nil {
 		parent = context.Background()
@@ -520,6 +551,16 @@ func hubContext(parent context.Context) (context.Context, context.CancelFunc) {
 }
 
 func (s *Service) sendCall(deliveryID string, event *siptunnel.SIPCallEvent) {
+	if event.Direction == "outgoing" && event.OwnerID != "" {
+		if sink := s.botEventSnapshot(); sink != nil {
+			ctx, cancel := hubContext(context.Background())
+			_, err := sink.SendBotSIP(ctx, ss.UserId(event.OwnerID), event.Clone(), nil)
+			cancel()
+			if err != nil {
+				s.logger.Warn("deliver bot SIP call event failed", "call_id", event.CallId, "state", event.State)
+			}
+		}
+	}
 	bridge := s.bridgeSnapshot()
 	if bridge == nil || deliveryID == "" {
 		return
@@ -546,6 +587,7 @@ func (s *Service) sendMessage(deliveryID string, event *siptunnel.SIPMessageEven
 func (s *Service) eventFor(call *serviceCall, state, reason string) *siptunnel.SIPCallEvent {
 	return &siptunnel.SIPCallEvent{
 		CallId:       call.id,
+		OwnerID:      string(call.ownerID),
 		CredentialId: call.credential.ID,
 		Target:       call.remoteURI,
 		Kind:         call.kind,
@@ -697,7 +739,7 @@ func (s *Service) processDial(userID ss.UserId, deliveryID string, event *siptun
 		return
 	}
 	failure := &siptunnel.SIPCallEvent{
-		CallId: event.CallId, CredentialId: event.CredentialId, Target: event.Target, Kind: event.Kind,
+		CallId: event.CallId, OwnerID: string(userID), CredentialId: event.CredentialId, Target: event.Target, Kind: event.Kind,
 		Direction: "outgoing", State: "failed", Reason: "invalid dial request",
 	}
 	if !validServiceID(event.CredentialId) || (event.Kind != "voice" && event.Kind != "video") || !validOffer(event.SessionDesc) {
@@ -858,17 +900,6 @@ func (s *Service) runOutbound(call *serviceCall, target sip.Uri, offer webrtc.Se
 		reason = "browser media was not created"
 		return
 	}
-	call.mu.Lock()
-	cancelled := call.requested != nil || call.ctx.Err() != nil
-	if !cancelled {
-		call.accepted = true
-	}
-	call.mu.Unlock()
-	if cancelled {
-		state, reason = "cancelled", "call cancelled"
-		return
-	}
-	s.sendCall(call.deliveryID, s.eventFor(call, "accepted", ""))
 	relay, err := s.newRelay(dialog, browser, selection)
 	if err != nil {
 		s.logger.Warn("create outbound SIP media relay failed", "call_id", call.id, "err", err)
@@ -879,7 +910,7 @@ func (s *Service) runOutbound(call *serviceCall, target sip.Uri, offer webrtc.Se
 	call.relay = relay
 	tracks := append([]*webrtc.TrackRemote(nil), call.tracks...)
 	call.tracks = nil
-	cancelled = call.requested != nil || call.ctx.Err() != nil
+	cancelled := call.requested != nil || call.ctx.Err() != nil
 	call.mu.Unlock()
 	for _, track := range tracks {
 		relay.AddTrack(track)
@@ -888,6 +919,17 @@ func (s *Service) runOutbound(call *serviceCall, target sip.Uri, offer webrtc.Se
 		state, reason = "ended", "call ended"
 		return
 	}
+	call.mu.Lock()
+	cancelled = call.requested != nil || call.ctx.Err() != nil
+	if !cancelled {
+		call.accepted = true
+	}
+	call.mu.Unlock()
+	if cancelled {
+		state, reason = "ended", "call ended"
+		return
+	}
+	s.sendCall(call.deliveryID, s.eventFor(call, "accepted", ""))
 
 	select {
 	case <-call.ctx.Done():
@@ -1042,6 +1084,32 @@ func (s *Service) processCallControl(call *serviceCall, deliveryID, action strin
 	}
 }
 
+var ErrDTMFUnavailable = errors.New("SIP call cannot accept DTMF")
+
+// SendDTMF queues one abstract key on the accepted call's existing relay. It
+// shares the browser path's writer and never creates a second RTP stream.
+func (s *Service) SendDTMF(ownerID ss.UserId, callID, digit string) error {
+	if len(digit) != 1 || !strings.ContainsRune("0123456789ABCD*#", rune(digit[0])) {
+		return ErrInvalidInput
+	}
+	call := s.lookupCall(callID)
+	if call == nil || call.ownerID != ownerID {
+		return ErrNotFound
+	}
+	call.mu.Lock()
+	relay := call.relay
+	accepted := call.accepted && call.requested == nil && call.ctx.Err() == nil
+	call.mu.Unlock()
+	if !accepted || relay == nil {
+		return ErrDTMFUnavailable
+	}
+	writer, ok := relay.(interface{ SendDTMF(rune) error })
+	if !ok {
+		return ErrDTMFUnavailable
+	}
+	return writer.SendDTMF(rune(digit[0]))
+}
+
 func (s *Service) processDisconnect(deliveryID string) {
 	s.mu.Lock()
 	calls := make([]*serviceCall, 0, len(s.calls))
@@ -1102,17 +1170,46 @@ func (s *Service) validateMediaIP(_ Credential, ip net.IP) error {
 	return nil
 }
 
-func (s *Service) processMessage(userID ss.UserId, deliveryID string, event *siptunnel.SIPMessageEvent) {
-	if event.Action != "send" || !validBrowserUUID(event.MessageId) || !validServiceID(deliveryID) || len(deliveryID) > maxSIPDeliveryIDBytes {
+// SendMessage executes the same outbound MESSAGE operation used by browsers,
+// but returns the actual post-transaction result to a backend caller.
+func (s *Service) SendMessage(ctx context.Context, ownerID ss.UserId, event *siptunnel.SIPMessageEvent) (*siptunnel.SIPMessageEvent, error) {
+	if event == nil || ownerID == "" {
+		return nil, ErrInvalidInput
+	}
+	result := make(chan *siptunnel.SIPMessageEvent, 1)
+	copy := *event
+	if !s.enqueue(serviceWork{kind: serviceWorkEvent, userID: ownerID, message: &copy, messageResult: result}) {
+		return nil, ErrClosed
+	}
+	select {
+	case outcome := <-result:
+		return outcome, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *Service) processMessage(userID ss.UserId, deliveryID string, event *siptunnel.SIPMessageEvent, resultChannel chan<- *siptunnel.SIPMessageEvent) {
+	if event.Action != "send" || !validBrowserUUID(event.MessageId) || (resultChannel == nil && (!validServiceID(deliveryID) || len(deliveryID) > maxSIPDeliveryIDBytes)) {
 		return
 	}
 	result := &siptunnel.SIPMessageEvent{
-		MessageId: event.MessageId, CredentialId: event.CredentialId, Target: event.Target, Text: event.Text,
+		MessageId: event.MessageId, OwnerID: string(userID), CredentialId: event.CredentialId, Target: event.Target, Text: event.Text,
 		Direction: "outgoing", State: "failed", CreatedAt: float64(s.now().UnixNano()) / 1e9,
+	}
+	emit := func(outcome *siptunnel.SIPMessageEvent) {
+		if resultChannel != nil {
+			select {
+			case resultChannel <- outcome:
+			default:
+			}
+			return
+		}
+		s.sendMessage(deliveryID, outcome)
 	}
 	if !validServiceID(event.CredentialId) {
 		result.Reason = "invalid message request"
-		s.sendMessage(deliveryID, result)
+		emit(result)
 		return
 	}
 	s.mu.Lock()
@@ -1120,7 +1217,7 @@ func (s *Service) processMessage(userID ss.UserId, deliveryID string, event *sip
 		s.mu.Unlock()
 		return
 	}
-	pending := &outboundMessage{id: event.MessageId, ownerID: userID, deliveryID: deliveryID, createdAt: s.now()}
+	pending := &outboundMessage{id: event.MessageId, ownerID: userID, deliveryID: deliveryID, result: resultChannel, createdAt: s.now()}
 	s.messages[event.MessageId] = pending
 	s.mu.Unlock()
 	cleanup := func() {
@@ -1140,20 +1237,20 @@ func (s *Service) processMessage(userID ss.UserId, deliveryID string, event *sip
 	credential, runtime, _, err := s.manager.acquireOperation(string(userID), event.CredentialId)
 	if err != nil {
 		result.Reason = operationReason(err)
-		s.sendMessage(deliveryID, result)
+		emit(result)
 		return
 	}
 	result.LocalUri = credential.SIPURI
 	target, display, err := parseSIPTarget(credential, event.Target)
 	if err != nil {
 		result.Reason = "invalid SIP target"
-		s.sendMessage(deliveryID, result)
+		emit(result)
 		return
 	}
 	result.RemoteUri = display
 	if err := validateOutboundText(event.Text); err != nil {
 		result.Reason = "invalid message text"
-		s.sendMessage(deliveryID, result)
+		emit(result)
 		return
 	}
 	text := event.Text
@@ -1167,15 +1264,15 @@ func (s *Service) processMessage(userID ss.UserId, deliveryID string, event *sip
 		}
 		if err := runtime.SendMessage(ctx, credential, target, text); err != nil {
 			result.Reason = operationReason(err)
-			s.sendMessage(deliveryID, result)
+			emit(result)
 			return
 		}
 		result.State = "sent"
 		result.Reason = ""
-		s.sendMessage(deliveryID, result)
+		emit(result)
 	}) {
 		result.Reason = "SIP service busy"
-		s.sendMessage(deliveryID, result)
+		emit(result)
 		return
 	}
 	async = true
@@ -1559,16 +1656,6 @@ func (s *Service) runInboundAccept(call *serviceCall, deliveryID string, offer w
 	if cancelled {
 		return
 	}
-	call.mu.Lock()
-	cancelled = call.requested != nil || call.ctx.Err() != nil
-	if !cancelled {
-		call.accepted = true
-	}
-	call.mu.Unlock()
-	if cancelled {
-		return
-	}
-	s.sendCall(deliveryID, s.eventFor(call, "accepted", ""))
 	relayDialog := &inboundRelayDialog{inboundDialog: call.inDialog, rtp: rtpSession}
 	relay, err := s.newRelay(relayDialog, browser, selection)
 	if err != nil {
@@ -1584,6 +1671,16 @@ func (s *Service) runInboundAccept(call *serviceCall, deliveryID string, offer w
 	for _, track := range tracks {
 		relay.AddTrack(track)
 	}
+	call.mu.Lock()
+	cancelled = call.requested != nil || call.ctx.Err() != nil
+	if !cancelled {
+		call.accepted = true
+	}
+	call.mu.Unlock()
+	if cancelled {
+		return
+	}
+	s.sendCall(deliveryID, s.eventFor(call, "accepted", ""))
 }
 
 // handleInboundMessage validates and fans out one pager-mode MESSAGE. The only
@@ -1599,13 +1696,10 @@ func (s *Service) handleInboundMessage(credential Credential, request *sip.Reque
 	if !utf8.Valid(body) {
 		return sip.StatusUnsupportedMediaType, "Unsupported Media Type", []sip.Header{sip.NewHeader("Accept", "text/plain")}
 	}
-	bridge := s.bridgeSnapshot()
-	if bridge == nil {
-		return statusTemporarilyUnavailable, "Temporarily Unavailable", nil
-	}
 	now := s.now()
 	event := &siptunnel.SIPMessageEvent{
 		MessageId:    s.newUUID(),
+		OwnerID:      credential.OwnerID,
 		CredentialId: credential.ID,
 		Target:       sipHeaderURI(request.From()),
 		Text:         string(body),
@@ -1617,8 +1711,15 @@ func (s *Service) handleInboundMessage(credential Credential, request *sip.Reque
 	}
 	ctx, cancel := hubContext(s.ctx)
 	defer cancel()
-	deliveries, err := bridge.FanoutSIP(ctx, ss.UserId(credential.OwnerID), nil, event)
-	if err != nil || len(deliveries) == 0 {
+	var deliveries []string
+	if bridge := s.bridgeSnapshot(); bridge != nil {
+		deliveries, _ = bridge.FanoutSIP(ctx, ss.UserId(credential.OwnerID), nil, event)
+	}
+	botDelivered := false
+	if sink := s.botEventSnapshot(); sink != nil {
+		botDelivered, _ = sink.SendBotSIP(ctx, ss.UserId(credential.OwnerID), nil, event.Clone())
+	}
+	if len(deliveries) == 0 && !botDelivered {
 		return statusTemporarilyUnavailable, "Temporarily Unavailable", nil
 	}
 	return sip.StatusOK, "OK", nil

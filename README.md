@@ -194,7 +194,10 @@ version:
   `serve` never embeds one. The echo bot (`pkg/rtc/echobot`) answers text
   verbatim, declines calls, and hashes received files; the music bot
   (`pkg/rtc/musicbot`) answers its chat CLI and calls with configured songs;
-  the SIP bot (`pkg/rtc/sipbot`) bridges chat calls to an external SIP network.
+  the SIP bot (`pkg/rtc/sipbot`) is only the user-sip chat/browser-control
+  adapter. It translates registration/MESSAGE commands, asks the originating
+  browser to execute the existing dial flow, and routes events back to chat;
+  user-sip alone owns SIP and external-call media.
   A song is an `<audioSource/>` child of the music bot's independent document,
   modeled by `pkg/models/audiosource`'s `AudioSourceData` — inline
   (base64) or at a url, optionally FLAC compressed or Ogg-framed, with
@@ -218,6 +221,8 @@ version:
   channel: the main process relays those strings without interpreting them
   and serves no `/api/sip/*` routes. `docs/user-sip-tunnel-design.md` is the
   design; `docs/user-sip-subsystem.md` the SIP business.
+  `docs/sip-bot-user-sip-rebase.md` documents the shared bot protocol and the
+  removal of sip-bot's former parallel SIP/RTP implementation.
 
 ## Live streaming
 

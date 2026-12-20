@@ -14,10 +14,10 @@ describing the SIP business itself.
 
 This document is the long-running design record for user-level SIP signalling,
 calls, messages, and media in the WebRTC system. It is intentionally separate
-from [sip-bot.md](sip-bot.md): sip-bot is one ordinary UA/client attached to a
-bot's WebRTC session, whereas this subsystem terminates SIP on behalf of every
-site user. No sip-bot registration, yellow-page, or bot-session lifecycle is
-used here.
+from [sip-bot.md](sip-bot.md)'s implementation, but sip-bot is now only this
+subsystem's chat/browser-control adapter. It calls the bot protocol in
+`c2C.opaque`; it no longer owns registration, yellow pages, SIP, or media. The
+service terminates SIP on behalf of every site user.
 
 ## 1. Architectural boundary
 
@@ -69,6 +69,15 @@ graph TD
   owns the connection set. A SIP AOR resolves to a JWT subject, then fans out
   across all session IDs and duplicate tabs. Each tab gets an opaque delivery
   ID so duplicate tabs sharing one session remain independently answerable.
+
+- **Bot access** uses the separate invisible identity namespace
+  `WellKnownChIdSIPBot`, never a browser delivery. The authenticated `bot:sip`
+  adapter explicitly delegates a validated JWT subject as owner. The same
+  Manager and Service execute its registration, MESSAGE, and DTMF operations.
+  Browser-originated calls triggered by sip-bot still use the existing sip
+  channel and real browser offer; incoming calls ring browser deliveries only.
+  Incoming MESSAGEs can mirror to an owner-subscribed bot chat as well as the
+  browser. See [sip-bot-user-sip-rebase.md](sip-bot-user-sip-rebase.md).
 
 The server, not localStorage or a React component, is authoritative for desired
 configuration (`enabled`), observed registration state, credential ownership,
@@ -355,7 +364,7 @@ Rules and implemented behavior:
   even when the browser lists 48 kHz first, and an inbound SIP capability is
   answered only when both legs negotiate that rate. Each leg's dynamic PT is
   retained.
-- Browser-to-SIP DTMF follows sip-bot's data plane. RFC 4733 events are parsed
+- Browser-to-SIP DTMF uses the shared relay. RFC 4733 events are parsed
   out of the browser audio stream; the three END retransmissions are deduplicated
   by `(event code, start timestamp)`, and one completed press enters a bounded
   queue. Diago then re-originates a fresh seven-packet series with the SIP leg's
@@ -365,6 +374,9 @@ Rules and implemented behavior:
   audio and DTMF timestamp deltas are never mixed in one accumulator. The
   reverse SIP-to-browser direction is deliberately dropped. SIP INFO, KPML,
   and separate in-band DTMF generation/detection are not implemented.
+  A bot-originated call can instead send an abstract digit through the trusted
+  bot protocol; it enters the same bounded writer after owner and relay-ready
+  checks, never a second RTP stream. Relays are installed before `accepted`.
 - No decode, transcode, mix, resample, comfort-media generation, or free-running
   packet pacer is used. RTP payload bytes, media timestamps, and marker bits are
   preserved. SSRCs and sequence numbers are leg-local.
@@ -479,6 +491,8 @@ Backend:
 - `pkg/sipregistration/service.go`: ordered browser commands, outbound and
   inbound call state machines, parallel ringing, answer/decline/cancel/BYE,
   MESSAGE results/delivery, media-egress checks, and cleanup.
+- `pkg/sipregistration/bot.go` + `pkg/sipbridge`: authenticated delegated bot
+  operations, strict sip-bot/v1 messages, owner subscriptions, and event routing.
 - `pkg/sipregistration/sdp.go`: browser/SIP profile parsing, actual capability
   matching, dynamic PT/fmtp handling, direction mapping, SDES validation, and
   SDP generation.

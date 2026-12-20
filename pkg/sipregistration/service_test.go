@@ -217,9 +217,20 @@ func (b *serviceFakeBrowser) candidateCount() int {
 type serviceFakeRelay struct {
 	mu         sync.Mutex
 	closeCalls int
+	digits     []rune
+	dtmfErr    error
 }
 
 func (r *serviceFakeRelay) AddTrack(*webrtc.TrackRemote) {}
+func (r *serviceFakeRelay) SendDTMF(digit rune) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dtmfErr != nil {
+		return r.dtmfErr
+	}
+	r.digits = append(r.digits, digit)
+	return nil
+}
 func (r *serviceFakeRelay) Close() error {
 	r.mu.Lock()
 	r.closeCalls++

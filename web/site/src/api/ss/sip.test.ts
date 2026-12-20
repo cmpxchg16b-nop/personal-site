@@ -35,6 +35,8 @@ import {
   type SipTunnelEnvelope,
 } from "./siptunnel";
 
+const BOT_CALL_ID = "20000000-0000-4000-8000-000000000002";
+
 class MockTransport {
   readonly deliveryId = "delivery-1";
   readonly sent: SipTunnelEnvelope[] = [];
@@ -426,6 +428,123 @@ afterEach(() => {
 });
 
 describe("external SIP protocol and media", () => {
+  it("keeps a controlled call ID, leaves ordinary IDs generated, and waits for accepted before media", async () => {
+    const { client, transport, audio } = setup();
+    const sendDTMF = vi.fn();
+
+    const controlledId = await client.dial(
+      { credentialId: "credential-1", target: "1234", kind: "voice" },
+      { callId: BOT_CALL_ID, sendDTMF },
+    );
+
+    expect(controlledId).toBe(BOT_CALL_ID);
+    expect(sentCall(transport, 0)).toMatchObject({
+      callId: BOT_CALL_ID,
+      action: "dial",
+      sessionDesc: { type: "offer", sdp: "browser-offer" },
+    });
+    expect(audio.acquireLocalInput).not.toHaveBeenCalled();
+
+    await client.handleEvent(
+      serverCall({ callId: BOT_CALL_ID, state: "ringing" }),
+    );
+    expect(audio.acquireLocalInput).not.toHaveBeenCalled();
+    await client.handleEvent(
+      serverCall({
+        callId: BOT_CALL_ID,
+        state: "accepted",
+        sessionDesc: { type: "answer", sdp: "answer" },
+      }),
+    );
+    await flushMicrotasks();
+    expect(audio.acquireLocalInput).toHaveBeenCalledOnce();
+
+    const ordinaryId = await client.dial({
+      credentialId: "credential-1",
+      target: "5678",
+      kind: "voice",
+    });
+    expect(ordinaryId).toBe("uuid-1");
+    expect(sentCall(transport, 1)).toMatchObject({
+      callId: "uuid-1",
+      action: "dial",
+    });
+  });
+
+  it("rejects duplicate, active-runtime, and terminal controlled dials without another offer", async () => {
+    const offer = deferred<RTCSessionDescriptionInit>();
+    const { client, transport } = setup({
+      configurePeer: (peer) => {
+        peer.createOffer.mockReturnValueOnce(offer.promise);
+      },
+    });
+    const input = {
+      credentialId: "credential-1",
+      target: "1234",
+      kind: "voice" as const,
+    };
+    const control = { callId: BOT_CALL_ID, sendDTMF: vi.fn() };
+
+    const first = client.dial(input, control);
+    expect(MockPeerConnection.instances).toHaveLength(1);
+    await expect(client.dial(input, control)).rejects.toMatchObject({
+      name: "ExternalSIPDialError",
+      code: "conflict",
+    });
+    expect(MockPeerConnection.instances).toHaveLength(1);
+    expect(transport.attempted).toEqual([]);
+
+    offer.resolve({ type: "offer", sdp: "browser-offer" });
+    await expect(first).resolves.toBe(BOT_CALL_ID);
+    await expect(client.dial(input, control)).rejects.toMatchObject({
+      code: "conflict",
+    });
+    expect(attemptedCallActions(transport)).toEqual(["dial"]);
+
+    await client.handleEvent(serverCall({ callId: BOT_CALL_ID, state: "ended" }));
+    await expect(client.dial(input, control)).rejects.toMatchObject({
+      code: "conflict",
+    });
+    expect(MockPeerConnection.instances).toHaveLength(1);
+    expect(attemptedCallActions(transport)).toEqual(["dial"]);
+  });
+
+  it("reports controlled createOffer and offer-write failures without a cancel", async () => {
+    const input = {
+      credentialId: "credential-1",
+      target: "1234",
+      kind: "voice" as const,
+    };
+    const control = { callId: BOT_CALL_ID, sendDTMF: vi.fn() };
+    const offerFailure = setup({
+      configurePeer: (peer) => {
+        peer.createOffer.mockRejectedValueOnce(new Error("offer failed"));
+      },
+    });
+
+    await expect(offerFailure.client.dial(input, control)).rejects.toMatchObject({
+      name: "ExternalSIPDialError",
+      code: "internal",
+      message: "offer failed",
+    });
+    expect(offerFailure.transport.attempted).toEqual([]);
+    expect(offerFailure.client.getSnapshot().calls[BOT_CALL_ID]?.state).toBe(
+      "failed",
+    );
+
+    const writeFailure = setup();
+    writeFailure.transport.failAllWrites = true;
+    await expect(writeFailure.client.dial(input, control)).rejects.toMatchObject({
+      name: "ExternalSIPDialError",
+      code: "internal",
+      message: "signalling write failed",
+    });
+    expect(attemptedCallActions(writeFailure.transport)).toEqual(["dial"]);
+    expect(writeFailure.client.getSnapshot().calls[BOT_CALL_ID]?.state).toBe(
+      "failed",
+    );
+  });
+
   it("dials with real browser audio/video offers and trickles ICE to the SIP service", async () => {
     const { client, transport, audio } = setup();
 
@@ -900,6 +1019,48 @@ describe("external SIP protocol and media", () => {
     dialer.insert("3");
     expect(insertDTMF).toHaveBeenCalledOnce();
     expect(pc.close).toHaveBeenCalledOnce();
+  });
+
+  it("routes bot-call digits only to its control callback while retaining the RTP gates", async () => {
+    const { client } = setup();
+    const sendDTMF = vi.fn();
+    await client.dial(
+      { credentialId: "credential-1", target: "1234", kind: "voice" },
+      { callId: BOT_CALL_ID, sendDTMF },
+    );
+    const pc = MockPeerConnection.instances[0];
+    const sender = pc.sender("audio");
+    const insertDTMF = vi.fn();
+    sender.dtmf = { canInsertDTMF: true, insertDTMF };
+
+    expect(client.dtmfFor(BOT_CALL_ID)).toBeNull();
+    sender.codecs = [
+      { mimeType: "audio/telephone-event" } as RTCRtpCodecParameters,
+    ];
+    await client.handleEvent(
+      serverCall({
+        callId: BOT_CALL_ID,
+        state: "accepted",
+        sessionDesc: { type: "answer", sdp: "answer" },
+      }),
+    );
+    await flushMicrotasks();
+    const dialer = client.dtmfFor(BOT_CALL_ID);
+    if (dialer === null) throw new Error("missing controlled dialer");
+
+    sender.dtmf.canInsertDTMF = false;
+    dialer.insert("1");
+    expect(sendDTMF).not.toHaveBeenCalled();
+    sender.dtmf.canInsertDTMF = true;
+    dialer.insert("2");
+    expect(sendDTMF).toHaveBeenCalledOnce();
+    expect(sendDTMF).toHaveBeenCalledWith("2");
+    expect(insertDTMF).not.toHaveBeenCalled();
+
+    await client.handleEvent(serverCall({ callId: BOT_CALL_ID, state: "ended" }));
+    dialer.insert("3");
+    expect(sendDTMF).toHaveBeenCalledOnce();
+    expect(insertDTMF).not.toHaveBeenCalled();
   });
 
   it("turns a pre-answer media transport failure into a cancel and retained failure", async () => {

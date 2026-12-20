@@ -7,6 +7,13 @@
 > 进程的 `18976/udp` 随之迁移到 `sip` 工作负载，主进程不再需要 WebRTC UDP
 > 端口；本文其余内容是变更当时的部署事实。
 
+> 再次变更（2026-12-20，sip-bot 嫁接）：sip-bot 不再是第二套 SIP/SBC。`18975`
+> 仍可用于它的聊天 WebRTC DataChannel，但不再承载外部通话 RTP；`18976` 所属的
+> user-sip 是唯一外部 SIP 浏览器媒体入口。下文关于“两条平行 SIP 路径”、旧 bot
+> REGISTER/codec 和分别验收的内容仅为历史记录，当前设计见
+> [sip-bot-user-sip-rebase.md](sip-bot-user-sip-rebase.md)。部署以 kubectl 的 live
+> 配置为准，不以本地历史 XML 为准。
+
 ## 调研问题
 
 项目同时包含内置用户 SIP 子系统和独立 `sip-bot`，二者都作为 UA 注册到外部 registrar。本文决定三个部署问题：

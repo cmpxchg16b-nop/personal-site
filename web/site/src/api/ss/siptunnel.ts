@@ -40,6 +40,8 @@ export type SIPCallState =
 /** One external-SIP call event. SDP and ICE are browser WebRTC wire values. */
 export interface SIPCallEvent {
   callId: string;
+  /** Server-stamped subject used only for the trusted bot event mirror. */
+  ownerId?: string;
   credentialId?: string;
   target?: string;
   kind?: SIPCallKind;
@@ -60,6 +62,8 @@ export type SIPMessageState = "sent" | "failed" | "received";
 /** One external-SIP MESSAGE or its delivery result. */
 export interface SIPMessageEvent {
   messageId: string;
+  /** Server-stamped subject used only for the trusted bot event mirror. */
+  ownerId?: string;
   credentialId?: string;
   target?: string;
   text?: string;

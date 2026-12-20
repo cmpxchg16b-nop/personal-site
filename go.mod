@@ -18,7 +18,6 @@ require (
 	github.com/hraban/opus v0.0.0-20260708213942-bde8e4304501
 	github.com/joho/godotenv v1.5.1
 	github.com/mewkiz/flac v1.0.14
-	github.com/miekg/dns v1.1.73
 	github.com/pion/ice/v4 v4.4.9
 	github.com/pion/interceptor v0.1.51
 	github.com/pion/opus v0.1.0
@@ -30,7 +29,7 @@ require (
 
 // diago is vendored with local patches (see third_party/diago/PATCHES.md):
 // the SDP generator honors a codec's Fmtp line, which upstream (checked
-// through v0.40.0) hardcodes — the sip bot needs it to announce stereo
+// through v0.40.0) hardcodes — user-sip needs it to announce stereo
 // opus (a=fmtp:96 useinbandfec=1;stereo=1) toward the SIP network.
 replace github.com/emiago/diago => ./third_party/diago
 

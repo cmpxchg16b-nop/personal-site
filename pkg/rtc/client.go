@@ -290,6 +290,10 @@ type HeadlessRTCClient struct {
 	// callHandler receives application call signalling before the negotiator.
 	// Owned by the hub goroutine and persistent across runs.
 	callHandler CallSignallingHandler
+
+	// opaqueHandler receives application-defined opaque c2c payloads. Owned by
+	// the hub goroutine and persistent across runs.
+	opaqueHandler func(ctx context.Context, channelId ss.ChannelId, peer ss.SubscriberId, payload string)
 }
 
 // NewHeadlessRTCClient constructs a HeadlessRTCClient whose peer sessions
@@ -441,6 +445,22 @@ func (c *HeadlessRTCClient) HandleCallSignallingFunc(handler func(ctx context.Co
 	c.HandleCallSignalling(CallSignallingHandlerFunc(handler))
 }
 
+// HandleOpaqueFunc registers the single handler for application-defined
+// opaque c2c payloads. The handler runs outside the hub on its own goroutine,
+// receives the active run's context, and may synchronously call client
+// methods. Panics are logged and contained. It panics on a nil or duplicate
+// registration and is safe to call before or during Run.
+func (c *HeadlessRTCClient) HandleOpaqueFunc(handler func(ctx context.Context, channelId ss.ChannelId, peer ss.SubscriberId, payload string)) {
+	if handler == nil {
+		panic("rtc: nil opaque handler")
+	}
+	ack := make(chan error, 1)
+	c.serviceChan <- opaqueHandlerNote{handler: handler, ack: ack}
+	if err := <-ack; err != nil {
+		panic(err)
+	}
+}
+
 // SendCallSignalling sends a call dialog or status amendment over the peer
 // session's ordered WebSocket output. Addressing in the payload is normalized
 // to the active registration and session. No DataChannel is consulted.
@@ -450,6 +470,15 @@ func (c *HeadlessRTCClient) SendCallSignalling(peer ss.SubscriberId, call *ss.Cl
 	}
 	reply := make(chan error, 1)
 	c.serviceChan <- sendCallNote{peer: peer, call: call, reply: reply}
+	return <-reply
+}
+
+// SendOpaque sends an application-defined opaque payload through the active
+// registration and channel. The Provider resolves the peer with ARP as usual;
+// no peer media session or DataChannel is required.
+func (c *HeadlessRTCClient) SendOpaque(peer ss.SubscriberId, payload string) error {
+	reply := make(chan error, 1)
+	c.serviceChan <- sendOpaqueNote{peer: peer, payload: payload, reply: reply}
 	return <-reply
 }
 
@@ -546,6 +575,16 @@ func (c *HeadlessRTCClient) Peers() []ss.SubscriberId {
 	return <-reply
 }
 
+// PeerUserID returns the authenticated owner learned from a valid inbound
+// c2c event of the peer's current session. It returns an empty id when there
+// is no current peer session or no such event has supplied an owner yet. In
+// particular, discovering a member does not guess its owner from addressing.
+func (c *HeadlessRTCClient) PeerUserID(peer ss.SubscriberId) ss.UserId {
+	reply := make(chan ss.UserId, 1)
+	c.serviceChan <- peerUserIDNote{peer: peer, reply: reply}
+	return <-reply
+}
+
 // Run serves one signalling connection: it registers the client as a
 // subscriber of the configured channel and drives it — renewing the
 // membership, renewing the member listing, and routing c2c events between
@@ -619,6 +658,20 @@ type sendCallNote struct {
 	reply chan<- error
 }
 
+// opaqueHandlerNote registers the application opaque-c2c handler.
+type opaqueHandlerNote struct {
+	handler func(ctx context.Context, channelId ss.ChannelId, peer ss.SubscriberId, payload string)
+	ack     chan<- error
+}
+
+// sendOpaqueNote sends one application opaque payload without requiring a
+// peer media session.
+type sendOpaqueNote struct {
+	peer    ss.SubscriberId
+	payload string
+	reply   chan<- error
+}
+
 // trackHandlerNote registers the remote-media-track handler (HandleTrack).
 type trackHandlerNote struct {
 	handler TrackHandler
@@ -669,22 +722,29 @@ type rebuildReply struct {
 	err error
 }
 
-// selfNote / peersNote answer the accessors.
+// selfNote / peersNote / peerUserIDNote answer the accessors.
 type selfNote struct{ reply chan<- ss.SubscriberId }
 type peersNote struct{ reply chan<- []ss.SubscriberId }
+type peerUserIDNote struct {
+	peer  ss.SubscriberId
+	reply chan<- ss.UserId
+}
 
-func (runNote) isClientNote()          {}
-func (handleNote) isClientNote()       {}
-func (announcedNote) isClientNote()    {}
-func (callHandlerNote) isClientNote()  {}
-func (sendCallNote) isClientNote()     {}
-func (trackHandlerNote) isClientNote() {}
-func (addTrackNote) isClientNote()     {}
-func (removeTrackNote) isClientNote()  {}
-func (trackNote) isClientNote()        {}
-func (rebuildNote) isClientNote()      {}
-func (selfNote) isClientNote()         {}
-func (peersNote) isClientNote()        {}
+func (runNote) isClientNote()           {}
+func (handleNote) isClientNote()        {}
+func (announcedNote) isClientNote()     {}
+func (callHandlerNote) isClientNote()   {}
+func (sendCallNote) isClientNote()      {}
+func (opaqueHandlerNote) isClientNote() {}
+func (sendOpaqueNote) isClientNote()    {}
+func (trackHandlerNote) isClientNote()  {}
+func (addTrackNote) isClientNote()      {}
+func (removeTrackNote) isClientNote()   {}
+func (trackNote) isClientNote()         {}
+func (rebuildNote) isClientNote()       {}
+func (selfNote) isClientNote()          {}
+func (peersNote) isClientNote()         {}
+func (peerUserIDNote) isClientNote()    {}
 
 // clientRun is the hub's state for one served connection: the Run
 // request's channels and context, the registration, the tickers, the
@@ -743,6 +803,15 @@ func (c *HeadlessRTCClient) hub() {
 				}
 			case sendCallNote:
 				c.handleSendCallNote(run, n)
+			case opaqueHandlerNote:
+				if c.opaqueHandler != nil {
+					n.ack <- errors.New("rtc: multiple opaque handler registrations")
+				} else {
+					c.opaqueHandler = n.handler
+					n.ack <- nil
+				}
+			case sendOpaqueNote:
+				c.handleSendOpaqueNote(run, n)
 			case trackHandlerNote:
 				c.handleTrackHandlerNote(n)
 			case addTrackNote:
@@ -768,6 +837,14 @@ func (c *HeadlessRTCClient) hub() {
 					slices.Sort(peers)
 				}
 				n.reply <- peers
+			case peerUserIDNote:
+				var owner ss.UserId
+				if run != nil {
+					if sess := run.sessions[n.peer]; sess != nil {
+						owner = sess.owner
+					}
+				}
+				n.reply <- owner
 			}
 		case <-runDone:
 			c.endRun(run, run.ctx.Err())
@@ -965,6 +1042,15 @@ func (c *HeadlessRTCClient) handleInbound(run *clientRun, ev *ss.SignallingEvent
 		if c2c.ChannelId != c.channelId || c2c.ToSubscriber != run.self || c2c.FromSubscriber == run.self {
 			return nil
 		}
+		sess := run.sessions[c2c.FromSubscriber]
+		if sess != nil && ev.From.UserId != "" {
+			// The Provider has bound this c2c source to the outer authenticated
+			// session. Member discovery alone never populates this owner.
+			sess.owner = ev.From.UserId
+		}
+		if c2c.Opaque != "" && c.opaqueHandler != nil {
+			c.dispatchOpaque(run, c2c.FromSubscriber, c2c.Opaque, c.opaqueHandler)
+		}
 		if c2c.Call != nil {
 			call := c2c.Call
 			if c.callHandler == nil ||
@@ -973,7 +1059,6 @@ func (c *HeadlessRTCClient) handleInbound(run *clientRun, ev *ss.SignallingEvent
 				call.ToSubscriberId != c2c.ToSubscriber {
 				return nil
 			}
-			sess := run.sessions[c2c.FromSubscriber]
 			if sess == nil {
 				// Only an INVITE can adopt a peer the member listing has not
 				// discovered yet; a stray response or BYE cannot.
@@ -984,6 +1069,9 @@ func (c *HeadlessRTCClient) handleInbound(run *clientRun, ev *ss.SignallingEvent
 				if sess == nil {
 					return nil
 				}
+				if ev.From.UserId != "" {
+					sess.owner = ev.From.UserId
+				}
 			}
 			select {
 			case sess.calls <- callDelivery{handler: c.callHandler, call: call}:
@@ -991,7 +1079,10 @@ func (c *HeadlessRTCClient) handleInbound(run *clientRun, ev *ss.SignallingEvent
 			}
 			return nil
 		}
-		sess := run.sessions[c2c.FromSubscriber]
+		if c2c.Opaque != "" && c2c.SessionDesc == nil && c2c.RTCICECandidate == nil && !c2c.ICERestartRequest {
+			// Opaque-only application traffic never enters SDP/ICE negotiation.
+			return nil
+		}
 		if sess == nil {
 			if c2c.SessionDesc == nil || c2c.SessionDesc.Type != webrtc.SDPTypeOffer {
 				return nil // a stray answer or candidate cannot start a session
@@ -999,6 +1090,9 @@ func (c *HeadlessRTCClient) handleInbound(run *clientRun, ev *ss.SignallingEvent
 			sess = c.startSession(run, c2c.FromSubscriber)
 			if sess == nil {
 				return nil
+			}
+			if ev.From.UserId != "" {
+				sess.owner = ev.From.UserId
 			}
 		}
 		// The session's inbound pump drains the channel eagerly, so this
@@ -1257,6 +1351,31 @@ func (c *HeadlessRTCClient) handleSendCallNote(run *clientRun, n sendCallNote) {
 	}
 }
 
+// handleSendOpaqueNote writes application opaque signalling directly to the
+// active transport. Unlike call signalling, it deliberately does not look up
+// or create a peer media session.
+func (c *HeadlessRTCClient) handleSendOpaqueNote(run *clientRun, n sendOpaqueNote) {
+	if run == nil {
+		n.reply <- ErrNoSignallingConnection
+		return
+	}
+	ev := &ss.SignallingEvent{
+		MsgId: newMsgId(),
+		C2CEv: &ss.ClientToClientEv{
+			FromSubscriber: run.self,
+			ToSubscriber:   n.peer,
+			ChannelId:      c.channelId,
+			Opaque:         n.payload,
+		},
+	}
+	select {
+	case run.out <- ev:
+		n.reply <- nil
+	case <-run.ctx.Done():
+		n.reply <- run.ctx.Err()
+	}
+}
+
 // handleTrackHandlerNote registers the remote-media-track handler,
 // rejecting a duplicate registration.
 func (c *HeadlessRTCClient) handleTrackHandlerNote(n trackHandlerNote) {
@@ -1481,6 +1600,19 @@ func (c *HeadlessRTCClient) dispatchTrack(sess *peerSession, track *webrtc.Track
 	}()
 }
 
+// dispatchOpaque invokes the opaque handler outside the hub, recovering
+// panics. It uses the run context because opaque traffic needs no peer session.
+func (c *HeadlessRTCClient) dispatchOpaque(run *clientRun, peer ss.SubscriberId, payload string, handler func(context.Context, ss.ChannelId, ss.SubscriberId, string)) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				c.logger.Error("rtc: opaque handler panicked", "peer", peer, "err", r)
+			}
+		}()
+		handler(run.ctx, c.channelId, peer, payload)
+	}()
+}
+
 // sendKeepAlive renews the client's channel membership. The SS answers
 // nothing on success; a correlated membership-gone error ends the run so the
 // caller can establish a fresh transport and register again.
@@ -1519,6 +1651,9 @@ func (c *HeadlessRTCClient) sendToSSWithID(run *clientRun, payload *ss.ClientToS
 // negotiation driving it — the counterpart of the frontend's PeerSession.
 type peerSession struct {
 	peer ss.SubscriberId
+	// owner is the outer authenticated user learned from valid inbound c2c.
+	// Empty means unknown. Owned by the hub, just like the session membership.
+	owner ss.UserId
 	// polite mirrors the negotiator's role derivation: the
 	// lexicographically smaller subscriber id creates the data channels.
 	polite bool

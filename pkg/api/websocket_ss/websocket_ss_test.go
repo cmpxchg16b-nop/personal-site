@@ -458,6 +458,33 @@ func TestForgedFromOverridden(t *testing.T) {
 	}
 }
 
+func TestRelayRejectsForeignSubscriberSource(t *testing.T) {
+	srv := startTestServer(t)
+	alice := dial(t, srv, "u-alice", "s-alice", "alice")
+	mallory := dial(t, srv, "u-mallory", "s-mallory", "mallory")
+	mustRegister(t, alice, "alice", "alice")
+	mustRegister(t, mallory, "mallory", "mallory")
+
+	// The outer From is stamped as mallory by the transport. Claiming
+	// alice's main-channel subscriber as the inner source must not relay the
+	// event or start an ARP resolution, even though that subscriber exists.
+	writeEvent(t, mallory, &ss.SignallingEvent{
+		To:    testProviderAddr,
+		MsgId: "m-foreign-source",
+		C2CEv: &ss.ClientToClientEv{
+			ChannelId: ss.WellKnownChIdMain, FromSubscriber: "alice", ToSubscriber: "alice", Opaque: "forged",
+		},
+	})
+	reply := readEvent(t, mallory)
+	if reply.S2CEv == nil || reply.S2CEv.Err == nil || reply.S2CEv.Err.ErrorCode != ss.ErrorCodeSubscriberNotFound {
+		t.Fatalf("foreign source reply = %+v, want SubscriberNotFound", reply)
+	}
+	if reply.From != testProviderAddr || reply.To != (ss.EPAddr{UserId: "u-mallory", UserSessionId: "s-mallory"}) {
+		t.Fatalf("foreign source error envelope = %+v, want a unicast error to mallory", reply)
+	}
+	expectNoEvent(t, alice)
+}
+
 // TestRegisterUsernameOverriddenFromSession checks that a client-supplied
 // registration username is never trusted: the handler overrides it with
 // the session's username, exactly like the From fields. A forged username
@@ -835,6 +862,48 @@ func TestIdentityChannelStampsSessionIdentity(t *testing.T) {
 		t.Fatalf("relayed c2c = %+v, want the service's event for the newly resolved session", got)
 	}
 	expectNoEvent(t, service)
+}
+
+func TestSIPBotIdentityChannelStampsAndRelaysOpaque(t *testing.T) {
+	srv := startTestServer(t)
+	bot := dial(t, srv, "bot:sip", "s-bot", "sip-bot")
+	service := dial(t, srv, "svc", "s-svc", "user-sip")
+	register := func(c *websocket.Conn, msgID string) *ss.RegisterResult {
+		t.Helper()
+		writeEvent(t, c, &ss.SignallingEvent{
+			MsgId: ss.MsgId(msgID),
+			C2SEv: &ss.ClientToSSEv{Register: &ss.ClientToSSRegEv{
+				ChannelId: ss.WellKnownChIdSIPBot, SubscriberId: "forged", Username: "forged",
+			}},
+		})
+		reply := readEvent(t, c)
+		if reply.S2CEv == nil || reply.S2CEv.Err != nil || reply.S2CEv.RegisterResult == nil {
+			t.Fatalf("sip-bot identity registration = %+v, want success", reply)
+		}
+		return reply.S2CEv.RegisterResult
+	}
+	if got := register(bot, "m-reg-sip-bot"); got.ChannelId != ss.WellKnownChIdSIPBot || got.SubscriberId != "bot:sip" {
+		t.Fatalf("bot registration = %+v, want bot:sip in the sip-bot channel", got)
+	}
+	if got := register(service, "m-reg-user-sip-bot"); got.ChannelId != ss.WellKnownChIdSIPBot || got.SubscriberId != "svc" {
+		t.Fatalf("service registration = %+v, want svc in the sip-bot channel", got)
+	}
+
+	payload := `{"protocol":"sip-bot/v1"}`
+	writeEvent(t, bot, &ss.SignallingEvent{
+		MsgId: "m-bot-request",
+		C2CEv: &ss.ClientToClientEv{
+			ChannelId: ss.WellKnownChIdSIPBot, FromSubscriber: "svc", ToSubscriber: "svc", Opaque: payload,
+		},
+	})
+	serviceAddr := ss.EPAddr{UserId: "svc", UserSessionId: "s-svc"}
+	resolveARP(t, []*websocket.Conn{bot, service}, service, serviceAddr)
+	got := readEvent(t, service)
+	if got.From != (ss.EPAddr{UserId: "bot:sip", UserSessionId: "s-bot"}) || got.To != serviceAddr ||
+		got.C2CEv == nil || got.C2CEv.ChannelId != ss.WellKnownChIdSIPBot ||
+		got.C2CEv.FromSubscriber != "bot:sip" || got.C2CEv.ToSubscriber != "svc" || got.C2CEv.Opaque != payload {
+		t.Fatalf("relayed sip-bot event = %+v, want stamped bot identity and unchanged opaque payload", got)
+	}
 }
 
 func TestRegisterReturnsWhenHubIsDone(t *testing.T) {

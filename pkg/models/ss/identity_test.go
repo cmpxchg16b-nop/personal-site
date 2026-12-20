@@ -14,12 +14,16 @@ import (
 // state, never a substitute for a resolution.
 
 func identityRegisterEvent(from EPAddr, id SubscriberId, username string, msgID MsgId) *SignallingEvent {
+	return identityRegisterEventOnChannel(WellKnownChIdSIP, from, id, username, msgID)
+}
+
+func identityRegisterEventOnChannel(channelID ChannelId, from EPAddr, id SubscriberId, username string, msgID MsgId) *SignallingEvent {
 	return &SignallingEvent{
 		From:  from,
 		MsgId: msgID,
 		C2SEv: &ClientToSSEv{Register: &ClientToSSRegEv{
 			SubscriberId: id,
-			ChannelId:    WellKnownChIdSIP,
+			ChannelId:    channelID,
 			Username:     username,
 		}},
 	}
@@ -29,22 +33,31 @@ func identityRegisterEvent(from EPAddr, id SubscriberId, username string, msgID 
 // requires a successful ack echoing the stamped id.
 func (h *harness) registerIdentitySession(t *testing.T, from EPAddr, id SubscriberId, username string) {
 	t.Helper()
-	h.in <- identityRegisterEvent(from, id, username, MsgId("m-idreg-"+string(id)+"-"+string(from.UserSessionId)))
+	h.registerIdentitySessionOnChannel(t, WellKnownChIdSIP, from, id, username)
+}
+
+func (h *harness) registerIdentitySessionOnChannel(t *testing.T, channelID ChannelId, from EPAddr, id SubscriberId, username string) {
+	t.Helper()
+	h.in <- identityRegisterEventOnChannel(channelID, from, id, username, MsgId("m-idreg-"+string(id)+"-"+string(from.UserSessionId)))
 	ack := h.recvOut(t)
 	if ack.S2CEv == nil || ack.S2CEv.Err != nil || ack.S2CEv.RegisterResult == nil {
 		t.Fatalf("identity register(%q, %+v) ack: %+v", id, from, ack)
 	}
-	if ack.S2CEv.RegisterResult.ChannelId != WellKnownChIdSIP || ack.S2CEv.RegisterResult.SubscriberId != id {
-		t.Fatalf("identity registerResult = %+v, want the sip channel and %q", ack.S2CEv.RegisterResult, id)
+	if ack.S2CEv.RegisterResult.ChannelId != channelID || ack.S2CEv.RegisterResult.SubscriberId != id {
+		t.Fatalf("identity registerResult = %+v, want channel %q and %q", ack.S2CEv.RegisterResult, channelID, id)
 	}
 }
 
 func identityRelay(from EPAddr, fromID, toID SubscriberId, msgID MsgId, opaque string) *SignallingEvent {
+	return identityRelayOnChannel(WellKnownChIdSIP, from, fromID, toID, msgID, opaque)
+}
+
+func identityRelayOnChannel(channelID ChannelId, from EPAddr, fromID, toID SubscriberId, msgID MsgId, opaque string) *SignallingEvent {
 	return &SignallingEvent{
 		From:  from,
 		MsgId: msgID,
 		C2CEv: &ClientToClientEv{
-			ChannelId:      WellKnownChIdSIP,
+			ChannelId:      channelID,
 			FromSubscriber: fromID,
 			ToSubscriber:   toID,
 			Opaque:         opaque,
@@ -55,14 +68,18 @@ func identityRelay(from EPAddr, fromID, toID SubscriberId, msgID MsgId, opaque s
 // expectARPRequest requires the next emitted event to be the provider's ARP
 // request for id.
 func (h *harness) expectARPRequest(t *testing.T, id SubscriberId) *SignallingEvent {
+	return h.expectARPRequestOnChannel(t, WellKnownChIdSIP, id)
+}
+
+func (h *harness) expectARPRequestOnChannel(t *testing.T, channelID ChannelId, id SubscriberId) *SignallingEvent {
 	t.Helper()
 	request := h.recvOut(t)
 	if request.Broadcast == nil || request.Broadcast.ARP == nil ||
 		request.Broadcast.ARP.Operation != ARPOperationRequest || request.From != testProviderAddr {
 		t.Fatalf("event = %+v, want an ARP request from the provider", request)
 	}
-	if request.Broadcast.ARP.ChannelId != WellKnownChIdSIP || request.Broadcast.ARP.SubscriberId != id {
-		t.Fatalf("ARP request = %+v, want the sip channel and %q", request.Broadcast.ARP, id)
+	if request.Broadcast.ARP.ChannelId != channelID || request.Broadcast.ARP.SubscriberId != id {
+		t.Fatalf("ARP request = %+v, want channel %q and %q", request.Broadcast.ARP, channelID, id)
 	}
 	return request
 }
@@ -103,8 +120,53 @@ func TestIdentitySubscriberID(t *testing.T) {
 			}
 		})
 	}
-	if !IsIdentityChannel(WellKnownChIdSIP) || IsIdentityChannel(WellKnownChIdMain) {
-		t.Fatal("only the sip channel is an identity namespace")
+	if !IsIdentityChannel(WellKnownChIdSIP) || !IsIdentityChannel(WellKnownChIdSIPBot) || IsIdentityChannel(WellKnownChIdMain) {
+		t.Fatal("sip and sip-bot must be identity namespaces; main must not be one")
+	}
+}
+
+func TestSIPBotIdentityChannelRegistrationARPAndRelay(t *testing.T) {
+	if WellKnownChIdSIPBot != ChannelId("1485d26b-f122-481e-ad62-2dd30c71764b") {
+		t.Fatalf("WellKnownChIdSIPBot = %q, want the permanent id", WellKnownChIdSIPBot)
+	}
+	h := startProvider(t)
+	bot := EPAddr{UserId: "bot:sip", UserSessionId: "s-bot"}
+	botTab2 := EPAddr{UserId: "bot:sip", UserSessionId: "s-bot-2"}
+	service := EPAddr{UserId: "svc", UserSessionId: "s-svc"}
+	h.registerIdentitySessionOnChannel(t, WellKnownChIdSIPBot, bot, "bot:sip", "sip-bot")
+	h.registerIdentitySessionOnChannel(t, WellKnownChIdSIPBot, botTab2, "bot:sip", "sip-bot")
+	h.registerIdentitySessionOnChannel(t, WellKnownChIdSIPBot, service, "svc", "user-sip")
+
+	payload := `{"protocol":"sip-bot/v1"}`
+	h.in <- identityRelayOnChannel(WellKnownChIdSIPBot, service, "svc", "bot:sip", "m-bot-event", payload)
+	request := h.expectARPRequestOnChannel(t, WellKnownChIdSIPBot, "bot:sip")
+	h.answerARP(t, request, bot)
+	first := h.recvOut(t)
+	h.answerARP(t, request, botTab2)
+	second := h.recvOut(t)
+	for i, got := range []*SignallingEvent{first, second} {
+		if got.C2CEv == nil || got.C2CEv.ChannelId != WellKnownChIdSIPBot ||
+			got.C2CEv.FromSubscriber != "svc" || got.C2CEv.ToSubscriber != "bot:sip" || got.C2CEv.Opaque != payload {
+			t.Fatalf("relayed event %d = %+v, want unchanged sip-bot opaque c2c", i, got)
+		}
+	}
+	if first.To != bot || second.To != botTab2 {
+		t.Fatalf("relayed destinations = %+v / %+v, want both bot sessions", first.To, second.To)
+	}
+
+	h.in <- &SignallingEvent{From: service, MsgId: "m-bot-profile", C2SEv: &ClientToSSEv{
+		ChannelProfileQuery: &ClientToSSChannelProfileQuery{ChannelId: WellKnownChIdSIPBot},
+	}}
+	profile := h.recvOut(t)
+	if got := profile.S2CEv.ChannelProfile; got == nil || got.ChannelName != "sip-bot" || got.Visible {
+		t.Fatalf("sip-bot channel profile = %+v, want invisible sip-bot", profile)
+	}
+	h.in <- &SignallingEvent{From: service, MsgId: "m-bot-members", C2SEv: &ClientToSSEv{
+		ListChannelMembers: &ClientToSSListChannelMembers{ChannelId: WellKnownChIdSIPBot},
+	}}
+	members := h.recvOut(t)
+	if got := members.S2CEv.ChannelMbsListResult; got == nil || got.HasMore || len(got.Members) != 0 {
+		t.Fatalf("sip-bot members = %+v, want an empty final page", members)
 	}
 }
 

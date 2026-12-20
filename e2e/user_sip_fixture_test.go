@@ -48,6 +48,11 @@ func TestUserSipBrowserFixture(t *testing.T) {
 	topo.udpListenIP = "0.0.0.0"
 	topo.udpPublicIP = fixturePublicIP(t)
 	topo.startService()
+	// Browser sessions that exercise /call through sip-bot opt into the third
+	// process; the ordinary user-sip fixture stays two-process.
+	if os.Getenv("PERSONAL_SITE_BROWSER_FIXTURE_SIP_BOT") == "1" {
+		startSipBotProcess(t, topo)
+	}
 
 	control := startPBXControl(t, topo)
 	info := map[string]any{

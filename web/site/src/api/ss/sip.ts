@@ -100,6 +100,28 @@ export interface ExternalSIPDialInput {
   kind: SIPCallKind;
 }
 
+/** Optional browser-control behavior for a sip-bot originated outbound call. */
+export interface ExternalSIPDialControl {
+  /** The resource ID assigned by sip-bot, retained across the real SIP dial. */
+  callId: string;
+  /** Sends one accepted-call key over the main-channel control path. */
+  sendDTMF: (digit: string) => void;
+}
+
+export type ExternalSIPDialErrorCode =
+  "invalid" | "conflict" | "unavailable" | "internal";
+
+/** A controlled dial failure that can be reported without guessing its cause. */
+export class ExternalSIPDialError extends Error {
+  constructor(
+    readonly code: ExternalSIPDialErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ExternalSIPDialError";
+  }
+}
+
 export interface ExternalSIPMessageInput {
   credentialId: string;
   target: string;
@@ -241,6 +263,8 @@ interface CallRuntime {
   readonly pc: RTCPeerConnection;
   readonly audioSender: RTCRtpSender;
   readonly videoSender: RTCRtpSender | null;
+  /** Non-null only for a bot-originated runtime; ordinary calls use RTP DTMF. */
+  readonly controlledDTMF: ((digit: string) => void) | null;
   readonly pendingRemoteCandidates: RTCIceCandidateInit[];
   readonly pendingLocalCandidates: RTCIceCandidateInit[];
   remoteDescriptionKey: string | null;
@@ -431,7 +455,10 @@ export class ExternalSIPClient {
     return call;
   }
 
-  private createRuntime(call: ExternalSIPCall): CallRuntime {
+  private createRuntime(
+    call: ExternalSIPCall,
+    controlledDTMF: ((digit: string) => void) | null = null,
+  ): CallRuntime {
     const existing = this.runtimes.get(call.callId);
     if (existing !== undefined) return existing;
     // The server's SIP answerer publishes a public UDPMux host candidate and
@@ -449,6 +476,7 @@ export class ExternalSIPClient {
       pc,
       audioSender: audioTransceiver.sender,
       videoSender: videoTransceiver?.sender ?? null,
+      controlledDTMF,
       pendingRemoteCandidates: [],
       pendingLocalCandidates: [],
       remoteDescriptionKey: null,
@@ -578,12 +606,40 @@ export class ExternalSIPClient {
     });
   }
 
-  async dial(input: ExternalSIPDialInput): Promise<string | null> {
+  async dial(
+    input: ExternalSIPDialInput,
+    control?: ExternalSIPDialControl,
+  ): Promise<string | null> {
     const credentialId = input.credentialId.trim();
     const target = input.target.trim();
-    if (this.closed || credentialId === "" || target === "") return null;
+    if (
+      this.closed ||
+      credentialId === "" ||
+      target === "" ||
+      control?.callId === ""
+    ) {
+      if (control !== undefined) {
+        throw new ExternalSIPDialError(
+          this.closed ? "unavailable" : "invalid",
+          this.closed ? "External SIP client is closed" : "Invalid call request",
+        );
+      }
+      return null;
+    }
+    const callId = control?.callId ?? this.randomUUID();
+    if (
+      this.state.calls[callId] !== undefined ||
+      this.runtimes.has(callId)
+    ) {
+      if (control !== undefined) {
+        throw new ExternalSIPDialError(
+          "conflict",
+          "A call with this callId already exists",
+        );
+      }
+      return null;
+    }
     this.audio?.resume();
-    const callId = this.randomUUID();
     const now = this.now();
     const call: ExternalSIPCall = {
       callId,
@@ -601,14 +657,32 @@ export class ExternalSIPClient {
       calls: { ...this.state.calls, [callId]: call },
     };
     this.publish();
+    let runtime: CallRuntime | null = null;
     try {
-      const runtime = this.createRuntime(call);
+      runtime = this.createRuntime(call, control?.sendDTMF ?? null);
       await this.createAndSendOffer(runtime, call, "dial");
+      if (control !== undefined && !runtime.offerSent) {
+        throw new ExternalSIPDialError(
+          "conflict",
+          "Call ended before its offer was sent",
+        );
+      }
     } catch (error) {
+      // ICE writes follow the offer on this same path. Once offerSent is true,
+      // the browser RPC has fulfilled its only promise even if a later ICE
+      // failure terminates the call and is reported through normal call state.
+      const offerSent = runtime?.offerSent ?? false;
       await this.failCall(
         callId,
         conciseSIPReason(error, "Unable to start call"),
       );
+      if (control !== undefined && !offerSent) {
+        if (error instanceof ExternalSIPDialError) throw error;
+        throw new ExternalSIPDialError(
+          "internal",
+          conciseSIPReason(error, "Unable to start call"),
+        );
+      }
     }
     return callId;
   }
@@ -644,12 +718,16 @@ export class ExternalSIPClient {
 
   /** The accepted call's DTMF dialer, while telephone-event is negotiated. */
   dtmfFor(callId: string): DialerHandle | null {
-    return dialerForSender(() => {
-      const runtime = this.runtimes.get(callId);
-      return runtime !== undefined && this.runtimeIsLive(runtime)
-        ? runtime.audioSender
-        : null;
-    });
+    const runtime = this.runtimes.get(callId);
+    return dialerForSender(
+      () => {
+        const current = this.runtimes.get(callId);
+        return current !== undefined && this.runtimeIsLive(current)
+          ? current.audioSender
+          : null;
+      },
+      runtime?.controlledDTMF ?? undefined,
+    );
   }
 
   private async control(callId: string, action: SIPCallAction): Promise<void> {
@@ -995,7 +1073,10 @@ export class ExternalSIPClient {
 }
 
 export interface UseExternalSIPResult extends ExternalSIPSnapshot {
-  dial: (input: ExternalSIPDialInput) => Promise<string | null>;
+  dial: (
+    input: ExternalSIPDialInput,
+    control?: ExternalSIPDialControl,
+  ) => Promise<string | null>;
   accept: (callId: string) => Promise<void>;
   decline: (callId: string) => Promise<void>;
   end: (callId: string) => Promise<void>;
@@ -1038,8 +1119,8 @@ export function useExternalSIP(
   }, [tunnel, audio, camera]);
 
   const dial = useCallback(
-    (input: ExternalSIPDialInput) =>
-      clientRef.current?.dial(input) ?? Promise.resolve(null),
+    (input: ExternalSIPDialInput, control?: ExternalSIPDialControl) =>
+      clientRef.current?.dial(input, control) ?? Promise.resolve(null),
     [],
   );
   const accept = useCallback(

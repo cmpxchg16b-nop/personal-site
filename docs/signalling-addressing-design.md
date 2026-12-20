@@ -87,9 +87,18 @@ Provider 侧另有独立 `ProviderPort` 接口（`Send/Receive/EPAddr/Close`）�
 
 外部 user-level SIP 服务是独立的 `sip` 子命令进程，以普通 UA 身份注册到 `/api/ss/ws`；浏览器与它之间的 SIP 信令封装在 `c2CEv.opaque`（一个字符串）里，由主进程原样 relay，主进程不解析其内容。它走的是同一条 WebSocket、同一套 Switch/Provider/ARP，不存在旁路。详细设计见 [用户级 SIP 隧道化设计](user-sip-tunnel-design.md)。
 
-它注册在专用的 invisible channel `sip`（`WellKnownChIdSIP`）。这是一个 **identity namespace**：`WebSocketPort` 把会话的认证身份（JWT email，否则 `sub`）盖章到该 channel 的 `register.subscriberId` 和 `c2CEv.fromSubscriber` 上，客户端既不能自选地址，也不能冒用他人身份作为 relay 源。该 channel 仍走 ARP：注册地址只是注册状态，不充当三层到二层的解析结果；一个身份可被同一 user 的多个 session 同时持有，每个应答过 ARP 的 session 各收到一份独立副本。
+它注册在专用的 invisible channel `sip`（`WellKnownChIdSIP`）。sip-bot 后端另有独立
+identity channel `sip-bot`（`WellKnownChIdSIPBot`）。两者都是 **identity namespace**：
+`WebSocketPort` 把会话的认证身份（JWT email，否则 `sub`）盖章到该 channel 的
+`register.subscriberId` 和 `c2CEv.fromSubscriber` 上，客户端既不能自选地址，也不能冒用
+他人身份作为 relay 源。这些 channel 仍走 ARP：注册地址只是注册状态，不充当三层到二层的
+解析结果；一个身份可被同一 user 的多个 session 同时持有，每个应答过 ARP 的 session 各
+收到一份独立副本。
 
-该隧道与 `pkg/rtc/sipbot` 不同：sipbot 是普通 channel 客户端，通话对话框走 `c2CEv.call` 和 Provider relay。
+sip-bot 的聊天仍在普通 channel，但 `/call` 直接通过 main `c2CEv.opaque` 通知当前浏览器
+执行 user-sip 拨号；后端调用走 `(WellKnownChIdSIPBot, ServiceSubscriberID)`。普通 channel
+的 relay 也校验源 subscriber 的注册绑定等于外层认证 `(userId,userSessionId)`，防止伪造
+peer-owner 或 bot 控制来源。详见 [sip-bot-user-sip-rebase.md](sip-bot-user-sip-rebase.md)。
 
 ## 4. 三张表不能混用
 

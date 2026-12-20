@@ -3,8 +3,8 @@
 The signalling sub-system lets the site's visitors discover each other and
 broker WebRTC session establishment (session descriptions and trickle ICE
 candidates) between them. Client identity comes from the caller's JWT
-session (see _Identity_). It is a prototype: only the main channel
-and the invisible sip channel exist, and all state lives in process memory.
+session (see _Identity_). It is a prototype: the main channel and the invisible
+sip/sip-bot identity channels exist, and all state lives in process memory.
 
 ## Components
 
@@ -22,6 +22,7 @@ and the invisible sip channel exist, and all state lives in process memory.
 | Music bot        | `pkg/rtc/musicbot`                 | A music-purpose `BotMessageHandler`: chat CLI (`/help`, `/list-songs`, `/play`), voice calls answered with a song of the injected songbook (PCMU or opus, see `pkg/models/audiosource`), video declined.  |
 | Transport        | `pkg/api/websocket_ss`             | `WebSocketSSHandler` upgrades requests and resolves identity; `WebSocketPort` wraps raw WS connections and performs normalized read/write.                                                              |
 | User SIP tunnel  | `pkg/siptunnel`                    | The `sip` subcommand's signalling client: registers the service address in the invisible sip channel, answers ARP, owns user-SIP delivery IDs and implements `sipregistration.Bridge`. See [the tunnel design](user-sip-tunnel-design.md). |
+| Bot SIP bridge   | `pkg/sipbridge`                    | Strict sip-bot/v1 messages between the adapter and user-sip over the separate invisible sip-bot identity channel. |
 | Switch           | `pkg/api/websocket_ss` (`switch.go`, `port.go`, `websocket_port.go`) | Independent generic `Port` attachments, CAM learning, unicast and ARP flooding; WS and Provider Go-channel ports share the public interface. |
 | Wiring           | `cmd/server/main.go`               | Mounts the handler at `/api/ss/ws`, backed by the in-memory provider; when the configuration document carries an `<echoBot/>` or `<musicBot/>` element, also hosts the bots as clients of the endpoint.   |
 | E2E tests        | `e2e/websocket_ss_test.go`, `e2e/user_sip_tunnel_test.go` | Drives the real server binary over WebSocket — the first with deliberately independent wire views, the second with the real `sip` subcommand and a loopback PBX. |
@@ -180,9 +181,11 @@ addresses are registration state, never a substitute — and every session that
 has answered receives its own copy. See
 [the tunnel design](user-sip-tunnel-design.md).
 
-This is separate from `pkg/rtc/sipbot`, which is an ordinary channel client whose
-call dialog travels in `c2CEv.call` through Provider relay. See
-[User-level SIP subsystem](user-sip-subsystem.md) for the external service.
+sip-bot remains an ordinary chat-channel client for dcmsg and direct browser
+control. Its backend calls use the separate invisible sip-bot identity channel;
+external calls no longer travel in bot-owned `c2CEv.call` or media. See
+[User-level SIP subsystem](user-sip-subsystem.md) and
+[sip-bot-user-sip-rebase.md](sip-bot-user-sip-rebase.md).
 
 ### Client ↔ client relay (`c2CEv`)
 
@@ -858,3 +861,6 @@ its address there nor claim another's as the source of a relay.
   stamping against forged sources, and the relay's `SubscriberNotFound`
   answer while the service is not registered. `TestUserSipBrowserFixture` in
   the same package serves that topology to a browser-driven session.
+- `e2e/sip_bot_rebase_test.go` adds the real bot process and a Go WebRTC UA:
+  chat commands, direct browser control, real user-sip offer/ICE/RTP, DTMF,
+  MESSAGE fan-out and exact registration deletion run without a browser.

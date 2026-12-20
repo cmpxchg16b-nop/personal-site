@@ -456,8 +456,8 @@ worker 里执行，不阻塞隧道读循环。
 - 身份 id 取自 JWT email：IdP 侧改 email 会换身份，进程内存里的凭据随之丢失
   （与既有“重启即丢”同级）。
 - 抢注 well-known subscriber id 的 DoS 没有在协议层解决。
-- main channel 的 `fromSubscriber` 仍然只校验存在性；本设计没有改 main channel
-  的 relay 规则，identity channel 的盖章是 sip 命名空间特有的。
+- 后续 sip-bot 嫁接已把普通 channel 的源 subscriber 与外层认证 session 绑定校验
+  补齐；这是 bot owner 委托和 main-channel 浏览器控制的共同安全前提。
 - `serve` 仍接受已废弃的 `--webrtc-udp-mux-*` flag，仅为兼容现有部署参数。
 
 ## 15. 决策记录
@@ -473,3 +473,16 @@ worker 里执行，不阻塞隧道读循环。
 | sip channel id | `9d9c3749-01bb-4028-aaf7-f3497c5b112d`（`uuidgen` 现场生成） | 用户要求 |
 | sip 服务地址 | well-known 三层地址 `72a47f35-462e-4dc9-9096-3014a89ec54b`；token 的 `sub` 用同一个值 | 本设计 |
 | 能力可用性检测 | 信令层 c2c ping + 主进程错误码；不可用时 UI 提示并禁用操作 | 用户要求 |
+
+## 16. sip-bot 嫁接附加协议（2026-12-20）
+
+user-sip 现以同一 service token 在另一个 invisible identity channel
+`WellKnownChIdSIPBot` 再注册一次；其完整三层地址与浏览器 sip 地址不同。该通道只接受
+`bot:sip` 机器身份的 `sip-bot/v1` 请求，并允许它显式委托已经验证的用户 subject。
+普通浏览器协议没有 owner 委托字段。
+
+这与浏览器拨号控制是两条路径：`/call` 由 sip-bot 直接通过 main-channel
+`c2CEv.opaque` 通知发起命令的浏览器，浏览器调用现有 ExternalSIPClient 生成真实 offer，
+再使用本文的 sip channel。user-sip 不为 bot 实现另一套无-offer 拨号状态机。后端协议
+负责注册管理、MESSAGE、owner 订阅事件和 DTMF。完整设计见
+[sip-bot-user-sip-rebase.md](sip-bot-user-sip-rebase.md)。

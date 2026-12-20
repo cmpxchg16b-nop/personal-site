@@ -38,6 +38,8 @@ import (
 	"personal-site/pkg/rtc/musicbot"
 	"personal-site/pkg/rtc/sipbot"
 	pkgsession "personal-site/pkg/session"
+	"personal-site/pkg/sipbridge"
+	"personal-site/pkg/siptunnel"
 
 	"github.com/alecthomas/kong"
 	"github.com/joho/godotenv"
@@ -439,99 +441,59 @@ func startMusicBot(ctx context.Context, cfg *pkgmodelsserverconfig.MusicBotXML, 
 		}
 		sources = append(sources, src)
 	}
-	return startBotClient(ctx, "music bot", &cfg.BotClientXML, udpMux, stereoOpusPCFactory(udpMux, false), func(client *rtc.HeadlessRTCClient) {
+	return startBotClient(ctx, "music bot", &cfg.BotClientXML, udpMux, stereoOpusPCFactory(udpMux), func(client *rtc.HeadlessRTCClient) {
 		musicbot.New(client, musicbot.Configuration{Logger: logger, AudioSources: sources})
 	})
 }
 
-// startSipBot wires the independent sip-bot process (pkg/rtc/sipbot): the session
-// border controller between the chat's WebRTC phone sessions and an
-// external SIP network. Its user sessions (the SIP credentials the chat
-// users /register) live in an on-memory store for the process lifetime;
-// the element's testSIPContact is the CLI /test-call command's callee;
-// its optional <sipCredentialPool/> child is the pool of SIP accounts
-// the bot lends to users who bring no credential of their own — an
-// entry the pool rejects (a malformed sipUri or usernameRange, an empty
-// sipServer) fails the startup, the music bot's audioSource discipline.
-// Its optional <yellowPage/> child is the phone book the CLI's
-// /yellow-page command lists. Its optional webrtcCodecs attribute is
-// the presumed WebRTC codec list (the end-to-end codec negotiation's
-// vocabulary, comma-separated names) — an unknown name fails the
-// startup. Its optional ipPreference attribute
-// ("v6Only", "v4Only", "default") selects the address family every DNS
-// resolution in the sip leg honors — with an explicit
-// upstreamDNSResolver the bot's filtering DNS proxy relays to, required
-// for a non-default preference; an invalid pairing fails the startup.
-// Its optional maxMessageBytes attribute is the byte-size cap of one
-// /send message's body (unset selects the default, 800 — the UDP
-// datagram budget); an out-of-range value fails the startup. Its
-// optional webrtcVideoCodecs attribute is the presumed WebRTC video
-// codec list (the /video-call offer's vocabulary and the inbound video
-// call's selection order, comma-separated names) — an unknown name
-// fails the startup.
+// startSipBot wires the chat adapter and its authenticated user-sip backend.
+// The chat client still needs WebRTC DataChannels; external SIP signalling and
+// media live exclusively in the sip process. Browser control travels directly
+// over the main channel's opaque c2c slot.
 func startSipBot(ctx context.Context, cfg *pkgmodelsserverconfig.SipBotXML, udpMux *rtc.UDPMux) error {
-	pool, err := sipCredentialPoolOf(cfg.CredentialPool)
-	if err != nil {
+	if cfg.ChannelId != "" && pkgmodelsss.ChannelId(cfg.ChannelId) != pkgmodelsss.WellKnownChIdMain {
+		return fmt.Errorf("sip bot: browser control requires the main channel")
+	}
+	if cfg.SubscriberId != "" && cfg.SubscriberId != string(sipbridge.AdapterChatSubscriberID) {
+		return fmt.Errorf("sip bot: subscriberId must be %q for browser control", sipbridge.AdapterChatSubscriberID)
+	}
+	if err := checkStaticSessionToken(cfg.JWT, sipbridge.AdapterUserID, "sip bot"); err != nil {
 		return err
 	}
-	ipPreference, err := sipbot.ParseIPPreference(cfg.IPPreference, cfg.UpstreamDNSResolver)
-	if err != nil {
+	chatConfig := cfg.BotClientXML
+	chatConfig.ChannelId = string(pkgmodelsss.WellKnownChIdMain)
+	chatConfig.SubscriberId = string(sipbridge.AdapterChatSubscriberID)
+	var adapter *sipbot.Handler
+	backend := sipbridge.NewClient(sipbridge.Config{
+		URL: cfg.URL, Token: cfg.JWT, ChannelID: pkgmodelsss.WellKnownChIdSIPBot,
+		SelfID: sipbridge.AdapterSubscriberID, PeerUserID: siptunnel.ServiceUserID,
+		PeerSubscriberID: siptunnel.ServiceSubscriberID, Logger: logger,
+		OnReady: func() {
+			if adapter != nil {
+				adapter.Resubscribe()
+			}
+		},
+	}, nil)
+	if err := startBotClient(ctx, "sip bot", &chatConfig, udpMux, nil, func(client *rtc.HeadlessRTCClient) {
+		adapter = sipbot.New(client, backend, sipbot.Configuration{Logger: logger})
+	}); err != nil {
 		return err
 	}
-	webrtcCodecs, err := sipbot.ParseWebRTCCodecs(cfg.WebRTCCodecs)
-	if err != nil {
-		return err
-	}
-	webrtcVideoCodecs, err := sipbot.ParseWebRTCVideoCodecs(cfg.WebRTCVideoCodecs)
-	if err != nil {
-		return err
-	}
-	maxMessageBytes, err := sipbot.ParseMaxMessageBytes(cfg.MaxMessageBytes)
-	if err != nil {
-		return err
-	}
-	return startBotClient(ctx, "sip bot", &cfg.BotClientXML, udpMux, stereoOpusPCFactory(udpMux, true), func(client *rtc.HeadlessRTCClient) {
-		sipbot.New(client, sipbot.NewOnMemoryUserSessionStorage(), pool, sipbot.Configuration{Logger: logger, TestSIPContact: cfg.TestSIPContact, YellowPage: yellowPageOf(cfg.YellowPage), WebRTCCodecs: webrtcCodecs, WebRTCVideoCodecs: webrtcVideoCodecs, IPPreference: ipPreference, UpstreamDNSResolver: cfg.UpstreamDNSResolver, MaxMessageBytes: maxMessageBytes})
-	})
-}
-
-// sipCredentialPoolOf converts the element's <sipCredentialPool/> child
-// into the bot's pool — nil when the element carries none (the bot then
-// lends nothing, and a /call without a registration answers with the
-// /register hint).
-func sipCredentialPoolOf(x *pkgmodelsserverconfig.SipCredentialPoolXML) (*sipbot.SIPCredentialPool, error) {
-	if x == nil {
-		return nil, nil
-	}
-	credentials := make([]sipbot.SIPCredential, 0, len(x.Credentials))
-	for _, c := range x.Credentials {
-		credentials = append(credentials, sipbot.SIPCredential{URI: c.URI, Password: c.Password})
-	}
-	ranges := make([]sipbot.SIPCredentialRange, 0, len(x.Ranges))
-	for _, r := range x.Ranges {
-		ranges = append(ranges, sipbot.SIPCredentialRange{UsernameRange: r.UsernameRange, Password: r.Password, SIPServer: r.SIPServer})
-	}
-	return sipbot.NewSIPCredentialPool(credentials, ranges)
-}
-
-// yellowPageOf converts the element's <yellowPage/> child into the
-// bot's phone book — nil when the element carries none (the /yellow-page
-// command then answers that the page is empty). Nothing is validated:
-// a contact's aor is anything /call accepts, and a bad one simply fails
-// when dialed.
-func yellowPageOf(x *pkgmodelsserverconfig.YellowPageXML) []sipbot.YellowPageSection {
-	if x == nil {
-		return nil
-	}
-	sections := make([]sipbot.YellowPageSection, 0, len(x.Sections))
-	for _, s := range x.Sections {
-		section := sipbot.YellowPageSection{ID: s.ID, Name: s.Name, Contacts: make([]sipbot.YellowPageContact, 0, len(s.Contacts))}
-		for _, c := range s.Contacts {
-			section.Contacts = append(section.Contacts, sipbot.YellowPageContact{ID: c.ID, Name: c.Name, Description: c.Description, AOR: c.AOR})
+	go func() {
+		for ctx.Err() == nil {
+			err := backend.Run(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			logger.Warn("sip bot: user-sip bridge ended, reconnecting", "err", err, "retryIn", defaultBotReconnectInterval)
+			select {
+			case <-time.After(defaultBotReconnectInterval):
+			case <-ctx.Done():
+				return
+			}
 		}
-		sections = append(sections, section)
-	}
-	return sections
+	}()
+	return nil
 }
 
 // stereoOpusPCFactory builds the music bot's peer-connection factory:
@@ -543,12 +505,9 @@ func yellowPageOf(x *pkgmodelsserverconfig.YellowPageXML) []sipbot.YellowPageSec
 // offer carries it and every browser answers it, so the song keeps its
 // channels. The music bot declines video calls, yet the default video
 // codecs stay registered so a video m-line the peer proposes still
-// negotiates instead of being rejected out of hand. dtmf says whether
-// telephone-event (RFC 4733) joins the audio codecs — the sip bot takes
-// it (its calls face IVRs the user drives with a dial pad), the music
-// bot does not (a music line has no use for one, and a browser seeing
-// the capability would offer the pad).
-func stereoOpusPCFactory(udpMux *rtc.UDPMux, dtmf bool) func(polite bool) (*webrtc.PeerConnection, error) {
+// negotiates instead of being rejected out of hand. The music line has no
+// use for telephone-event.
+func stereoOpusPCFactory(udpMux *rtc.UDPMux) func(polite bool) (*webrtc.PeerConnection, error) {
 	return func(polite bool) (*webrtc.PeerConnection, error) {
 		m := &webrtc.MediaEngine{}
 		// The audio defaults, opus upgraded to stereo; the video defaults
@@ -562,9 +521,6 @@ func stereoOpusPCFactory(udpMux *rtc.UDPMux, dtmf bool) func(polite bool) (*webr
 			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeG722, ClockRate: 8000}, PayloadType: 9},
 			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypePCMU, ClockRate: 8000}, PayloadType: 0},
 			{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypePCMA, ClockRate: 8000}, PayloadType: 8},
-		}
-		if dtmf {
-			audio = append(audio, rtc.TelephoneEventCodec)
 		}
 		for _, c := range audio {
 			if err := m.RegisterCodec(c, webrtc.RTPCodecTypeAudio); err != nil {

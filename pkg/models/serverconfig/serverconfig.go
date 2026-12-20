@@ -171,56 +171,10 @@ type MusicBotXML struct {
 	AudioSources []AudioSourceXML `xml:"audioSource"`
 }
 
-// SipBotXML mirrors the <sipBot/> section of serverConfig.xml: a bot
-// client (the embedded BotClientXML attributes) carrying the sip bot's
-// test callee, its presumed WebRTC codec list, its credential pool, and
-// its yellow page.
+// SipBotXML is the user-sip chat adapter's ordinary bot client. It has no
+// SIP account pool, codec, DNS, or media configuration of its own.
 type SipBotXML struct {
 	BotClientXML
-	// TestSIPContact is the raw testSIPContact attribute: the SIP
-	// address the bot CLI's /test-call command dials (e.g.
-	// "9664@192.168.1.2") — a known-good callee on the SIP network the
-	// deployment tests against. Empty disables /test-call.
-	TestSIPContact string `xml:"testSIPContact,attr"`
-	// WebRTCCodecs is the raw webrtcCodecs attribute: the presumed
-	// WebRTC codec list as a comma-separated list of codec names
-	// ("opus,g722,pcmu,pcma" — empty selects the default): the outbound
-	// SIP offer's codec list, and the inbound call's selection order
-	// among the caller's offer. Parsed and validated at wiring time with
-	// sipbot.ParseWebRTCCodecs (see cmd/server).
-	WebRTCCodecs string `xml:"webrtcCodecs,attr"`
-	// WebRTCVideoCodecs is the raw webrtcVideoCodecs attribute: the
-	// presumed WebRTC video codec list as a comma-separated list of
-	// video codec names ("vp8,h264" — empty selects the default): the
-	// /video-call offer's video codec list, and the inbound video call's
-	// selection order among the caller's offer. Parsed and validated at
-	// wiring time with sipbot.ParseWebRTCVideoCodecs (see cmd/server).
-	WebRTCVideoCodecs string `xml:"webrtcVideoCodecs,attr"`
-	// MaxMessageBytes is the raw maxMessageBytes attribute: the
-	// byte-size cap of one /send message's body — a SIP MESSAGE rides
-	// UDP, so the body must leave room for the SIP header block inside
-	// one datagram (docs/sip-bot.md §10 carries the arithmetic). Zero
-	// (unset) selects the default. Validated at wiring time with
-	// sipbot.ParseMaxMessageBytes (see cmd/server).
-	MaxMessageBytes int `xml:"maxMessageBytes,attr"`
-	// IPPreference is the raw ipPreference attribute: the address family
-	// every DNS resolution in the sip leg honors — "v6Only", "v4Only",
-	// or "default" (empty, the default). Validated at wiring time with
-	// sipbot.ParseIPPreference (see cmd/server).
-	IPPreference string `xml:"ipPreference,attr"`
-	// UpstreamDNSResolver is the raw upstreamDNSResolver attribute: the
-	// upstream DNS resolver (host[:port], the port defaulting to 53) the
-	// bot's filtering DNS proxy relays to — required with a non-default
-	// ipPreference, rejected with the default.
-	UpstreamDNSResolver string `xml:"upstreamDNSResolver,attr"`
-	// CredentialPool is nil when the element carries no
-	// <sipCredentialPool/> child; the sip bot then has no accounts to
-	// lend, and a /call from a user without a registration always
-	// answers with the register hint.
-	CredentialPool *SipCredentialPoolXML `xml:"sipCredentialPool"`
-	// YellowPage is nil when the element carries no <yellowPage/> child;
-	// the bot's /yellow-page command then answers that the page is empty.
-	YellowPage *YellowPageXML `xml:"yellowPage"`
 }
 
 // UserSipXML mirrors the <userSip/> section of serverConfig.xml: the
@@ -246,70 +200,6 @@ type UserSipXML struct {
 	// the service ends it.
 	PingInterval string `xml:"pingInterval,attr"`
 	PongTimeout  string `xml:"pongTimeout,attr"`
-}
-
-// SipCredentialPoolXML mirrors the <sipCredentialPool/> child of the
-// <sipBot/> section: the pool of SIP accounts the bot lends to chat
-// users who bring no credential of their own — zero or more
-// <sipCredential/> entries, then zero or more <sipCredentialRange/>
-// entries. Converted to the bot's pool with sipbot.NewSIPCredentialPool
-// at wiring time (see cmd/server).
-type SipCredentialPoolXML struct {
-	Credentials []SipCredentialXML      `xml:"sipCredential"`
-	Ranges      []SipCredentialRangeXML `xml:"sipCredentialRange"`
-}
-
-// SipCredentialXML mirrors one <sipCredential/> entry: one SIP account,
-// the full URI (sipUri, e.g. "sip:1001@sip.example.com") and its
-// password.
-type SipCredentialXML struct {
-	URI      string `xml:"sipUri,attr"`
-	Password string `xml:"password,attr"`
-}
-
-// SipCredentialRangeXML mirrors one <sipCredentialRange/> entry: every
-// username in usernameRange ("<integer>-<integer>", both ends inclusive
-// — "1101-1120" is the twenty accounts 1101…1120) registering on
-// sipServer (host[:port]) with the shared password. The schema marks
-// sipServer optional so a range can be sketched without it; the wiring
-// rejects an empty one at startup.
-type SipCredentialRangeXML struct {
-	UsernameRange string `xml:"usernameRange,attr"`
-	Password      string `xml:"password,attr"`
-	SIPServer     string `xml:"sipServer,attr"`
-}
-
-// YellowPageXML mirrors the <yellowPage/> child of the <sipBot/>
-// section: the bot's phone book of example callable numbers, printed
-// into the chat by the CLI's /yellow-page command — zero or more
-// <section/> elements. Converted to the bot's Configuration.YellowPage
-// at wiring time (see cmd/server).
-type YellowPageXML struct {
-	Sections []YellowPageSectionXML `xml:"section"`
-}
-
-// YellowPageSectionXML mirrors one <section/> of the yellow page: a
-// named group of contacts. ID is an opaque string uniquely identifying
-// the section in the document; Name is the display caption the
-// /yellow-page listing prints.
-type YellowPageSectionXML struct {
-	ID       string                 `xml:"id,attr"`
-	Name     string                 `xml:"name,attr"`
-	Contacts []YellowPageContactXML `xml:"contact"`
-}
-
-// YellowPageContactXML mirrors one <contact/> of a yellow-page section:
-// one example callable number. ID is an opaque string uniquely
-// identifying the contact in the document; Name the display name; AOR
-// the dial target — anything the bot CLI's /call accepts (a bare user
-// "9196", user@host, or a full SIP URI), deliberately unvalidated;
-// Description an optional one-line note the listing prints beside the
-// entry.
-type YellowPageContactXML struct {
-	ID          string `xml:"id,attr"`
-	Name        string `xml:"name,attr"`
-	AOR         string `xml:"aor,attr"`
-	Description string `xml:"description,attr"`
 }
 
 // AudioSourceXML mirrors a single <audioSource/> entry of the

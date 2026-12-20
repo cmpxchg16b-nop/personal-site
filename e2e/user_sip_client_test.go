@@ -23,6 +23,7 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"personal-site/pkg/models/ss"
+	"personal-site/pkg/rtc"
 	"personal-site/pkg/siptunnel"
 )
 
@@ -550,7 +551,15 @@ func newBrowserPeerConnection() (*webrtc.PeerConnection, error) {
 	settings := webrtc.SettingEngine{}
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
-	return webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(webrtc.Configuration{})
+	engine := &webrtc.MediaEngine{}
+	if err := engine.RegisterDefaultCodecs(); err != nil {
+		return nil, err
+	}
+	// Browsers offer telephone-event; Pion's defaults intentionally omit it.
+	if err := engine.RegisterCodec(rtc.TelephoneEventCodec, webrtc.RTPCodecTypeAudio); err != nil {
+		return nil, err
+	}
+	return webrtc.NewAPI(webrtc.WithMediaEngine(engine), webrtc.WithSettingEngine(settings)).NewPeerConnection(webrtc.Configuration{})
 }
 
 // startCall registers a local call object for callID: the peer connection,
@@ -809,7 +818,14 @@ func (call *browserCall) close() {
 // dial places an outbound call through the tunnel and returns its browser side.
 func (c *tunnelClient) dial(credentialID, target string) *browserCall {
 	c.t.Helper()
-	call := c.startCall(uuid.NewString())
+	return c.dialWithID(credentialID, target, uuid.NewString())
+}
+
+// dialWithID is also the browser fixture for a sip-bot browser.dial request:
+// the bot assigns the resource id, while the real browser offer stays here.
+func (c *tunnelClient) dialWithID(credentialID, target, callID string) *browserCall {
+	c.t.Helper()
+	call := c.startCall(callID)
 	c.t.Cleanup(call.close)
 	call.sendOffer("dial", credentialID, target)
 	return call

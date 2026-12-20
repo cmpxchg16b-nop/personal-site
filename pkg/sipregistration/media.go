@@ -898,6 +898,24 @@ func (r *mediaRelay) browserToSIP(track *webrtc.TrackRemote, writer *relayRTPWri
 	}
 }
 
+// SendDTMF adds one abstract key to the same bounded writer used by browser
+// RTP events. The relay must be live, negotiated, and allowed to send audio.
+func (r *mediaRelay) SendDTMF(digit rune) error {
+	r.mu.Lock()
+	closed := r.closed
+	queue := r.dtmfCh
+	r.mu.Unlock()
+	if closed || queue == nil {
+		return errors.New("SIP relay has no active DTMF writer")
+	}
+	select {
+	case queue <- digit:
+		return nil
+	default:
+		return errors.New("SIP DTMF queue is full")
+	}
+}
+
 // sendDigits serializes fresh DTMF events with primary audio on the SIP RTP
 // writer. WriteDTMF takes real time, so it runs outside the browser read pump.
 func (r *mediaRelay) sendDigits() {

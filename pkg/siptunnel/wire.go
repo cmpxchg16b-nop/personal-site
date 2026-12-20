@@ -37,7 +37,10 @@ const ServiceUserID ss.UserId = "72a47f35-462e-4dc9-9096-3014a89ec54b"
 // SIPCallEvent carries a user-SIP call action or state, including WebRTC
 // negotiation when the action or state requires it.
 type SIPCallEvent struct {
-	CallId          string                     `json:"callId"`
+	CallId string `json:"callId"`
+	// OwnerID is the server-stamped JWT subject used by the bot event router.
+	// Browsers never supply it as authority for an operation.
+	OwnerID         string                     `json:"ownerId,omitempty"`
 	CredentialId    string                     `json:"credentialId,omitempty"`
 	Target          string                     `json:"target,omitempty"`
 	Kind            string                     `json:"kind,omitempty"`
@@ -81,7 +84,10 @@ func (e *SIPCallEvent) Clone() *SIPCallEvent {
 // SIPMessageEvent carries a user-SIP MESSAGE action or delivery state.
 // CreatedAt is Unix time in seconds, with a fractional part when available.
 type SIPMessageEvent struct {
-	MessageId    string  `json:"messageId"`
+	MessageId string `json:"messageId"`
+	// OwnerID is stamped by the service for bot routing, never accepted as
+	// proof of ownership from a browser.
+	OwnerID      string  `json:"ownerId,omitempty"`
 	CredentialId string  `json:"credentialId,omitempty"`
 	Target       string  `json:"target,omitempty"`
 	Text         string  `json:"text,omitempty"`

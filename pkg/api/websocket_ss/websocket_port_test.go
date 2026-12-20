@@ -71,6 +71,14 @@ func TestWebSocketPortNormalizeStampsIdentityNamespace(t *testing.T) {
 		t.Fatalf("Normalize mutated input: got %+v, want %+v", original, before)
 	}
 
+	sipBot := original.DeepCopy()
+	sipBot.C2SEv.Register.ChannelId = ss.WellKnownChIdSIPBot
+	sipBot.C2CEv.ChannelId = ss.WellKnownChIdSIPBot
+	normalized = port.Normalize(sipBot)
+	if normalized.C2SEv.Register.SubscriberId != "real-identity" || normalized.C2CEv.FromSubscriber != "real-identity" {
+		t.Fatalf("normalized sip-bot identity-channel event = %+v, want the session identity as source", normalized)
+	}
+
 	// The main channel keeps client-chosen subscriber ids.
 	main := original.DeepCopy()
 	main.C2SEv.Register.ChannelId = ss.WellKnownChIdMain

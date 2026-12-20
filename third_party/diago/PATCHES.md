@@ -11,7 +11,7 @@ lines there, so the patch is still required.
 Upstream `generateSDPForAudio` hardcodes the fmtp line per well-known
 payload type (`a=fmtp:96 useinbandfec=0` for opus, `a=fmtp:101 0-16` for
 telephone-event, none otherwise) and `media.Codec` has no field to carry
-one. The sip bot must announce stereo opus toward the SIP network
+one. user-sip must announce stereo opus toward the SIP network
 (`a=fmtp:96 useinbandfec=1;stereo=1`, RFC 7587), so:
 
 - `media/codec.go`: `Codec` gains an `Fmtp string` field — the codec's
@@ -57,7 +57,7 @@ upstream.
 Upstream diago never registers sipgo's `OnMessage` handler (an inbound
 MESSAGE falls to sipgo's no-route default) and keeps its per-transport
 `*sipgo.Client` private, so a MESSAGE can neither arrive nor leave. The
-sip bot bridges pager-mode messages (docs/sip-bot.md §7.3), so:
+user-sip bridges pager-mode messages (docs/user-sip-subsystem.md), so:
 
 - `diago.go`: `Diago` gains a `messageHandler` field and the
   `WithMessageHandler(func(req *sip.Request, tx sip.ServerTransaction)

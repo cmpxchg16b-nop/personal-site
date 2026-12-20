@@ -495,6 +495,7 @@ func TestRelayPassesC2CThrough(t *testing.T) {
 		}()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			tc.ev.From = EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}
 			before := tc.ev.DeepCopy()
 			h.in <- tc.ev
 			got := h.recvRelayed(t, EPAddr{UserId: "u-bob", UserSessionId: "s-bob"})
@@ -593,7 +594,7 @@ func TestRelayUnknownSubscriber(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.c2c.Ping = &PingPongMsg{PingId: "p1", SequenceNumber: 1}
-			h.in <- &SignallingEvent{From: EPAddr{UserId: "u-alice"}, MsgId: "m-relay", C2CEv: tc.c2c}
+			h.in <- &SignallingEvent{From: EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}, MsgId: "m-relay", C2CEv: tc.c2c}
 			reply := h.recvOut(t)
 			if reply.S2CEv == nil || reply.S2CEv.Err == nil {
 				t.Fatalf("reply = %+v, want an s2CEv error", reply)
@@ -602,6 +603,47 @@ func TestRelayUnknownSubscriber(t *testing.T) {
 				t.Fatalf("error code = %d, want %d", reply.S2CEv.Err.ErrorCode, tc.want)
 			}
 		})
+	}
+}
+
+func TestRelayRejectsSourceOutsideAuthenticatedRegistration(t *testing.T) {
+	h := startProvider(t)
+	alice := EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}
+	bob := EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
+	h.mustRegisterFrom(t, alice, "alice", "alice")
+	h.mustRegisterFrom(t, bob, "bob", "bob")
+
+	relay := func(from EPAddr, msgID MsgId) *SignallingEvent {
+		return &SignallingEvent{From: from, MsgId: msgID, C2CEv: &ClientToClientEv{
+			ChannelId: WellKnownChIdMain, FromSubscriber: "alice", ToSubscriber: "bob", Opaque: "payload",
+		}}
+	}
+	for _, tc := range []struct {
+		name string
+		from EPAddr
+	}{
+		{name: "another user", from: bob},
+		{name: "another session of the owner", from: EPAddr{UserId: "u-alice", UserSessionId: "s-other"}},
+		{name: "missing authenticated session", from: EPAddr{UserId: "u-alice"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.in <- relay(tc.from, MsgId("m-forged-"+tc.name))
+			reply := h.recvOut(t)
+			if reply.S2CEv == nil || reply.S2CEv.Err == nil || reply.S2CEv.Err.ErrorCode != ErrorCodeSubscriberNotFound {
+				t.Fatalf("foreign source reply = %+v, want SubscriberNotFound", reply)
+			}
+			if reply.To != tc.from {
+				t.Fatalf("error destination = %+v, want the rejected sender %+v", reply.To, tc.from)
+			}
+		})
+	}
+
+	// The exact authenticated registration tuple remains valid and still
+	// resolves the destination exclusively through ARP.
+	h.in <- relay(alice, "m-alice-valid")
+	got := h.recvRelayed(t, bob)
+	if got.From != alice || got.To != bob || got.C2CEv == nil || got.C2CEv.Opaque != "payload" {
+		t.Fatalf("valid relay = %+v, want alice's opaque event delivered to bob", got)
 	}
 }
 

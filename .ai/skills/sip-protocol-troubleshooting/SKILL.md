@@ -137,3 +137,5 @@ description: >-
   与媒体生命周期。
 - [actor 异步重构 skill](../actor-async-refactor/SKILL.md)：当协议正确但并发所有权复杂时，继续按
   actor/service channel 和完成协议处理。
+- [WebRTC 分层验收 skill](../webrtc-e2e-acceptance/SKILL.md)：用真实 Go WebRTC UA 做不开浏览器的
+  多进程 e2e，并通过 MCP 驱动真实浏览器完成 UI、权限、媒体和挂断验收。

@@ -43,6 +43,7 @@ type pbxCall struct {
 
 	rtpIn  atomic.Int64
 	rtpOut atomic.Int64
+	dtmf   chan uint8
 	done   chan struct{}
 
 	client *diago.DialogClientSession
@@ -136,7 +137,7 @@ func newLoopbackPBX(t *testing.T) *loopbackPBX {
 
 func (p *loopbackPBX) onRegister(request *sip.Request, transaction sip.ServerTransaction) {
 	authorization := request.GetHeader("Authorization")
-	if authorization == nil || !strings.Contains(authorization.Value(), `username="1001"`) {
+	if authorization == nil || !strings.Contains(authorization.Value(), `username="`) {
 		response := sip.NewResponseFromRequest(request, sip.StatusUnauthorized, "Unauthorized", nil)
 		response.AppendHeader(sip.NewHeader("WWW-Authenticate", `Digest realm="loopback", nonce="0123456789abcdef", algorithm=MD5`))
 		_ = transaction.Respond(response)
@@ -171,7 +172,8 @@ func (p *loopbackPBX) onMessage(request *sip.Request, transaction sip.ServerTran
 // serveOutbound answers one INVITE the sip subcommand placed: it rings,
 // answers with its own media, and echoes RTP until the dialog ends.
 func (p *loopbackPBX) serveOutbound(dialog *diago.DialogServerSession) {
-	call := &pbxCall{direction: "outbound", done: make(chan struct{})}
+	p.t.Logf("PBX outbound INVITE SDP:\n%s", dialog.InviteRequest.Body())
+	call := &pbxCall{direction: "outbound", dtmf: make(chan uint8, 32), done: make(chan struct{})}
 	defer call.end()
 	p.mu.Lock()
 	p.calls = append(p.calls, call)
@@ -184,10 +186,16 @@ func (p *loopbackPBX) serveOutbound(dialog *diago.DialogServerSession) {
 		p.t.Logf("PBX ringing failed: %v", err)
 		return
 	}
-	if err := dialog.Answer(); err != nil {
+	// The browser-like offer uses PT 126 for telephone-event. Match that
+	// dynamic PT explicitly; diago's default static 101 would otherwise filter
+	// the helper out of the answer before user-sip can negotiate it.
+	dtmf := media.CodecTelephoneEvent8000
+	dtmf.PayloadType = 126
+	if err := dialog.AnswerOptions(diago.AnswerOptions{Codecs: []media.Codec{media.CodecAudioUlaw, media.CodecAudioAlaw, dtmf}}); err != nil {
 		p.t.Logf("PBX answer failed: %v", err)
 		return
 	}
+	p.t.Logf("PBX outbound answer SDP:\n%s", dialog.MediaSession().LocalSDP())
 	p.echo(&dialog.DialogMedia, call)
 }
 
@@ -206,6 +214,15 @@ func (p *loopbackPBX) echo(dialog *diago.DialogMedia, call *pbxCall) {
 		count, err := reader.Read(buffer)
 		if count > 0 {
 			call.rtpIn.Add(1)
+			// RFC 4733's END packet carries the key in byte zero. The
+			// ordinary PCMU fixture is 160 bytes, so this cannot confuse
+			// its audio with a four-byte event.
+			if count == 4 && buffer[1]&0x80 != 0 {
+				select {
+				case call.dtmf <- buffer[0]:
+				default:
+				}
+			}
 			if _, err := writer.Write(buffer[:count]); err != nil {
 				return
 			}
