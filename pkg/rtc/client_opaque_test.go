@@ -112,7 +112,7 @@ func TestHeadlessRTCClientOpaqueRoundTripWithoutPeerSession(t *testing.T) {
 		config.SubscriberId = "bot"
 	})
 	waitRegistered(t, bot)
-	rawToSS, rawFromSS := net.connect("raw")
+	rawAddr, rawToSS, rawFromSS := net.connectWithAddress("raw")
 	// Invisible members are still directly addressable but never appear in the
 	// client's member listing, so this test cannot accidentally create a media
 	// session for the raw peer.
@@ -123,7 +123,7 @@ func TestHeadlessRTCClientOpaqueRoundTripWithoutPeerSession(t *testing.T) {
 	}
 	for {
 		ev := readOpaqueTestEvent(t, rawFromSS)
-		if handleClientTestARP(net, rawToSS, ev, "raw") {
+		if handleClientTestARP(net, rawToSS, ev, "raw", rawAddr) {
 			continue
 		}
 		if ev.C2CEv == nil || ev.C2CEv.ChannelId != ss.WellKnownChIdMain ||
@@ -159,7 +159,7 @@ func TestHeadlessRTCClientOpaqueRoundTripWithoutPeerSession(t *testing.T) {
 	}
 	for {
 		ev := readOpaqueTestEvent(t, rawFromSS)
-		if handleClientTestARP(net, rawToSS, ev, "raw") {
+		if handleClientTestARP(net, rawToSS, ev, "raw", rawAddr) {
 			continue
 		}
 		if ev.C2CEv == nil || ev.C2CEv.FromSubscriber != "bot" || ev.C2CEv.ToSubscriber != "raw" ||
@@ -203,9 +203,10 @@ func TestHeadlessRTCClientOpaqueFilteringAndNegotiationRouting(t *testing.T) {
 	}
 	event := func() *ss.SignallingEvent {
 		return &ss.SignallingEvent{
-			From: ss.EPAddr{UserId: "u-peer", UserSessionId: "s-peer"},
+			From: ss.EPAddr{UserId: "u-peer", UserSessionId: "s-peer", LinkId: "peer-link"},
+			TTL:  ss.DefaultTTL,
 			C2CEv: &ss.ClientToClientEv{
-				ChannelId: ss.WellKnownChIdMain, FromSubscriber: "peer", ToSubscriber: "self", Opaque: "payload",
+				ChannelId: ss.WellKnownChIdMain, FromUserId: "u-peer", FromSubscriber: "peer", ToSubscriber: "self", Opaque: "payload",
 			},
 		}
 	}

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ErrorCode, WELLKNOWN_CH_ID_MAIN } from "./types";
+import { ErrorCode, L2_FLOOD_ADDRESS, WELLKNOWN_CH_ID_MAIN } from "./types";
 import type { EndpointIdentity } from "./identity";
 import { SS_VISIBILITY_STORAGE_KEY } from "./visibility";
 import type { SignallingState } from "./react";
@@ -8,6 +8,7 @@ import type {
   ChannelId,
   ChatChannel,
   ChatUser,
+  EPAddr,
   SignallingEvent,
 } from "./types";
 
@@ -210,9 +211,12 @@ class HookRuntime {
   }
 }
 
+let mockLinkSequence = 0;
+
 class MockProxy {
   readonly outgoing: SignallingEvent[] = [];
   readonly identity: EndpointIdentity;
+  readonly endpoint: EPAddr;
   destroyed = false;
   onSend: ((event: SignallingEvent) => void) | null = null;
   onWrite: ((event: SignallingEvent) => void | Promise<void>) | null = null;
@@ -221,9 +225,17 @@ class MockProxy {
   >();
 
   constructor(
-    identity: EndpointIdentity = { userId: "user", userSessionId: "session" },
+    endpoint: EPAddr = {
+      userId: "user",
+      userSessionId: "session",
+      linkId: `browser-link-${++mockLinkSequence}`,
+    },
   ) {
-    this.identity = identity;
+    this.endpoint = endpoint;
+    this.identity = {
+      userId: endpoint.userId!,
+      userSessionId: endpoint.userSessionId!,
+    };
   }
 
   getReadStream(): ReadableStream<SignallingEvent> {
@@ -261,8 +273,8 @@ class MockProxy {
     event: NonNullable<SignallingEvent["s2CEv"]>,
   ): void {
     const reply: SignallingEvent = {
-      from: {},
-      to: { ...this.identity },
+      from: {}, ttl: 64,
+      to: { ...this.endpoint },
       msgId: crypto.randomUUID(),
       inReplyTo: request.msgId,
       s2CEv: event,
@@ -456,10 +468,10 @@ function c2c(
   >,
 ): SignallingEvent {
   return {
-    from: {},
+    from: {}, ttl: 64,
     to: {},
     msgId: crypto.randomUUID(),
-    c2CEv: { channelId, fromSubscriber, toSubscriber, ...payload },
+    c2CEv: { fromUserId: "test-owner", channelId, fromSubscriber, toSubscriber, ...payload },
   };
 }
 
@@ -468,8 +480,9 @@ function arpRequest(
   subscriberId = "1000",
 ): SignallingEvent {
   return {
-    from: { serviceId: "provider" },
-    to: {},
+    from: { serviceId: "provider", linkId: "provider-link" },
+    to: L2_FLOOD_ADDRESS,
+    ttl: 64,
     msgId: crypto.randomUUID(),
     broadcast: {
       arp: { operation: "request", channelId: requestChannelId, subscriberId },
@@ -624,6 +637,7 @@ let actualUseSignalling: typeof import("./react").useSignalling;
 
 beforeEach(async () => {
   MockPeerConnection.instances = [];
+  mockLinkSequence = 0;
   proxy = new MockProxy();
   runtime = new HookRuntime();
   mocks.proxy.current = proxy;
@@ -907,10 +921,10 @@ describe("usePeerSessions startup lifecycle", () => {
       c2c(peer.subscriberId, "1000", { sessionDesc: staleOffer }),
     );
     firstProxy.receive({
-      from: {},
+      from: {}, ttl: 64,
       to: {},
       msgId: "stale-a-invite",
-      c2CEv: {
+      c2CEv: { fromUserId: "test-owner",
         channelId,
         fromSubscriber: peer.subscriberId,
         toSubscriber: "1000",
@@ -927,6 +941,7 @@ describe("usePeerSessions startup lifecycle", () => {
     const secondProxy = new MockProxy({
       userId: "user",
       userSessionId: "b-session",
+      linkId: "b-link",
     });
     mocks.proxy.current = secondProxy;
     proxy = secondProxy;
@@ -951,10 +966,10 @@ describe("usePeerSessions startup lifecycle", () => {
       c2c(peer.subscriberId, "1000", { sessionDesc: freshOffer }),
     );
     secondProxy.receive({
-      from: {},
+      from: {}, ttl: 64,
       to: {},
       msgId: "fresh-b-invite",
-      c2CEv: {
+      c2CEv: { fromUserId: "test-owner",
         channelId,
         fromSubscriber: peer.subscriberId,
         toSubscriber: "1000",
@@ -1142,10 +1157,10 @@ describe("usePeerSessions startup lifecycle", () => {
     const received: SignallingEvent[] = [];
     sessions.subscribeCall((event) => received.push(event));
     proxy.receive({
-      from: {},
+      from: {}, ttl: 64,
       to: {},
       msgId: crypto.randomUUID(),
-      c2CEv: {
+      c2CEv: { fromUserId: "test-owner",
         channelId,
         fromSubscriber: peer.subscriberId,
         toSubscriber: me.subscriberId,
@@ -1173,10 +1188,10 @@ describe("usePeerSessions startup lifecycle", () => {
     const received: SignallingEvent[] = [];
     sessions.subscribeCall((event) => received.push(event));
     proxy.receive({
-      from: {},
+      from: {}, ttl: 64,
       to: {},
       msgId: crypto.randomUUID(),
-      c2CEv: {
+      c2CEv: { fromUserId: "test-owner",
         channelId,
         fromSubscriber: peer.subscriberId,
         toSubscriber: "1000",
@@ -1214,10 +1229,10 @@ describe("usePeerSessions startup lifecycle", () => {
       },
     };
     proxy.receive({
-      from: {},
+      from: {}, ttl: 64,
       to: {},
       msgId: "outer-call-event",
-      c2CEv: {
+      c2CEv: { fromUserId: "test-owner",
         channelId,
         fromSubscriber: peer.subscriberId,
         toSubscriber: me.subscriberId,
@@ -1376,16 +1391,18 @@ describe("useSignalling membership and registration outcomes", () => {
     );
     expect(replies).toHaveLength(1);
     expect(replies[0]).toEqual({
-      from: {},
+      from: {}, ttl: 64,
       to: request.from,
       msgId: expect.any(String),
       inReplyTo: request.msgId,
       broadcast: {
         arp: {
           operation: "reply",
-          channelId,
-          subscriberId: "1000",
-          epAddr: proxy.identity,
+          channelId: "",
+          subscriberId: "",
+          senderChannelId: channelId,
+          senderSubscriberId: "1000",
+          epAddr: proxy.endpoint,
         },
       },
     });
@@ -1548,7 +1565,7 @@ describe("useSignalling membership and registration outcomes", () => {
     expect(window.localStorage.getItem(SS_VISIBILITY_STORAGE_KEY)).toBe("true");
   });
 
-  it("retains the incarnation and queues output until roaming registration succeeds", async () => {
+  it("retains the incarnation across links and queues output until roaming registration succeeds", async () => {
     prepareProducer({ current: "complete" });
     const initial = await producerAtRevision(1);
     const firstProxy = proxy;
@@ -1579,6 +1596,8 @@ describe("useSignalling membership and registration outcomes", () => {
     };
     mocks.proxy.current = secondProxy;
     proxy = secondProxy;
+    expect(secondProxy.identity).toEqual(firstProxy.identity);
+    expect(secondProxy.endpoint.linkId).not.toBe(firstProxy.endpoint.linkId);
     runtime.renderWithSignalling(actualUseSignalling);
     await flushMicrotasks();
     const pending = runtime.renderWithSignalling(actualUseSignalling);
@@ -1646,6 +1665,7 @@ describe("useSignalling membership and registration outcomes", () => {
     const secondProxy = new MockProxy({
       userId: "user",
       userSessionId: "other-session",
+      linkId: "other-session-link",
     });
     secondProxy.onSend = firstProxy.onSend;
     mocks.proxy.current = secondProxy;

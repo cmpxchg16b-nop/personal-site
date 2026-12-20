@@ -29,6 +29,7 @@ import { IceRestartController } from "./ice_restart";
 
 const GLARE_RETRY_MS = 2_000;
 import {
+  DEFAULT_TTL,
   type ChannelId,
   type ClientToClientEv,
   type MsgId,
@@ -618,12 +619,12 @@ export class PerfectNegotiator implements RTCNegotiator {
     const ev: SignallingEvent = {
       // `from` is left empty: the server-side transport populates it from
       // the authenticated session (cookie / JWT).
-      from: {},
+      from: {}, ttl: DEFAULT_TTL,
       // SSProxy supplies the provider address learned from this socket's hello.
       to: {},
       msgId: newMsgId(),
       c2CEv: {
-        fromSubscriber: this.options.selfSubscriber,
+        fromUserId: "", fromSubscriber: this.options.selfSubscriber,
         toSubscriber: this.options.peerSubscriber,
         channelId: this.options.channelId,
         ...payload,

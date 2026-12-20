@@ -168,10 +168,15 @@ function stubWindow(): void {
 }
 
 function hello(): SignallingEvent {
-  const endpoint = { userId: "user", userSessionId: "session" };
+  const endpoint = {
+    userId: "user",
+    userSessionId: "session",
+    linkId: "browser-link",
+  };
   return {
-    from: { serviceId: WELLKNOWN_SVC_ID_SS },
+    from: { serviceId: WELLKNOWN_SVC_ID_SS, linkId: "provider-link" },
     to: endpoint,
+    ttl: 64,
     msgId: "hello-message",
     s2CEv: { endpoint },
   };

@@ -2,8 +2,9 @@
 
 import type { EPAddr } from "./types";
 
-// The complete user/session pair identifying one browser connection. Neither
-// field is authoritative until the SS confirms it in the connection's hello.
+// The user/session pair identifying a login session across replacement links.
+// It is deliberately not a complete wire EPAddr: each connection's linkId lives
+// only in SSProxy.endpoint. Neither field is authoritative until the SS hello.
 export type EndpointIdentity = Readonly<
   Required<Pick<EPAddr, "userId" | "userSessionId">>
 >;

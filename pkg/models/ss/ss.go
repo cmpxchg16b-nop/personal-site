@@ -43,6 +43,11 @@ type (
 	// "session" to the signalling server.
 	ServiceId string
 
+	// LinkId globally and uniquely identifies one L1 attachment. It is part
+	// of every user and service EPAddr; equal user/session ids on two raw
+	// connections therefore still have different complete L2 addresses.
+	LinkId string
+
 	// SubscriberId is local to a channel of a signalling server and
 	// uniquely identifies an entity in that channel.
 	SubscriberId string
@@ -56,6 +61,15 @@ type (
 )
 
 const (
+	// DefaultTTL is the hop limit of a locally originated signalling event.
+	// Every router forwarding hop decrements it exactly once.
+	DefaultTTL uint8 = 64
+
+	// WellKnownSvcIdFlood is the reserved service id of the layer-2 flood
+	// address. It is not a routable service and cannot be learned in a CAM.
+	WellKnownSvcIdFlood  ServiceId = "ff:ff:ff:ff:ff:ff"
+	WellKnownLinkIdFlood LinkId    = "ff:ff:ff:ff:ff:ff"
+
 	// WellKnownSvcId_MAIN_SS is the well-known service id of the main
 	// signalling server. Only the SimpleOnMemorySSProvider constructor may
 	// use it to select the provider's default address.
@@ -110,6 +124,35 @@ type EPAddr struct {
 
 	// ServiceId is set when the client is talking to a service.
 	ServiceId ServiceId `json:"serviceId,omitempty"`
+	LinkId    LinkId    `json:"linkId,omitempty"`
+}
+
+// NewLinkId returns a globally unique opaque link identifier for an adapter
+// that was not given one explicitly.
+func NewLinkId() LinkId { return LinkId(uuid.NewString()) }
+
+// FloodEPAddr returns the reserved layer-2 flood destination. The zero EPAddr
+// is the unknown address; neither is a valid unicast source or CAM entry.
+func FloodEPAddr() EPAddr {
+	return EPAddr{ServiceId: WellKnownSvcIdFlood, LinkId: WellKnownLinkIdFlood}
+}
+
+// IsZero reports whether a is the unknown layer-2 address.
+func (a EPAddr) IsZero() bool { return a == (EPAddr{}) }
+
+// IsFlood reports whether a is the reserved layer-2 flood address.
+func (a EPAddr) IsFlood() bool { return a == FloodEPAddr() }
+
+// IsUnicast reports whether a is exactly one complete user/session/link
+// endpoint or one service/link endpoint. Mixed, partial, zero and flood addresses are not
+// unicast and must not be learned or looked up as one.
+func (a EPAddr) IsUnicast() bool {
+	if a.IsZero() || a.IsFlood() {
+		return false
+	}
+	userEndpoint := a.UserId != "" && a.UserSessionId != "" && a.LinkId != "" && a.ServiceId == ""
+	serviceEndpoint := a.UserId == "" && a.UserSessionId == "" && a.ServiceId != "" && a.LinkId != ""
+	return userEndpoint || serviceEndpoint
 }
 
 // ClientToSSRegEv registers a client with the server.
@@ -271,7 +314,7 @@ type SSToClientChannelListResult struct {
 
 // SSToClientEv is a signalling-server-to-client event.
 type SSToClientEv struct {
-	// Endpoint identifies the authenticated (user id, user session id) pair
+	// Endpoint identifies the authenticated user/session and unique linkId
 	// of this connection in the server's initial hello event.
 	Endpoint *EPAddr `json:"endpoint,omitempty"`
 
@@ -356,7 +399,12 @@ type ARPEv struct {
 	Operation    ARPOperation `json:"operation"`
 	ChannelId    ChannelId    `json:"channelId"`
 	SubscriberId SubscriberId `json:"subscriberId"`
-	EPAddr       *EPAddr      `json:"epAddr,omitempty"`
+	// SenderChannelId/SenderSubscriberId identify the ARP sender's L3
+	// address. Switch DAI validates this tuple plus EPAddr and ingress Port
+	// against DHCP-snooped bindings. Trusted Provider requests leave them empty.
+	SenderChannelId    ChannelId    `json:"senderChannelId,omitempty"`
+	SenderSubscriberId SubscriberId `json:"senderSubscriberId,omitempty"`
+	EPAddr             *EPAddr      `json:"epAddr,omitempty"`
 }
 
 // BroadcastEv is the signalling domain's broadcast payload. The WebSocket
@@ -415,6 +463,11 @@ type ClientToClientCallEv struct {
 // server simply passes it, rewriting only the envelope's To EPAddr to
 // the address (ChannelId, ToSubscriber) resolves to.
 type ClientToClientEv struct {
+	// FromUserId is the authenticated subject of the original sender. The
+	// WebSocket ingress stamps it and a router preserves it while replacing the
+	// outer From with its own per-hop address. It is authorization metadata,
+	// not an additional routing address or a client-supplied proof of ownership.
+	FromUserId     UserId       `json:"fromUserId"`
 	FromSubscriber SubscriberId `json:"fromSubscriber"`
 	ToSubscriber   SubscriberId `json:"toSubscriber"`
 
@@ -456,10 +509,67 @@ type ClientToClientEv struct {
 	Pong *PingPongMsg `json:"pong,omitempty"`
 }
 
+// ICMPType and code values deliberately reuse their standard ICMP meanings.
+const (
+	ICMPTypeTimeExceeded          uint8 = 11
+	ICMPCodeTTLExceededInTransit  uint8 = 0
+	ICMPTimeExceededInTransitText       = "time to live exceeded in transit"
+)
+
+// ICMPOriginalHeader is the signalling equivalent of the original IP header
+// quoted by an ICMP error. It deliberately excludes application payloads.
+type ICMPOriginalHeader struct {
+	MsgId MsgId  `json:"msgId"`
+	From  EPAddr `json:"from"`
+	To    EPAddr `json:"to"`
+	TTL   uint8  `json:"ttl"`
+}
+
+// ICMPErrorEv is one network-layer error. This version defines only Time
+// Exceeded in transit.
+type ICMPErrorEv struct {
+	Type     uint8              `json:"type"`
+	Code     uint8              `json:"code"`
+	Message  string             `json:"message"`
+	Original ICMPOriginalHeader `json:"original"`
+}
+
+// ICMPEv is the top-level ICMP payload slot.
+type ICMPEv struct {
+	Error *ICMPErrorEv `json:"error,omitempty"`
+}
+
+// NewICMPTimeExceeded builds the asynchronous error for an expired packet.
+// The destination is the observed immediate layer-2 source, not a fresh ARP
+// resolution. As in IP, errors never answer other ICMP events or L2 floods and
+// cannot be sent to a zero, flood, or malformed source. Original.MsgId is the
+// correlation key; outer InReplyTo is intentionally absent so RPC waiters do
+// not consume a network error as their business reply.
+func NewICMPTimeExceeded(ev *SignallingEvent, from EPAddr) *SignallingEvent {
+	if ev == nil || ev.TTL != 0 || ev.ICMP != nil || ev.To.IsFlood() || !ev.From.IsUnicast() {
+		return nil
+	}
+	return &SignallingEvent{
+		From:  from,
+		To:    ev.From,
+		TTL:   DefaultTTL,
+		MsgId: newMsgId(),
+		ICMP: &ICMPEv{Error: &ICMPErrorEv{
+			Type:    ICMPTypeTimeExceeded,
+			Code:    ICMPCodeTTLExceededInTransit,
+			Message: ICMPTimeExceededInTransitText,
+			Original: ICMPOriginalHeader{
+				MsgId: ev.MsgId, From: ev.From, To: ev.To, TTL: ev.TTL,
+			},
+		}},
+	}
+}
+
 // SignallingEvent is the single envelope type every SS message takes.
 type SignallingEvent struct {
 	From EPAddr `json:"from"`
 	To   EPAddr `json:"to"`
+	TTL  uint8  `json:"ttl"`
 
 	// MsgId is generated uniquely, statelessly, independently per
 	// message.
@@ -474,6 +584,7 @@ type SignallingEvent struct {
 	C2CEv *ClientToClientEv `json:"c2CEv,omitempty"`
 
 	Broadcast *BroadcastEv `json:"broadcast,omitempty"`
+	ICMP      *ICMPEv      `json:"icmp,omitempty"`
 }
 
 // SignallingServiceProvider is a signalling server: it consumes parsed
@@ -511,8 +622,11 @@ type SignallingServiceProvider interface {
 // entries, while every other operation just tests the validity of the
 // specific subscriber before using it.
 type SimpleOnMemorySSProvider struct {
-	addr         EPAddr
-	aging        time.Duration
+	addr  EPAddr
+	aging time.Duration
+	// DHCPBinding retains dynamic L2→L3 leases while live. Set before Run;
+	// the Switch separately snoops the resulting trusted registration ACKs.
+	DHCPBinding  bool
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
 }
@@ -572,6 +686,9 @@ func NewSimpleOnMemorySSProviderWithAging(addr EPAddr, aging time.Duration) *Sim
 	if addr == (EPAddr{}) {
 		addr = EPAddr{ServiceId: WellKnownSvcId_MAIN_SS}
 	}
+	if addr.LinkId == "" {
+		addr.LinkId = NewLinkId()
+	}
 	if aging <= 0 {
 		aging = DefaultSubscriberAging
 	}
@@ -630,6 +747,12 @@ func (p *SimpleOnMemorySSProvider) Run(ctx context.Context, inMsg <-chan *Signal
 				continue
 			}
 			ev = ev.DeepCopy()
+			if ev.TTL == 0 {
+				if report := NewICMPTimeExceeded(ev, p.addr); report != nil && !p.send(ctx, outMsg, report) {
+					return
+				}
+				continue
+			}
 			touch(channels, ev, time.Now())
 			if !p.handle(ctx, channels, pending, ev, outMsg) {
 				return
@@ -681,6 +804,16 @@ func (p *SimpleOnMemorySSProvider) handleRegister(ctx context.Context, channels 
 		return p.handleIdentityRegister(ctx, ch, ev, outMsg)
 	}
 	now := time.Now()
+	dynamic := reg.SubscriberId == ""
+	if dynamic && p.DHCPBinding {
+		if leased := ch.leases[ev.From]; leased != "" {
+			if existing := ch.live(leased, now, p.aging); existing != nil && sameRegistrationTuple(existing.addr, ev.From) {
+				reg.SubscriberId = leased
+			} else {
+				delete(ch.leases, ev.From)
+			}
+		}
+	}
 	// An empty subscriber id asks the SS to assign one, sequentially,
 	// from the automatic assignment range; the assigned id is echoed in
 	// the registerResult reply. Empty always creates a fresh subscriber,
@@ -705,6 +838,16 @@ func (p *SimpleOnMemorySSProvider) handleRegister(ctx context.Context, channels 
 			return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeSubscriberIdIsRegistered,
 				"subscriber id has already been registered by another (user id, user session id, channel id) tuple"))
 		}
+		if existing.addr != ev.From {
+			// A roaming registration may keep its L3 id, but a new linkId is a
+			// new L2 attachment: never reuse the previous link's ARP resolution.
+			existing.arpAddr = EPAddr{}
+			if p.DHCPBinding && ch.leases[existing.addr] == reg.SubscriberId {
+				delete(ch.leases, existing.addr)
+				ch.leases[ev.From] = reg.SubscriberId
+			}
+			existing.addr = ev.From
+		}
 		if reg.Username != existing.username {
 			if existingId, taken := ch.idsByUsername[reg.Username]; taken &&
 				ch.live(existingId, now, p.aging) != nil {
@@ -717,6 +860,9 @@ func (p *SimpleOnMemorySSProvider) handleRegister(ctx context.Context, channels 
 		}
 		existing.visible = visible
 		existing.lastActive = now
+		if dynamic && p.DHCPBinding {
+			ch.leases[ev.From] = reg.SubscriberId
+		}
 		return p.send(ctx, outMsg, p.reply(ev, &SSToClientEv{RegisterResult: &RegisterResult{
 			ChannelId:    reg.ChannelId,
 			SubscriberId: reg.SubscriberId,
@@ -736,6 +882,9 @@ func (p *SimpleOnMemorySSProvider) handleRegister(ctx context.Context, channels 
 		lastActive: now,
 	}
 	ch.idsByUsername[reg.Username] = reg.SubscriberId
+	if dynamic && p.DHCPBinding {
+		ch.leases[ev.From] = reg.SubscriberId
+	}
 	return p.send(ctx, outMsg, p.reply(ev, &SSToClientEv{RegisterResult: &RegisterResult{
 		ChannelId:    reg.ChannelId,
 		SubscriberId: reg.SubscriberId,
@@ -743,12 +892,12 @@ func (p *SimpleOnMemorySSProvider) handleRegister(ctx context.Context, channels 
 	}}))
 }
 
-// handleIdentityRegister registers or refreshes one session of an identity
+// handleIdentityRegister registers or refreshes one link of an identity
 // subscriber. The transport has already stamped the subscriber id from the
 // authenticated session; the provider binds it to the session's user, lets
-// several sessions of that user hold it at once, and applies no username
+// several links of that user hold it at once, and applies no username
 // uniqueness rule — the id itself is the identity. Registering resolves
-// nothing: a session's layer-2 address is learned by ARP when a relay first
+// nothing: a link's layer-2 address is learned by ARP when a relay first
 // needs it, exactly as in any other channel.
 func (p *SimpleOnMemorySSProvider) handleIdentityRegister(ctx context.Context, ch *channelState, ev *SignallingEvent, outMsg chan<- *SignallingEvent) bool {
 	reg := ev.C2SEv.Register
@@ -767,11 +916,14 @@ func (p *SimpleOnMemorySSProvider) handleIdentityRegister(ctx context.Context, c
 		sub = &subscriberState{
 			id:       reg.SubscriberId,
 			userID:   ev.From.UserId,
-			sessions: make(map[UserSessionId]*identitySession),
+			sessions: make(map[LinkId]*identitySession),
 		}
 		ch.subscribers[reg.SubscriberId] = sub
 	}
-	sub.sessions[ev.From.UserSessionId] = &identitySession{addr: ev.From, lastActive: now}
+	if previous := sub.sessions[ev.From.LinkId]; previous != nil && previous.addr != ev.From {
+		delete(sub.arpAddrs, ev.From.LinkId)
+	}
+	sub.sessions[ev.From.LinkId] = &identitySession{addr: ev.From, lastActive: now}
 	sub.username = reg.Username
 	sub.visible = visible
 	return p.send(ctx, outMsg, p.reply(ev, &SSToClientEv{RegisterResult: &RegisterResult{
@@ -804,7 +956,7 @@ func (p *SimpleOnMemorySSProvider) handleChannelKeepAlive(ctx context.Context, c
 		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeSubscriberNotFound,
 			"subscriber not found in the given channel"))
 	}
-	if !sameRegistrationTuple(sub.addr, ev.From) {
+	if sub.addr != ev.From {
 		return p.send(ctx, outMsg, p.replyErr(ev, ErrorCodeSubscriberNotFound,
 			"the subscriber's registration is bound to another (user id, user session id) tuple"))
 	}
@@ -986,8 +1138,18 @@ func (p *SimpleOnMemorySSProvider) handleRelay(ctx context.Context, channels map
 	// ARP has resolved the layer-3 destination to its layer-2 EPAddr.
 	// Rewrite only the outer destination; the switch's CAM performs the
 	// separate layer-2 → layer-1 forwarding step.
-	ev.To = to.arpAddr
-	return p.send(ctx, outMsg, ev)
+	return p.send(ctx, outMsg, p.forward(ev, to.arpAddr))
+}
+
+// forward applies one routing hop. Run has already rejected TTL zero, so the
+// decrement cannot underflow. The L3 source and payload stay unchanged while
+// both L2 header addresses describe the new hop.
+func (p *SimpleOnMemorySSProvider) forward(ev *SignallingEvent, to EPAddr) *SignallingEvent {
+	out := ev.DeepCopy()
+	out.From = p.addr
+	out.To = to
+	out.TTL--
+	return out
 }
 
 // handleIdentityRelay relays one c2c event between identity subscribers. The
@@ -1039,9 +1201,7 @@ func (p *SimpleOnMemorySSProvider) handleIdentityRelay(ctx context.Context, pend
 // deliverTo emits one independent copy of ev per resolved layer-2 address.
 func (p *SimpleOnMemorySSProvider) deliverTo(ctx context.Context, ev *SignallingEvent, addrs []EPAddr, outMsg chan<- *SignallingEvent) bool {
 	for _, addr := range addrs {
-		relayed := ev.DeepCopy()
-		relayed.To = addr
-		if !p.send(ctx, outMsg, relayed) {
+		if !p.send(ctx, outMsg, p.forward(ev, addr)) {
 			return false
 		}
 	}
@@ -1051,6 +1211,8 @@ func (p *SimpleOnMemorySSProvider) deliverTo(ctx context.Context, ev *Signalling
 func (p *SimpleOnMemorySSProvider) sendARPRequest(ctx context.Context, key arpKey, entry *pendingARP, now time.Time, outMsg chan<- *SignallingEvent) bool {
 	request := &SignallingEvent{
 		From:  p.addr,
+		To:    FloodEPAddr(),
+		TTL:   DefaultTTL,
 		MsgId: newMsgId(),
 		Broadcast: &BroadcastEv{ARP: &ARPEv{
 			Operation:    ARPOperationRequest,
@@ -1060,12 +1222,15 @@ func (p *SimpleOnMemorySSProvider) sendARPRequest(ctx context.Context, key arpKe
 	}
 	entry.requestId = request.MsgId
 	entry.lastRequest = now
+	request.Broadcast.ARP.EPAddr = &p.addr
 	return p.send(ctx, outMsg, request)
 }
 
 func (p *SimpleOnMemorySSProvider) handleARPReply(ctx context.Context, channels map[ChannelId]*channelState, pending map[arpKey]*pendingARP, ev *SignallingEvent, outMsg chan<- *SignallingEvent) bool {
 	arp := ev.Broadcast.ARP
-	key := arpKey{channelId: arp.ChannelId, subscriberId: arp.SubscriberId}
+	// A reply's sender is the originally requested target; its target fields
+	// name the requester. Provider requests have an empty requester L3 address.
+	key := arpKey{channelId: arp.SenderChannelId, subscriberId: arp.SenderSubscriberId}
 	entry := pending[key]
 	if entry == nil || ev.InReplyTo == nil || *ev.InReplyTo != entry.requestId ||
 		arp.EPAddr == nil || *arp.EPAddr != ev.From {
@@ -1103,9 +1268,7 @@ func (p *SimpleOnMemorySSProvider) handleARPReply(ctx context.Context, channels 
 		delete(pending, key)
 	}
 	for _, queued := range events {
-		relayed := queued.DeepCopy()
-		relayed.To = *arp.EPAddr
-		if !p.send(ctx, outMsg, relayed) {
+		if !p.send(ctx, outMsg, p.forward(queued, *arp.EPAddr)) {
 			return false
 		}
 	}
@@ -1157,6 +1320,7 @@ func (p *SimpleOnMemorySSProvider) reply(ev *SignallingEvent, s2c *SSToClientEv)
 	return &SignallingEvent{
 		From:      p.addr,
 		To:        ev.From,
+		TTL:       DefaultTTL,
 		MsgId:     newMsgId(),
 		InReplyTo: &inReplyTo,
 		S2CEv:     s2c,
@@ -1184,15 +1348,15 @@ type subscriberState struct {
 	// sessions at once. addr and lastActive below describe the single
 	// registration tuple of a client-chosen subscriber id.
 	userID   UserId
-	sessions map[UserSessionId]*identitySession
+	sessions map[LinkId]*identitySession
 
 	// arpAddr is the learned layer-3 → layer-2 resolution. Its zero value
 	// is unresolved; registration alone does not populate it.
 	arpAddr EPAddr
 
 	// arpAddrs is the learned layer-3 → layer-2 resolution of an identity
-	// subscriber: one entry per session that has answered ARP.
-	arpAddrs map[UserSessionId]EPAddr
+	// subscriber: one entry per independently registered link.
+	arpAddrs map[LinkId]EPAddr
 
 	// addr is the authenticated registration EPAddr supplied by the
 	// WebSocket handler. It is used only for registration rules, not as a
@@ -1221,21 +1385,21 @@ func (s *subscriberState) expired(now time.Time, aging time.Duration) bool {
 // checked against.
 func (s *subscriberState) holdsSession(addr EPAddr) bool {
 	if s.sessions != nil {
-		sess := s.sessions[addr.UserSessionId]
-		return sess != nil && sameRegistrationTuple(sess.addr, addr)
+		sess := s.sessions[addr.LinkId]
+		return sess != nil && sess.addr == addr
 	}
-	return sameRegistrationTuple(s.addr, addr)
+	return s.addr == addr
 }
 
 // touchSession refreshes the activity clock of the session addr belongs to.
 func (s *subscriberState) touchSession(addr EPAddr, now time.Time) {
 	if s.sessions != nil {
-		if sess := s.sessions[addr.UserSessionId]; sess != nil && sameRegistrationTuple(sess.addr, addr) {
+		if sess := s.sessions[addr.LinkId]; sess != nil && sess.addr == addr {
 			sess.lastActive = now
 		}
 		return
 	}
-	if sameRegistrationTuple(s.addr, addr) {
+	if s.addr == addr {
 		s.lastActive = now
 	}
 }
@@ -1244,25 +1408,25 @@ func (s *subscriberState) touchSession(addr EPAddr, now time.Time) {
 // and reports whether it was new.
 func (s *subscriberState) learn(addr EPAddr) bool {
 	if s.arpAddrs == nil {
-		s.arpAddrs = make(map[UserSessionId]EPAddr)
+		s.arpAddrs = make(map[LinkId]EPAddr)
 	}
-	if _, known := s.arpAddrs[addr.UserSessionId]; known {
+	if _, known := s.arpAddrs[addr.LinkId]; known {
 		return false
 	}
-	s.arpAddrs[addr.UserSessionId] = addr
+	s.arpAddrs[addr.LinkId] = addr
 	return true
 }
 
 // learned returns the ARP-resolved layer-2 addresses of an identity
 // subscriber, ordered by session id.
 func (s *subscriberState) learned() []EPAddr {
-	sessionIDs := make([]UserSessionId, 0, len(s.arpAddrs))
+	linkIDs := make([]LinkId, 0, len(s.arpAddrs))
 	for id := range s.arpAddrs {
-		sessionIDs = append(sessionIDs, id)
+		linkIDs = append(linkIDs, id)
 	}
-	sort.Slice(sessionIDs, func(i, j int) bool { return sessionIDs[i] < sessionIDs[j] })
-	addrs := make([]EPAddr, 0, len(sessionIDs))
-	for _, id := range sessionIDs {
+	sort.Slice(linkIDs, func(i, j int) bool { return linkIDs[i] < linkIDs[j] })
+	addrs := make([]EPAddr, 0, len(linkIDs))
+	for _, id := range linkIDs {
 		addrs = append(addrs, s.arpAddrs[id])
 	}
 	return addrs
@@ -1279,6 +1443,8 @@ type channelState struct {
 	identity      bool
 	subscribers   map[SubscriberId]*subscriberState
 	idsByUsername map[string]SubscriberId
+	// leases is the optional DHCP-style dynamic L2→L3 binding database.
+	leases map[EPAddr]SubscriberId
 
 	// nextAutoId is where the next automatic subscriber id assignment
 	// scan starts.
@@ -1291,6 +1457,7 @@ func newChannelState(name string, visible bool) *channelState {
 		visible:       visible,
 		subscribers:   make(map[SubscriberId]*subscriberState),
 		idsByUsername: make(map[string]SubscriberId),
+		leases:        make(map[EPAddr]SubscriberId),
 		nextAutoId:    autoSubscriberIdRangeStart,
 	}
 }
@@ -1320,10 +1487,10 @@ func (ch *channelState) liveIdentity(id SubscriberId, now time.Time, aging time.
 	if !ok {
 		return nil
 	}
-	for sessionID, sess := range sub.sessions {
+	for linkID, sess := range sub.sessions {
 		if now.Sub(sess.lastActive) > aging {
-			delete(sub.sessions, sessionID)
-			delete(sub.arpAddrs, sessionID)
+			delete(sub.sessions, linkID)
+			delete(sub.arpAddrs, linkID)
 		}
 	}
 	if len(sub.sessions) == 0 {
@@ -1388,6 +1555,9 @@ func (ch *channelState) live(id SubscriberId, now time.Time, aging time.Duration
 // registration, whose binding must survive this eviction.
 func (ch *channelState) evict(id SubscriberId) {
 	if sub, ok := ch.subscribers[id]; ok {
+		if ch.leases[sub.addr] == id {
+			delete(ch.leases, sub.addr)
+		}
 		if ch.idsByUsername[sub.username] == id {
 			delete(ch.idsByUsername, sub.username)
 		}
@@ -1410,8 +1580,7 @@ func touch(channels map[ChannelId]*channelState, ev *SignallingEvent, now time.T
 			continue
 		}
 		for _, sub := range ch.subscribers {
-			if ev.From.UserId != "" && sub.addr.UserId == ev.From.UserId &&
-				sub.addr.UserSessionId == ev.From.UserSessionId {
+			if sub.addr == ev.From {
 				sub.lastActive = now
 			}
 		}

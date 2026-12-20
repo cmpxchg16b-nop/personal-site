@@ -25,7 +25,7 @@
 
 ## 2. 调研确认的事实与设计约束
 
-1. user-sip 的 owner 是主进程盖章的外层 `from.userId`（JWT subject），不是 email 形态的
+1. user-sip 的 owner 是 WebSocket 入口盖章、Router 保留的 `c2CEv.fromUserId`（JWT subject），不是当前每跳外层 `from.userId`、email 形态的
    三层 subscriberId。sip-bot 若直接用机器连接调用它，所有账号会错误地归到 bot 名下。
 2. 聊天命令里的 `ChatMessage.from` 只是 main-channel subscriber，不是登录用户，也会随页面
    incarnation 改变。需要把合法信令中的 peer owner 送入适配层。
@@ -63,11 +63,12 @@ sip-bot 在主聊天命名空间的固定地址为 `sipbot`，其 token subject 
 - main channel；
 - 目的 subscriber 等于本页面当前 main incarnation；
 - `fromSubscriber == "sipbot"`；
-- 外层 `from.userId == "bot:sip"`；
+- 盖章的 `c2CEv.fromUserId == "bot:sip"`；直连时外层完整用户地址的 user 也必须匹配；
 - 严格合法的 `sip-bot/v1` 报文。
 
 main channel 新增源 subscriber ↔ 认证 session 校验后，这个来源才可作为控制面信任
-依据。多个 tab 即使共享 EPAddr，也按各自当前 subscriberId 过滤，不会接别人的命令。
+依据。每个 raw connection 都有唯一 linkId 和完整 EPAddr；多个 tab 不再共享二层
+地址，并仍按各自当前 subscriberId 过滤，不会接别人的命令。
 
 ### 3.2 sip-bot ↔ user-sip
 
@@ -89,7 +90,7 @@ sipbridge.AdapterUserID = "bot:sip"
 第二个注册是独立的完整三层身份。channelId 不是二层域；所有三层到二层解析仍走 ARP。
 同 token 代表同一服务，无需新增 service secret。
 
-user-sip 只接受新 channel 中 `from.userId == bot:sip` 的请求，并以盖章后的
+user-sip 只接受新 channel 中盖章的 `fromUserId == bot:sip` 的请求，并以盖章的
 `fromSubscriber` 回址。sip-bot 只接受该 channel 中来自
 `ServiceUserID/ServiceSubscriberID` 的应答和事件。两侧注册结果都必须等于预期地址。
 主进程仍没有 bot 协议类型，不代答 ARP，不解析 opaque。
@@ -99,17 +100,17 @@ user-sip 只接受新 channel 中 `from.userId == bot:sip` 的请求，并以盖
 ### 4.1 main 源绑定和 peer-owner resolver
 
 普通 channel 的 c2c 入站必须满足：源 subscriber 存在，其注册绑定与主进程盖章的外层
-`(userId,userSessionId)` 相同。identity channel 保留现有多 session 强校验。
+完整 EPAddr（含 linkId）相同。identity channel 按 link 保留多连接独立强校验。
 
-`HeadlessRTCClient` 只从通过这种校验的 c2c 学习 peer 的外层 `userId`，并提供只读、
+`HeadlessRTCClient` 只从通过这种校验的 c2c 学习盖章的 `fromUserId`，并提供只读、
 unknown-aware 的 resolver。成员列表先创建、尚无合法 c2c 的 peer 是 unknown；不能用空
 owner、聊天 subscriberId 或旧 run 的 owner 代替。命令取得一个不可变 owner snapshot；
 事件展示前重新核对当前 peer-owner。
 
 ### 4.2 bot 后端委托
 
-sip-bot 发往 user-sip 的请求显式携带 `owner=<已验证 JWT subject>`。只有外层身份为
-`bot:sip` 时 user-sip 才接受该字段；普通浏览器协议没有委托能力。Manager/Service 后续
+sip-bot 发往 user-sip 的请求显式携带 `owner=<已验证 JWT subject>`。只有盖章的
+`fromUserId` 为 `bot:sip` 时 user-sip 才接受该字段；普通浏览器协议没有委托能力。Manager/Service 后续
 只使用真实 owner，不使用 bot 作为账号 owner，也不根据 owner 猜任何回址。
 
 `bot:sip` 是高权限机器身份，token 只能部署给 sip-bot。bot 启动时校验 subject、expiry

@@ -136,26 +136,26 @@ ServiceUserID       ss.UserId       = "72a47f35-462e-4dc9-9096-3014a89ec54b"
 | 规则 | main channel | identity channel（sip） |
 | --- | --- | --- |
 | subscriber id 来源 | 客户端自选或自动分配 | 被盖章的认证身份；空 id 视为无效 |
-| 绑定 | 一个 id 绑定零或一个 (user, session) | 一个 id 绑定一个 user，可有多个 session |
-| 同 tuple 换新 id | 旧 id 立即被驱逐（incarnation 替换） | 不适用：同 id 刷新该 session |
+| 绑定 | 一个 id 绑定零或一个 (user, session) | 一个 id 绑定一个 user，可有多个独立 link |
+| 同 tuple 换新 id | 旧 id 立即被驱逐（incarnation 替换） | 不适用：同 id 按 link 独立刷新 |
 | username 唯一性 | 强制（`UsernameTaken`） | 不强制：id 已经是身份 |
 | L3 → L2 解析 | ARP（注册地址不充当解析结果） | **ARP，完全相同** |
-| relay 投递 | 投递给 ARP 学到的一个 EPAddr | 投递给该身份每个已解析 session 的 EPAddr，各一份独立副本 |
-| relay 源校验 | 只校验 from subscriber 存在 | from subscriber 必须属于发送方被盖章的 session |
-| ARP 应答校验 | 应答者必须是目标 subscriber 的注册 session | 相同：应答者必须是该身份某个已注册的 session |
+| relay 投递 | 投递给 ARP 学到的一个 EPAddr | 投递给该身份每个已解析 link 的 EPAddr，各一份独立副本 |
+| relay 源校验 | 只校验 from subscriber 存在 | from subscriber 必须属于发送方被盖章的完整 link 地址 |
+| ARP 应答校验 | 应答者必须是目标 subscriber 的注册 link | 相同：应答者必须是该身份某个已注册的 link |
 
 ### 4.5 ARP 不走捷径
 
 注册表里的 `registration EPAddr` 仍然只是注册状态。identity channel 的 relay
 第一次需要某个身份时同样发 ARP 请求（`broadcast.arp`），由**持有该三层地址的
-终端**应答，主进程只泛洪不代答；已经应答过的 session 立即收到各自的一份，
-事件同时挂起在 `pendingARP` 里等尚未解析的 session，直到它应答或超时。区别
+终端**应答，主进程只泛洪不代答；已经应答过的 link 立即收到各自的一份，
+事件同时挂起在 `pendingARP` 里等尚未解析的 link，直到它应答或超时。区别
 只有两点：
 
-- 一个身份有多个 session，所以 ARP 缓存是“每个 session 一个 EPAddr”的集合，
-  挂起事件在每个 session 应答时各投递一份；
-- 一个 session 加入已解析的身份后，下一次 relay 会发现“已解析数 < 已注册
-  session 数”，于是为它再发一次 ARP；注册动作本身不触发解析。
+- 一个身份有多个 link，所以 ARP 缓存是“每个 linkId 一个 EPAddr”的集合，
+  挂起事件在每个 link 应答时各投递一份；
+- 一个 link 加入已解析的身份后，下一次 relay 会发现“已解析数 < 已注册
+  link 数”，于是为它再发一次 ARP；注册动作本身不触发解析。
 
 终端侧：
 
@@ -170,12 +170,15 @@ ServiceUserID       ss.UserId       = "72a47f35-462e-4dc9-9096-3014a89ec54b"
 浏览器 tab 的三层地址   = (WellKnownChIdSIP, 该会话的身份 id)
 sip 子命令的三层地址    = (WellKnownChIdSIP, ServiceSubscriberID)
 tab 粒度的寻址          = opaque 信封里的 deliveryId（见 §6）
-凭据归属 / 并行振铃的键 = 外层 from 的 userId（JWT sub），不是三层地址
+凭据归属 / 并行振铃的键 = 盖章的 c2CEv.fromUserId（JWT sub），不是三层地址
 ```
 
-sip 子命令从外层 `from`（被盖章的二层地址）取 `userId` 作为凭据 owner 和
-fan-out 键；被盖章的 `fromSubscriber` 只用来回址。两者不相等是正常情况
-（例如 email 身份与 `sub` 不同）。
+`WebSocketPort` 把认证 subject 盖章到 `c2CEv.fromUserId`；Router 转发把外层
+`from` 改成自己的每跳二层地址时保留该字段。sip 子命令从 `fromUserId` 取凭据
+owner 和 fan-out 键；被盖章的 `fromSubscriber` 只用来回址。直连时还要求外层
+用户与 `fromUserId` 一致。各者不相等是正常情况（例如 email 身份与 `sub`
+不同，或外层来源已经是 Provider）。完整规则见
+[信令/IP 对齐设计](signalling-ip-alignment.md)。
 
 ## 5. c2C.opaque 报文
 
@@ -267,7 +270,7 @@ opaque?: string;
   保留旧值（与原 REST 语义一致）。
 - 失败应答是 `status` + `err`，状态码沿用原 HTTP 映射：400 / 401 / 404 / 409 /
   429 / 503 / 500。
-- 应答永不包含 password。owner 是外层 `from` 的 `userId`。
+- 应答永不包含 password。owner 是 WS 入口盖章、Router 保留的 `fromUserId`。
 - CSRF 面：隧道复用 `/api/ss/ws` 的 upgrade Origin 校验；cookie 认证的
   WebSocket 不接受跨站页面发起的握手。
 
@@ -275,13 +278,13 @@ opaque?: string;
 
 - 每个浏览器标签页的 `SipTunnel` 实例对应一个 delivery，其 `deliveryId` 是
   标签页自己生成的 UUID（每个 SS proxy 实例一个）。
-- sip 子命令维护 `deliveryId → {userId, session EPAddr, subscriber, lastPong}`
+- sip 子命令维护 `deliveryId → {userId, 当前 link 的 EPAddr, subscriber, lastPong}`
   和 `userId → {deliveryId…}`。
 - `FanoutSIP(userID, …)`：给该 user 的每个 delivery 各排一条独立副本的 c2c，
   返回排入成功的 deliveryId 列表。
 - `SendSIP(deliveryId, …)`：只给这一个 delivery 排一条。
 - 收件人寻址是 `(WellKnownChIdSIP, delivery 的 subscriber)`：主进程 ARP 解析
-  后投递给该身份所有已解析 session 的端口，所以同身份的其它标签页也会收到；
+  后投递给该身份所有已解析 link 的端口，所以同身份的其它标签页也会收到；
   每个标签页按 `deliveryId` 过滤，只处理自己的信封。
 - 每个 delivery 的控制顺序是 FIFO：服务侧所有出站事件进同一个有界队列，由
   单个写协程按序写入 WebSocket。队列满时丢弃该 delivery，不阻塞其它
@@ -407,7 +410,7 @@ worker 里执行，不阻塞隧道读循环。
 | 威胁 | 结果 |
 | --- | --- |
 | 任意登录用户伪造 sip 服务事件给受害者 | 不可行：`fromSubscriber` 被主进程盖章为发送方自己的身份，浏览器只接受 `ServiceSubscriberID` |
-| 冒充其他用户向 sip 子命令发指令 | 不可行：owner 取被盖章的外层 `from` |
+| 冒充其他用户向 sip 子命令发指令 | 不可行：owner 取 WS 入口盖章、Router 保留的 `fromUserId` |
 | 伪造外层 `from` | 不可行：`WebSocketPort` 覆盖（既有） |
 | 知道某人 email 后向其身份发垃圾 `opaque` | 可行但无害：Provider 会 relay，浏览器按 `fromSubscriber` 丢弃。与 main channel 里已知 subscriber id 可被直接寻址是同一性质 |
 | 抢注 sip 子命令的 subscriber id（DoS） | 可行：任何登录用户先注册 `ServiceSubscriberID` 会让服务注册失败（`SubscriberIdIsRegistered`）。服务循环重试；这是“固定 well-known 地址”固有的限制，与 bot 的固定 subscriber id 相同 |

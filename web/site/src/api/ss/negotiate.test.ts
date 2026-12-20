@@ -168,10 +168,10 @@ describe("PerfectNegotiator ICE recovery", () => {
     const { pc, events, inputController, close } = startNegotiation("alice");
     try {
       inputController.enqueue({
-        from: {},
+        from: {}, ttl: 64,
         to: {},
         msgId: "restart-request",
-        c2CEv: {
+        c2CEv: { fromUserId: "test-owner",
           fromSubscriber: "bob",
           toSubscriber: "alice",
           channelId: "main",
@@ -230,10 +230,10 @@ describe("PerfectNegotiator ICE recovery", () => {
       pc.restartIce.mockImplementation(() => {});
 
       inputController.enqueue({
-        from: {},
+        from: {}, ttl: 64,
         to: {},
         msgId: "restart-after-lost-answer",
-        c2CEv: {
+        c2CEv: { fromUserId: "test-owner",
           fromSubscriber: "bob",
           toSubscriber: "alice",
           channelId: "main",
@@ -260,10 +260,10 @@ describe("PerfectNegotiator ICE recovery", () => {
         pc.signalingState = "have-local-offer";
 
         inputController.enqueue({
-          from: {},
+          from: {}, ttl: 64,
           to: {},
           msgId: "colliding-restart-offer",
-          c2CEv: {
+          c2CEv: { fromUserId: "test-owner",
             fromSubscriber: "alice",
             toSubscriber: "bob",
             channelId: "main",
@@ -312,10 +312,10 @@ describe("PerfectNegotiator ICE recovery", () => {
 
       const receive = (msgId: string, sessionDesc: RTCSessionDescriptionInit) =>
         inputController.enqueue({
-          from: {},
+          from: {}, ttl: 64,
           to: {},
           msgId,
-          c2CEv: {
+          c2CEv: { fromUserId: "test-owner",
             fromSubscriber: "bob",
             toSubscriber: "alice",
             channelId: "main",

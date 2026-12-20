@@ -12,6 +12,8 @@ import (
 // and normalized; Port itself performs no addressing or business processing.
 type Port interface {
 	Send(context.Context, *ss.SignallingEvent) bool
+	// LinkId is the immutable globally unique attachment id in its EPAddr.
+	LinkId() ss.LinkId
 }
 
 // ProviderPort is the Switch-facing contract for a local or remote Provider.
@@ -35,10 +37,14 @@ type ChannelPort struct {
 }
 
 func NewChannelPort(addr ss.EPAddr, tx chan<- *ss.SignallingEvent, rx <-chan *ss.SignallingEvent) *ChannelPort {
+	if addr.LinkId == "" {
+		addr.LinkId = ss.NewLinkId()
+	}
 	return &ChannelPort{addr: addr, tx: tx, rx: rx, done: make(chan struct{})}
 }
 
 func (p *ChannelPort) EPAddr() ss.EPAddr { return p.addr }
+func (p *ChannelPort) LinkId() ss.LinkId { return p.addr.LinkId }
 
 // Receive returns the Provider-to-Switch direction for the switch read loop.
 func (p *ChannelPort) Receive() <-chan *ss.SignallingEvent { return p.rx }

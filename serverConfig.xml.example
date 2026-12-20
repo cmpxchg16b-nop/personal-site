@@ -4,17 +4,22 @@
      /api/dyn/ and /links/ endpoints; the server re-reads this document on
      every request, so edits apply without a restart.
 
-     unknownMessageFlood defaults to false. Setting it to true floods
-     signalling events whose complete user/session destination is unknown to
-     every current signalling connection. This can disclose SDP, ICE, call
-     metadata, and other signalling data across sessions and can multiply
-     outbound traffic by the connection count; enable it only for diagnostics
-     in a trusted environment. Empty/incomplete destinations always remain
-     dropped, and known destinations are never flooded. -->
+     allowFlood defaults to true because ARP requests use the reserved L2
+     flood address. Setting it to false disables all such flooding. Zero,
+     malformed and unknown unicast destinations are always dropped; they are
+     never used as a fallback flood trigger. -->
+<!-- dhcpSnooping learns L2/L3/Port bindings from trusted Provider
+     registration ACKs and enables sticky dynamic leases. antiARPSpoof (DAI)
+     validates ARP sender bindings; sourceGuard (IPSG) validates c2c source
+     bindings for direct L2 traffic. Both require dhcpSnooping=true. Fixed
+     subscriber ids are manual allocations and are bound from their ACKs. -->
 <serverConfig
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
   xsi:noNamespaceSchemaLocation="serverConfig.xsd"
-  unknownMessageFlood="false"
+  allowFlood="true"
+  dhcpSnooping="false"
+  antiARPSpoof="false"
+  sourceGuard="false"
 >
   <!-- The site's dynamic blog data (optional): post metadata, projects, and
        author contacts served to the frontend as JSON under /api/dyn/ (see

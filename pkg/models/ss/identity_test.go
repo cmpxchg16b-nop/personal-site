@@ -2,6 +2,7 @@ package ss
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -95,10 +96,12 @@ func (h *harness) answerARP(t *testing.T, request *SignallingEvent, from EPAddr)
 		MsgId:     MsgId("arp-reply-" + string(from.UserSessionId)),
 		InReplyTo: &inReplyTo,
 		Broadcast: &BroadcastEv{ARP: &ARPEv{
-			Operation:    ARPOperationReply,
-			ChannelId:    request.Broadcast.ARP.ChannelId,
-			SubscriberId: request.Broadcast.ARP.SubscriberId,
-			EPAddr:       &from,
+			Operation:          ARPOperationReply,
+			ChannelId:          request.Broadcast.ARP.SenderChannelId,
+			SubscriberId:       request.Broadcast.ARP.SenderSubscriberId,
+			SenderChannelId:    request.Broadcast.ARP.ChannelId,
+			SenderSubscriberId: request.Broadcast.ARP.SubscriberId,
+			EPAddr:             &from,
 		}},
 	}
 }
@@ -130,9 +133,9 @@ func TestSIPBotIdentityChannelRegistrationARPAndRelay(t *testing.T) {
 		t.Fatalf("WellKnownChIdSIPBot = %q, want the permanent id", WellKnownChIdSIPBot)
 	}
 	h := startProvider(t)
-	bot := EPAddr{UserId: "bot:sip", UserSessionId: "s-bot"}
-	botTab2 := EPAddr{UserId: "bot:sip", UserSessionId: "s-bot-2"}
-	service := EPAddr{UserId: "svc", UserSessionId: "s-svc"}
+	bot := testUserAddr("bot:sip", "s-bot", "link-bot-1")
+	botTab2 := testUserAddr("bot:sip", "s-bot-2", "link-bot-2")
+	service := testUserAddr("svc", "s-svc", "link-service")
 	h.registerIdentitySessionOnChannel(t, WellKnownChIdSIPBot, bot, "bot:sip", "sip-bot")
 	h.registerIdentitySessionOnChannel(t, WellKnownChIdSIPBot, botTab2, "bot:sip", "sip-bot")
 	h.registerIdentitySessionOnChannel(t, WellKnownChIdSIPBot, service, "svc", "user-sip")
@@ -172,22 +175,22 @@ func TestSIPBotIdentityChannelRegistrationARPAndRelay(t *testing.T) {
 
 func TestIdentityChannelRegistersEverySessionOfOneUser(t *testing.T) {
 	h := startProvider(t)
-	aliceTab1 := EPAddr{UserId: "u-alice", UserSessionId: "s-alice-1"}
-	aliceTab2 := EPAddr{UserId: "u-alice", UserSessionId: "s-alice-2"}
+	aliceTab1 := testUserAddr("u-alice", "s-alice-1", "link-alice-1")
+	aliceTab2 := testUserAddr("u-alice", "s-alice-2", "link-alice-2")
 	// Two sessions of one user hold the same identity; neither evicts the
 	// other, and the username is not an identity constraint.
 	h.registerIdentitySession(t, aliceTab1, "alice@example.com", "alice")
 	h.registerIdentitySession(t, aliceTab2, "alice@example.com", "alice")
 
 	// Another user cannot take an identity that is already registered.
-	h.in <- identityRegisterEvent(EPAddr{UserId: "u-mallory", UserSessionId: "s-mallory"}, "alice@example.com", "mallory", "m-idreg-mallory")
+	h.in <- identityRegisterEvent(testUserAddr("u-mallory", "s-mallory", "link-mallory"), "alice@example.com", "mallory", "m-idreg-mallory")
 	ack := h.recvOut(t)
 	if ack.S2CEv == nil || ack.S2CEv.Err == nil || ack.S2CEv.Err.ErrorCode != ErrorCodeSubscriberIdIsRegistered {
 		t.Fatalf("foreign identity registration = %+v, want SubscriberIdIsRegistered", ack)
 	}
 
 	// An identity channel has no automatic assignment: an empty id is invalid.
-	h.in <- identityRegisterEvent(EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}, "", "bob", "m-idreg-empty")
+	h.in <- identityRegisterEvent(testUserAddr("u-bob", "s-bob", "link-bob"), "", "bob", "m-idreg-empty")
 	ack = h.recvOut(t)
 	if ack.S2CEv == nil || ack.S2CEv.Err == nil || ack.S2CEv.Err.ErrorCode != ErrorCodeSubscriberNotFound {
 		t.Fatalf("empty identity registration = %+v, want SubscriberNotFound", ack)
@@ -196,10 +199,10 @@ func TestIdentityChannelRegistersEverySessionOfOneUser(t *testing.T) {
 
 func TestIdentityChannelRelayResolvesByARPAndDeliversToEverySession(t *testing.T) {
 	h := startProvider(t)
-	service := EPAddr{UserId: "svc", UserSessionId: "s-svc"}
-	aliceTab1 := EPAddr{UserId: "u-alice", UserSessionId: "s-alice-1"}
-	aliceTab2 := EPAddr{UserId: "u-alice", UserSessionId: "s-alice-2"}
-	bob := EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
+	service := testUserAddr("svc", "s-svc", "link-service")
+	aliceTab1 := testUserAddr("u-alice", "s-alice-1", "link-alice-1")
+	aliceTab2 := testUserAddr("u-alice", "s-alice-2", "link-alice-2")
+	bob := testUserAddr("u-bob", "s-bob", "link-bob")
 	h.registerIdentitySession(t, service, "svc", "sip")
 	h.registerIdentitySession(t, aliceTab1, "alice@example.com", "alice")
 	h.registerIdentitySession(t, aliceTab2, "alice@example.com", "alice")
@@ -221,7 +224,8 @@ func TestIdentityChannelRelayResolvesByARPAndDeliversToEverySession(t *testing.T
 		t.Fatalf("relayed To = %+v / %+v, want each answering session", first.To, second.To)
 	}
 	for _, got := range []*SignallingEvent{first, second} {
-		if got.From != service || got.C2CEv == nil || got.C2CEv.FromSubscriber != "svc" ||
+		if got.From != testProviderAddr || got.TTL != DefaultTTL-1 ||
+			got.C2CEv == nil || got.C2CEv.FromSubscriber != "svc" ||
 			got.C2CEv.ToSubscriber != "alice@example.com" || got.C2CEv.Opaque != original.C2CEv.Opaque {
 			t.Fatalf("relayed event = %+v, want the opaque payload passed through unchanged", got)
 		}
@@ -247,9 +251,9 @@ func TestIdentityChannelRelayResolvesByARPAndDeliversToEverySession(t *testing.T
 
 func TestIdentityChannelResolvesASessionJoiningAResolvedIdentity(t *testing.T) {
 	h := startProvider(t)
-	service := EPAddr{UserId: "svc", UserSessionId: "s-svc"}
-	aliceTab1 := EPAddr{UserId: "u-alice", UserSessionId: "s-alice-1"}
-	aliceTab2 := EPAddr{UserId: "u-alice", UserSessionId: "s-alice-2"}
+	service := testUserAddr("svc", "s-svc", "link-service")
+	aliceTab1 := testUserAddr("u-alice", "s-alice-1", "link-alice-1")
+	aliceTab2 := testUserAddr("u-alice", "s-alice-2", "link-alice-2")
 	h.registerIdentitySession(t, service, "svc", "sip")
 	h.registerIdentitySession(t, aliceTab1, "alice@example.com", "alice")
 
@@ -274,11 +278,60 @@ func TestIdentityChannelResolvesASessionJoiningAResolvedIdentity(t *testing.T) {
 	h.expectNoOut(t)
 }
 
+func TestIdentityChannelSameSessionLinksResolveIndependently(t *testing.T) {
+	h := startProvider(t)
+	service := testUserAddr("svc", "s-svc", "link-service")
+	aliceOld := testUserAddr("u-alice", "s-alice", "link-alice-old")
+	aliceNew := testUserAddr("u-alice", "s-alice", "link-alice-new")
+	h.registerIdentitySession(t, service, "svc", "sip")
+	h.registerIdentitySession(t, aliceOld, "alice@example.com", "alice")
+
+	h.in <- identityRelay(service, "svc", "alice@example.com", "m-before-roam", `{}`)
+	h.answerARP(t, h.expectARPRequest(t, "alice@example.com"), aliceOld)
+	if got := h.recvOut(t); got.To != aliceOld {
+		t.Fatalf("initial identity relay destination = %+v, want old link %+v", got.To, aliceOld)
+	}
+
+	// Identity attachments are keyed by LinkId. Another link of the same
+	// user/session joins the old one instead of replacing its registration or
+	// ARP entry, so the resolved old link receives immediately while the new
+	// link is resolved independently.
+	h.registerIdentitySession(t, aliceNew, "alice@example.com", "alice")
+	h.in <- identityRelay(service, "svc", "alice@example.com", "m-after-roam", `{}`)
+	if got := h.recvOut(t); got.To != aliceOld || got.Broadcast != nil {
+		t.Fatalf("identity relay while new link resolves = %+v, want existing link %+v", got, aliceOld)
+	}
+	request := h.expectARPRequest(t, "alice@example.com")
+	h.answerARP(t, request, aliceNew)
+	if got := h.recvOut(t); got.To != aliceNew {
+		t.Fatalf("identity relay after new-link ARP = %+v, want %+v", got.To, aliceNew)
+	}
+
+	// Each complete address remains an independent live registration.
+	for i, from := range []EPAddr{aliceOld, aliceNew} {
+		h.in <- &SignallingEvent{From: from, MsgId: MsgId(fmt.Sprintf("m-id-keepalive-%d", i)), C2SEv: &ClientToSSEv{
+			ChannelKeepAlive: &ClientToSSChannelKeepAlive{
+				ChannelId: WellKnownChIdSIP, SubscriberId: "alice@example.com",
+			},
+		}}
+	}
+	h.expectNoOut(t)
+
+	h.in <- identityRelay(service, "svc", "alice@example.com", "m-new-link-cached", `{}`)
+	// learned orders by LinkId: link-alice-new precedes link-alice-old.
+	for _, want := range []EPAddr{aliceNew, aliceOld} {
+		if got := h.recvOut(t); got.To != want || got.Broadcast != nil {
+			t.Fatalf("cached identity relay = %+v, want independent copy for %+v", got, want)
+		}
+	}
+	h.expectNoOut(t)
+}
+
 func TestIdentityChannelARPRepliesAreValidated(t *testing.T) {
 	h := startProvider(t)
-	service := EPAddr{UserId: "svc", UserSessionId: "s-svc"}
-	alice := EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}
-	mallory := EPAddr{UserId: "u-mallory", UserSessionId: "s-mallory"}
+	service := testUserAddr("svc", "s-svc", "link-service")
+	alice := testUserAddr("u-alice", "s-alice", "link-alice")
+	mallory := testUserAddr("u-mallory", "s-mallory", "link-mallory")
 	h.registerIdentitySession(t, service, "svc", "sip")
 	h.registerIdentitySession(t, alice, "alice@example.com", "alice")
 	h.registerIdentitySession(t, mallory, "mallory@example.com", "mallory")
@@ -317,9 +370,9 @@ func TestIdentityChannelARPRepliesAreValidated(t *testing.T) {
 
 func TestIdentityChannelRelayRejectsForeignSource(t *testing.T) {
 	h := startProvider(t)
-	service := EPAddr{UserId: "svc", UserSessionId: "s-svc"}
-	alice := EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}
-	bob := EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
+	service := testUserAddr("svc", "s-svc", "link-service")
+	alice := testUserAddr("u-alice", "s-alice", "link-alice")
+	bob := testUserAddr("u-bob", "s-bob", "link-bob")
 	h.registerIdentitySession(t, service, "svc", "sip")
 	h.registerIdentitySession(t, alice, "alice@example.com", "alice")
 	h.registerIdentitySession(t, bob, "u-bob", "bob")
@@ -331,7 +384,7 @@ func TestIdentityChannelRelayRejectsForeignSource(t *testing.T) {
 	}{
 		{"another user's identity as source", identityRelay(bob, "alice@example.com", "svc", "m-forged", `{}`), ErrorCodeSubscriberNotFound},
 		{"unregistered source", identityRelay(bob, "ghost", "svc", "m-ghost", `{}`), ErrorCodeSubscriberNotFound},
-		{"source from an unregistered session", identityRelay(EPAddr{UserId: "u-bob", UserSessionId: "s-other"}, "u-bob", "svc", "m-stranger", `{}`), ErrorCodeSubscriberNotFound},
+		{"source from an unregistered session", identityRelay(testUserAddr("u-bob", "s-other", "link-bob-other"), "u-bob", "svc", "m-stranger", `{}`), ErrorCodeSubscriberNotFound},
 		{"unknown destination", identityRelay(bob, "u-bob", "nobody@example.com", "m-nowhere", `{}`), ErrorCodeSubscriberNotFound},
 		{"unknown channel", &SignallingEvent{From: bob, MsgId: "m-nochannel", C2CEv: &ClientToClientEv{
 			ChannelId: "no-such-channel", FromSubscriber: "u-bob", ToSubscriber: "svc",
@@ -358,7 +411,7 @@ func TestIdentityChannelRelayRejectsForeignSource(t *testing.T) {
 
 func TestIdentityChannelIsInvisible(t *testing.T) {
 	h := startProvider(t)
-	alice := EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}
+	alice := testUserAddr("u-alice", "s-alice", "link-alice")
 	h.registerIdentitySession(t, alice, "alice@example.com", "alice")
 
 	h.in <- &SignallingEvent{From: alice, MsgId: "m-channels", C2SEv: &ClientToSSEv{ListChannels: &ClientToSSListChannels{}}}
@@ -391,9 +444,9 @@ func TestIdentityChannelIsInvisible(t *testing.T) {
 
 func TestIdentityChannelSessionAging(t *testing.T) {
 	h := startProviderWithAging(t, 60*time.Millisecond)
-	service := EPAddr{UserId: "svc", UserSessionId: "s-svc"}
-	aliceTab1 := EPAddr{UserId: "u-alice", UserSessionId: "s-alice-1"}
-	aliceTab2 := EPAddr{UserId: "u-alice", UserSessionId: "s-alice-2"}
+	service := testUserAddr("svc", "s-svc", "link-service")
+	aliceTab1 := testUserAddr("u-alice", "s-alice-1", "link-alice-1")
+	aliceTab2 := testUserAddr("u-alice", "s-alice-2", "link-alice-2")
 	h.registerIdentitySession(t, service, "svc", "sip")
 	h.registerIdentitySession(t, aliceTab1, "alice@example.com", "alice")
 	h.registerIdentitySession(t, aliceTab2, "alice@example.com", "alice")
@@ -456,7 +509,7 @@ func TestIdentityChannelSessionAging(t *testing.T) {
 func TestOpaqueWireJSONShape(t *testing.T) {
 	payload := `{"deliveryId":"d1","sipCall":{"callId":"c1","action":"dial"}}`
 	data, err := json.Marshal(&SignallingEvent{
-		From:  EPAddr{UserId: "u", UserSessionId: "s"},
+		From:  testUserAddr("u", "s", "link-u-s"),
 		MsgId: "m-opaque",
 		C2CEv: &ClientToClientEv{
 			ChannelId: WellKnownChIdSIP, FromSubscriber: "u", ToSubscriber: "svc", Opaque: payload,

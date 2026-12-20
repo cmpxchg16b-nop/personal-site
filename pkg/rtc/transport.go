@@ -179,6 +179,9 @@ func (t *WebSocketSignallingTransport) Run(ctx context.Context, ssEvIn <-chan *s
 					continue
 				}
 				out := ev.DeepCopy()
+				if out.TTL == 0 {
+					out.TTL = ss.DefaultTTL
+				}
 				if (out.C2SEv != nil || out.C2CEv != nil) && out.To == (ss.EPAddr{}) {
 					out.To = hello.provider
 				}
@@ -229,8 +232,8 @@ func (t *WebSocketSignallingTransport) Run(ctx context.Context, ssEvIn <-chan *s
 		if ev.S2CEv != nil && ev.S2CEv.Endpoint != nil {
 			continue
 		}
-		if (ev.C2CEv != nil || ev.S2CEv != nil) &&
-			(ev.To.UserId != self.UserId || ev.To.UserSessionId != self.UserSessionId) {
+		if (ev.C2CEv != nil || ev.S2CEv != nil || ev.ICMP != nil) &&
+			!ev.To.IsFlood() && ev.To != self {
 			continue
 		}
 		select {
@@ -262,14 +265,17 @@ func readEndpointHello(conn *websocket.Conn) (endpointHello, error) {
 	if ev.S2CEv == nil || ev.S2CEv.Endpoint == nil {
 		return zero, errors.New("rtc: signalling endpoint hello: first event has no endpoint")
 	}
-	if ev.From.ServiceId == "" {
+	if ev.From.ServiceId == "" || !ev.From.IsUnicast() {
 		return zero, errors.New("rtc: signalling endpoint hello: sender has no service id")
+	}
+	if ev.TTL == 0 {
+		return zero, errors.New("rtc: signalling endpoint hello: TTL is zero")
 	}
 	if ev.MsgId == "" {
 		return zero, errors.New("rtc: signalling endpoint hello: message id is empty")
 	}
 	endpoint := *ev.S2CEv.Endpoint
-	if endpoint.UserId == "" || endpoint.UserSessionId == "" {
+	if endpoint.UserId == "" || endpoint.UserSessionId == "" || !endpoint.IsUnicast() {
 		return zero, fmt.Errorf("rtc: signalling endpoint hello: incomplete endpoint %+v", endpoint)
 	}
 	if ev.To != endpoint {

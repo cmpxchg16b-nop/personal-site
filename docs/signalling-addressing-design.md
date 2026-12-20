@@ -14,6 +14,13 @@
 
 这些是类比边界，不要求私有协议复制标准网络协议的全部细节。
 
+2026-12-20 的完整 IP 对齐扩展见
+[信令模型与 IP 网络模型对齐设计](signalling-ip-alignment.md)：CAM 使用完整
+`EPAddr`（用户与 service 都含 linkId），定义零地址与显式 flood，已知二层目的直接单播，
+Router 转发改写二层源并递减 TTL，三层端点用 ICMP Time Exceeded 报告到期；
+Switch 还可按 Cisco 风格嗅探注册 ACK，执行 DAI/IPSG。本文下面保留原始分层
+推导，涉及这些扩展的旧线级示例以专题设计和当前 `types.ts` 为准。
+
 ## 2. 三层模型
 
 | 层次 | 私有信令对象 | 作用 |
@@ -44,8 +51,8 @@ SignallingEvent.to
 | --- | --- | --- |
 | `WebSocketSSHandler` | HTTP upgrade；解析 session 真实身份；创建 `WebSocketPort` 并注入身份；生命周期通知 | 不在数据路径中汇总封包，不处理 SIP，不直接解析/修改 WS 封包，不管理 CAM、注册、三层路由或 ARP 缓存 |
 | `WebSocketPort` | 包装 raw WS conn；实现 `Port.Send`；读取 JSON；`Normalize()` 深拷贝并覆盖身份字段；`RunInput()` 把事件直接交给 Switch | 不管理 CAM、Provider 注册、SIP 或三层路由，不生成 ARP 应答 |
-| `Switch` | 并发安全地附着/分离通用 Port 和接收输入；CAM 学习；按 `EPAddr` 单播；泛洪 ARP 查询；连接独立 ProviderPort；移除慢端口 | 不懂 HTTP、JWT、username、SIP 或 subscriber 注册，不生成 ARP 应答 |
-| `SimpleOnMemorySSProvider` | 注册身份及原有重注册/keepalive 规则；成员查询；三层路由；发起 ARP；学习三层到二层映射；释放挂起 relay；改写外层 `to` | 不直接读写 WS，不解析 JWT，不执行 CAM 查找 |
+| `Switch` | 并发安全地附着/分离通用 Port；完整 CAM 学习；已知 `EPAddr` 直接单播；显式 flood；可信 Provider 注册 ACK 嗅探；可选 DAI/IPSG；移除慢端口 | 不分配地址，不做路由/TTL，不懂 HTTP/JWT/SIP，不生成 ARP 应答或 ICMP |
+| `SimpleOnMemorySSProvider` | DHCP 风格注册及动态租约复用；成员查询；三层路由；发起 ARP；学习映射；释放挂起 relay；转发时改写外层 `from/to` 并减 TTL | 不直接读写 WS，不解析 JWT，不执行 CAM 查找 |
 | 浏览器 / Go 终端 | 保存当前注册的三层地址；只回答匹配自己的 ARP 查询；提供自己的真实 `EPAddr` | 不回答其他 subscriber 的查询，不把非目标报文据为己有 |
 
 `WebSocketPort` 的身份规范化只是二层输入清洗，不代表把 Provider 的注册业务搬到 Handler 或 Port。Provider 收到的输入已经可信，因此继续依据该身份执行既有注册规则。
@@ -93,11 +100,12 @@ identity channel `sip-bot`（`WellKnownChIdSIPBot`）。两者都是 **identity 
 `register.subscriberId` 和 `c2CEv.fromSubscriber` 上，客户端既不能自选地址，也不能冒用
 他人身份作为 relay 源。这些 channel 仍走 ARP：注册地址只是注册状态，不充当三层到二层的
 解析结果；一个身份可被同一 user 的多个 session 同时持有，每个应答过 ARP 的 session 各
-收到一份独立副本。
+收到一份独立副本。Router 改写二层源后，原始 JWT subject 由另行盖章的
+`c2CEv.fromUserId` 保留；它不是新的路由地址。
 
 sip-bot 的聊天仍在普通 channel，但 `/call` 直接通过 main `c2CEv.opaque` 通知当前浏览器
 执行 user-sip 拨号；后端调用走 `(WellKnownChIdSIPBot, ServiceSubscriberID)`。普通 channel
-的 relay 也校验源 subscriber 的注册绑定等于外层认证 `(userId,userSessionId)`，防止伪造
+的 relay 也校验源 subscriber 的注册绑定等于外层认证完整 EPAddr（含 linkId），防止伪造
 peer-owner 或 bot 控制来源。详见 [sip-bot-user-sip-rebase.md](sip-bot-user-sip-rebase.md)。
 
 ## 4. 三张表不能混用
@@ -123,11 +131,14 @@ peer-owner 或 bot 控制来源。详见 [sip-bot-user-sip-rebase.md](sip-bot-us
 ### 4.3 Switch CAM
 
 ```text
-EPAddr → 0..N 个 Port（当前为 WS 连接）
-二层地址 → 一层端口
+完整 EPAddr（含 linkId） → 恰好一个 Port
+二层地址 → 一层链路端口
 ```
 
-CAM 不理解三层地址，也不回答 ARP。
+CAM 不理解三层地址，也不回答 ARP。安全绑定表是另一张由 DHCP snooping 建立的
+表，不能与 CAM 或 Provider ARP 缓存混用；DAI/IPSG 只消费它做入口检查。
+每条 raw connection 注入或生成全局唯一 linkId，所以一个 EPAddr 不允许对应多个
+Port；DHCP 绑定也只保存该 link 的一个 Port。重复完整地址不能建立 CAM 别名。
 
 ## 5. Provider 自身地址
 
@@ -167,6 +178,7 @@ Provider 的普通回复使用实例地址作为外层 `from`。WebSocket hello 
 interface SignallingEvent {
   from: EPAddr;
   to: EPAddr;
+  ttl: number;
   msgId: string;
   inReplyTo?: string;
   c2SEv?: ClientToSSEv;
@@ -177,9 +189,12 @@ interface SignallingEvent {
       operation: "request" | "reply";
       channelId: ChannelId;
       subscriberId: SubscriberId;
+      senderChannelId?: ChannelId;
+      senderSubscriberId?: SubscriberId;
       epAddr?: EPAddr;
     };
   };
+  icmp?: { error?: { type: 11; code: 0; message: string; original: object } };
 }
 ```
 
@@ -187,14 +202,16 @@ ARP 查询：
 
 ```json
 {
-  "from": {"serviceId": "provider-service"},
-  "to": {},
+  "from": {"serviceId": "provider-service", "linkId": "provider-link"},
+  "to": {"serviceId": "ff:ff:ff:ff:ff:ff", "linkId": "ff:ff:ff:ff:ff:ff"},
+  "ttl": 64,
   "msgId": "arp-request-1",
   "broadcast": {
     "arp": {
       "operation": "request",
       "channelId": "channel-c",
-      "subscriberId": "1001"
+      "subscriberId": "1001",
+      "epAddr": {"serviceId": "provider-service", "linkId": "provider-link"}
     }
   }
 }
@@ -204,22 +221,27 @@ ARP 查询：
 
 ```json
 {
-  "from": {"userId": "user-b", "userSessionId": "session-b"},
-  "to": {"serviceId": "provider-service"},
+  "from": {"userId": "user-b", "userSessionId": "session-b", "linkId": "link-b"},
+  "to": {"serviceId": "provider-service", "linkId": "provider-link"},
+  "ttl": 64,
   "msgId": "arp-reply-1",
   "inReplyTo": "arp-request-1",
   "broadcast": {
     "arp": {
       "operation": "reply",
-      "channelId": "channel-c",
-      "subscriberId": "1001",
-      "epAddr": {"userId": "user-b", "userSessionId": "session-b"}
+      "channelId": "",
+      "subscriberId": "",
+      "senderChannelId": "channel-c",
+      "senderSubscriberId": "1001",
+      "epAddr": {"userId": "user-b", "userSessionId": "session-b", "linkId": "link-b"}
     }
   }
 }
 ```
 
-请求和应答共用 `broadcast.arp` 数据形状，但投递行为不同：Provider 请求由 Handler 泛洪；终端应答送回 Provider，不向其他终端泛洪。
+请求和应答共用 `broadcast.arp` 数据形状，但投递行为不同：Provider 请求用显式
+二层 flood；终端应答按请求的二层源直接单播回 Provider，不向其他终端泛洪。
+应答交换 ARP sender/target 角色，使 DAI 能校验应答者的三层/二层/端口绑定。
 
 ## 7. relay 与 ARP 流程
 
@@ -228,7 +250,7 @@ ARP 查询：
 ```text
 c2c 三层目的地址
   → Provider 查注册表和 ARP 缓存
-  → 外层 to = 目标 EPAddr
+  → 外层 from = Provider，to = 目标 EPAddr，ttl -= 1
   → Switch 查 CAM
   → 目标 WS
 ```
@@ -238,9 +260,9 @@ c2c 三层目的地址
 1. Provider 确认源、目的三层成员有效。
 2. Provider 按原顺序挂起等待该目的地址的 c2c 事件。
 3. Provider 发出 `broadcast.arp request`。
-4. Handler 将请求泛洪到所有当前 WS；Handler 不回复。
+4. Switch 按外层 flood 地址泛洪到除入端口外的 Port；Handler/Switch 不回复。
 5. 非目标终端忽略；目标终端返回带自身 `EPAddr` 的 reply。
-6. Handler 规范化 reply 的身份字段并交给 Provider。
+6. WebSocketPort 规范化 reply 的身份字段，Switch 直接单播给 Provider。
 7. Provider 校验 reply，写入 ARP 缓存，按顺序释放挂起事件。
 8. 后续 relay 直接使用缓存，不再重复查询。
 
@@ -262,11 +284,10 @@ c2c 三层目的地址
 token/session identity → 覆盖 SignallingEvent.from
 ```
 
-对 ARP 还执行：
+对 ARP 请求和应答都执行：
 
 ```text
-request → 清除客户端携带的 epAddr
-reply   → 用同一个真实身份覆盖 epAddr
+epAddr → 用同一个真实身份覆盖
 ```
 
 因此客户端即使提交伪造的 `epAddr`，也不会进入 Provider。Provider 仍检查：
@@ -276,13 +297,15 @@ reply   → 用同一个真实身份覆盖 epAddr
 - 应答身份是否符合该 subscriber 的既有注册绑定。
 
 这属于纵深检查，不改变 Handler 与 Provider 的业务分工。
+开启 DHCP snooping/DAI 后，Switch 还在非可信入端口核对 sender L3、真实 L2
+和 Port；Provider 仍保留上述应答相关性及注册校验。
 
 ### 8.1 Go 封包不可变规则
 
 Go 组件把收到的 `SignallingEvent` 视为不可变对象。任何身份规范化、地址填写或 relay 改写之前，必须调用 `DeepCopy()` 取得完整独立副本：
 
 ```text
-WebSocketPort    → DeepCopy 后规范化 from / ARP epAddr / username
+WebSocketPort    → DeepCopy 后规范化 from / fromUserId / ARP epAddr / username
 Go WS transport  → DeepCopy 后填写 to / ARP epAddr
 Provider Run     → 每个输入事件 DeepCopy 后才进入注册和 relay
 call 发送        → DeepCopy call payload 后规范化三层地址
@@ -307,6 +330,8 @@ call 发送        → DeepCopy call payload 后规范化三层地址
 - 不把注册时看到的 `EPAddr` 直接当成已经完成的 ARP 解析。
 - 不让 Handler 代答 ARP，也不让 Handler 接管 Provider 的注册和路由业务。
 - 不用 CAM 代替 ARP 缓存，也不用 ARP 缓存代替 CAM。
+- 不用终端自行猜测代替 Switch 的 DHCP-snooped DAI/IPSG 绑定检查。
+- 不把未知单播或空地址当作 flood；不对 ICMP 错误或 flood 再生成 ICMP 错误。
 - 不引入额外的定址角色来重复描述已有的注册身份和 ARP 映射。
 
 ## 11. 兼容性与验证

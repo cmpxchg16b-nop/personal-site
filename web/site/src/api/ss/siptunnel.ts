@@ -16,6 +16,7 @@
 
 import { subscribeSSProxyShutdown, type SSProxy } from "./proxy";
 import {
+  DEFAULT_TTL,
   ErrorCode,
   WELLKNOWN_CH_ID_SIP,
   WELLKNOWN_SIP_USER_ID,
@@ -502,7 +503,7 @@ export class SipTunnel {
       // The subscriber id is the transport's to stamp: in the sip channel it
       // is the session's authenticated identity, never the wire value.
       this.writeRaw({
-        from: {},
+        from: {}, ttl: DEFAULT_TTL,
         to: {},
         msgId,
         c2SEv: {
@@ -574,7 +575,7 @@ export class SipTunnel {
   private sendKeepAlive(): void {
     if (this.self === null) return;
     this.writeRaw({
-      from: {},
+      from: {}, ttl: DEFAULT_TTL,
       to: {},
       msgId: this.randomUUID(),
       c2SEv: {
@@ -615,12 +616,12 @@ export class SipTunnel {
     const seq = this.nextProbeSeq;
     this.probe = { msgId, seq };
     this.writeRaw({
-      from: {},
+      from: {}, ttl: DEFAULT_TTL,
       to: {},
       msgId,
       c2CEv: {
         channelId: WELLKNOWN_CH_ID_SIP,
-        fromSubscriber: this.self,
+        fromUserId: "", fromSubscriber: this.self,
         toSubscriber: WELLKNOWN_SIP_USER_ID,
         ping: { pingId: this.probePingId, sequenceNumber: seq, ackSequenceNumber: 0 },
       },
@@ -677,15 +678,18 @@ export class SipTunnel {
         arp.subscriberId === this.self
       ) {
         this.writeRaw({
-          from: {},
+          from: {}, ttl: DEFAULT_TTL,
           to: ev.from,
           msgId: this.randomUUID(),
           inReplyTo: ev.msgId,
           broadcast: {
             arp: {
               operation: "reply",
-              channelId: arp.channelId,
-              subscriberId: arp.subscriberId,
+              channelId: arp.senderChannelId ?? "",
+              subscriberId: arp.senderSubscriberId ?? "",
+              senderChannelId: arp.channelId,
+              senderSubscriberId: arp.subscriberId,
+              epAddr: { ...this.proxy.endpoint },
             },
           },
         });
@@ -726,6 +730,9 @@ export class SipTunnel {
     // session's identity.
     if (
       c2c.fromSubscriber !== WELLKNOWN_SIP_USER_ID ||
+      c2c.fromUserId !== WELLKNOWN_SIP_USER_ID ||
+      (!this.proxy.isProviderSource(ev.from) &&
+        ev.from?.userId !== WELLKNOWN_SIP_USER_ID) ||
       this.self === null ||
       c2c.toSubscriber !== this.self
     ) {
@@ -798,11 +805,12 @@ export class SipTunnel {
 
   private c2cEvent(envelope: SipTunnelEnvelope): SignallingEvent {
     return {
-      from: {},
+      from: {}, ttl: DEFAULT_TTL,
       to: {},
       msgId: this.randomUUID(),
       c2CEv: {
         channelId: WELLKNOWN_CH_ID_SIP,
+        fromUserId: "",
         fromSubscriber: this.self ?? "",
         toSubscriber: WELLKNOWN_SIP_USER_ID,
         opaque: JSON.stringify(envelope),

@@ -101,6 +101,7 @@ type Client struct {
 	// queue in the order they were produced.
 	mu           sync.Mutex
 	self         ss.SubscriberId
+	provider     ss.EPAddr
 	deliveries   map[string]*delivery
 	byUser       map[ss.UserId]map[string]struct{}
 	pending      map[ss.MsgId]string
@@ -288,12 +289,18 @@ func (c *Client) register(ctx context.Context, toSS chan<- *ss.SignallingEvent, 
 			if !ok {
 				return "", nil, errors.New("siptunnel: signalling input ended before the registration reply")
 			}
+			if c.rejectExpired(ev) {
+				continue
+			}
 			if ev.S2CEv == nil || ev.InReplyTo == nil || *ev.InReplyTo != msgID {
 				if ev.C2CEv != nil || ev.Broadcast != nil {
 					buffered = append(buffered, ev)
 				}
 				continue
 			}
+			c.mu.Lock()
+			c.provider = ev.From
+			c.mu.Unlock()
 			if result := ev.S2CEv.RegisterResult; result != nil {
 				if result.ChannelId != ss.WellKnownChIdSIP || result.SubscriberId != ServiceSubscriberID {
 					return "", nil, fmt.Errorf("siptunnel: registered as (%q, %q), want the service address (%q, %q) (is the token signed with --sub %s?)",
@@ -312,6 +319,9 @@ func (c *Client) register(ctx context.Context, toSS chan<- *ss.SignallingEvent, 
 // the connection itself is unusable and Run must end.
 func (c *Client) handleInbound(ev *ss.SignallingEvent) error {
 	if ev == nil {
+		return nil
+	}
+	if c.rejectExpired(ev) {
 		return nil
 	}
 	if ev.Broadcast != nil && ev.Broadcast.ARP != nil {
@@ -348,12 +358,16 @@ func (c *Client) handleInbound(ev *ss.SignallingEvent) error {
 	if c2c.Opaque == "" {
 		return nil
 	}
-	// The sender's layer-2 address is authenticated by the transport: its
-	// user id is the credential owner and the fan-out key. The stamped
-	// layer-3 source is where to address the sender back; the two are
-	// different addresses and neither is derived from the other here.
-	userID := ev.From.UserId
-	if userID == "" || ev.From.UserSessionId == "" || c2c.FromSubscriber == "" {
+	// WebSocket ingress stamps the original subject into FromUserId. Router
+	// forwarding preserves it while replacing the outer per-hop L2 source.
+	// A direct-L2 packet must additionally come from that same outer user.
+	userID := c2c.FromUserId
+	c.mu.Lock()
+	provider := c.provider
+	c.mu.Unlock()
+	if userID == "" || c2c.FromSubscriber == "" ||
+		((provider.IsZero() || ev.From != provider) &&
+			(ev.From.UserId != userID || ev.From.UserSessionId == "")) {
 		return nil
 	}
 	var env Envelope
@@ -363,6 +377,18 @@ func (c *Client) handleInbound(ev *ss.SignallingEvent) error {
 	}
 	c.handleEnvelope(userID, ev.From, c2c.FromSubscriber, &env)
 	return nil
+}
+
+// rejectExpired is the tunnel endpoint's L3 TTL gate. The enclosing WebSocket
+// transport deliberately does not consume TTL as well.
+func (c *Client) rejectExpired(ev *ss.SignallingEvent) bool {
+	if ev == nil || ev.TTL != 0 {
+		return false
+	}
+	if report := ss.NewICMPTimeExceeded(ev, ev.To); report != nil {
+		c.enqueue(report)
+	}
+	return true
 }
 
 // handleARP answers an ARP request for this client's own layer-3 address —
@@ -379,9 +405,11 @@ func (c *Client) handleARP(ev *ss.SignallingEvent) {
 		MsgId:     ss.MsgId(c.newID()),
 		InReplyTo: &inReplyTo,
 		Broadcast: &ss.BroadcastEv{ARP: &ss.ARPEv{
-			Operation:    ss.ARPOperationReply,
-			ChannelId:    arp.ChannelId,
-			SubscriberId: arp.SubscriberId,
+			Operation:          ss.ARPOperationReply,
+			ChannelId:          arp.SenderChannelId,
+			SubscriberId:       arp.SenderSubscriberId,
+			SenderChannelId:    arp.ChannelId,
+			SenderSubscriberId: arp.SubscriberId,
 		}},
 	})
 }

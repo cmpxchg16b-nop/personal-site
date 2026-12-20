@@ -12,6 +12,9 @@ export type UserSessionId = string;
 // implementation should treat it opaquely too.
 export type ServiceId = string;
 
+// Globally unique L1 attachment id; part of every complete user/service EPAddr.
+export type LinkId = string;
+
 // A subscriber identifier, local to a channel of a signalling server, opque. uniquely identifies an entity in a channel.
 export type SubscriberId = string;
 
@@ -41,6 +44,14 @@ export const WELLKNOWN_CH_ID_SIP: ChannelId =
 export const WELLKNOWN_SIP_USER_ID: UserId =
   "72a47f35-462e-4dc9-9096-3014a89ec54b";
 
+export const DEFAULT_TTL = 64;
+export const L2_FLOOD_SERVICE_ID: ServiceId = "ff:ff:ff:ff:ff:ff";
+export const L2_FLOOD_LINK_ID: LinkId = "ff:ff:ff:ff:ff:ff";
+export const L2_FLOOD_ADDRESS: Readonly<EPAddr> = Object.freeze({
+  serviceId: L2_FLOOD_SERVICE_ID,
+  linkId: L2_FLOOD_LINK_ID,
+});
+
 // A packed address struct type
 export interface EPAddr {
   /** in case the message is constructed at browser, the client can leave it empty, and the http/ws server handler populate it from cookie or http header or jwt. however the browser client code can still poplate it at will (for testing purpose). */
@@ -51,6 +62,33 @@ export interface EPAddr {
 
   /** in case the client is talking to a service */
   serviceId?: ServiceId;
+  /** Server-generated per raw connection; never persist it as session identity. */
+  linkId?: LinkId;
+}
+
+/** Complete L2 equality, including serviceId; identity-only helpers deliberately differ. */
+export function sameEPAddr(a: EPAddr, b: EPAddr): boolean {
+  return (
+    (a.userId ?? "") === (b.userId ?? "") &&
+    (a.userSessionId ?? "") === (b.userSessionId ?? "") &&
+    (a.serviceId ?? "") === (b.serviceId ?? "") &&
+    (a.linkId ?? "") === (b.linkId ?? "")
+  );
+}
+
+export function isZeroEPAddr(a: EPAddr | null | undefined): boolean {
+  return a == null || sameEPAddr(a, {});
+}
+
+export function isFloodEPAddr(a: EPAddr | null | undefined): boolean {
+  return a != null && sameEPAddr(a, L2_FLOOD_ADDRESS);
+}
+
+export function isUnicastEPAddr(a: EPAddr | null | undefined): boolean {
+  if (a == null || isZeroEPAddr(a) || isFloodEPAddr(a)) return false;
+  const user = Boolean(a.userId) && Boolean(a.userSessionId) && Boolean(a.linkId) && !a.serviceId;
+  const service = !a.userId && !a.userSessionId && Boolean(a.serviceId) && Boolean(a.linkId);
+  return user || service;
 }
 
 // Message for a client register itself to the server, send from client to SS.
@@ -296,6 +334,8 @@ export interface ClientToClientCallEv {
 
 // Client to Client signalling event, a signalling server will just simply pass it.
 export interface ClientToClientEv {
+  /** Authenticated original subject, stamped by WS ingress and preserved by routers. */
+  fromUserId: UserId;
   fromSubscriber: SubscriberId;
 
   toSubscriber: SubscriberId;
@@ -347,9 +387,30 @@ export interface ClientToClientEv {
   pong?: PingPongMsg;
 }
 
+export interface ICMPOriginalHeader {
+  msgId: MsgId;
+  from: EPAddr;
+  to: EPAddr;
+  ttl: number;
+}
+
+export interface ICMPErrorEv {
+  /** This version uses standard Time Exceeded type 11, code 0. */
+  type: 11;
+  code: 0;
+  message: string;
+  original: ICMPOriginalHeader;
+}
+
+export interface ICMPEv {
+  error?: ICMPErrorEv;
+}
+
 export interface SignallingEvent {
   from: EPAddr;
   to: EPAddr;
+  /** Required on the wire; locally originated events start at DEFAULT_TTL. */
+  ttl: number;
 
   /** generated uniquely, statelessly, independently per message. */
   msgId: MsgId;
@@ -365,9 +426,13 @@ export interface SignallingEvent {
       operation: "request" | "reply";
       channelId: ChannelId;
       subscriberId: SubscriberId;
+      /** ARP sender L3, checked with epAddr and ingress port by switch DAI. */
+      senderChannelId?: ChannelId;
+      senderSubscriberId?: SubscriberId;
       epAddr?: EPAddr;
     };
   };
+  icmp?: ICMPEv;
 }
 
 // ChatUser is the chat UI's view of a user: the app-level identity (id,

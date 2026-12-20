@@ -158,16 +158,19 @@
              (e.g. "5s"); empty selects the code-side default. -->
         <xsd:element name="userSip" type="userSipType" minOccurs="0" />
       </xsd:sequence>
-      <!-- Whether to flood signalling events addressed to a complete but
-           unknown (userId, userSessionId) pair to every current WebSocket
-           connection. The secure, traffic-bounded default is false. Empty
-           or incomplete destinations are always dropped. -->
+      <!-- Whether the signalling switch may forward the reserved L2 flood
+           address. Defaults to true because ARP requests require flooding.
+           Zero, malformed and unknown unicast destinations are always
+           dropped; a known unicast failure never falls back to flooding. -->
       <xsd:attribute
-        name="unknownMessageFlood"
+        name="allowFlood"
         type="xsd:boolean"
         use="optional"
-        default="false"
+        default="true"
       />
+      <xsd:attribute name="dhcpSnooping" type="xsd:boolean" use="optional" default="false" />
+      <xsd:attribute name="antiARPSpoof" type="xsd:boolean" use="optional" default="false" />
+      <xsd:attribute name="sourceGuard" type="xsd:boolean" use="optional" default="false" />
     </xsd:complexType>
   </xsd:element>
 

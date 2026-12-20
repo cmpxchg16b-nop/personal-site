@@ -18,6 +18,10 @@ func (ev *SignallingEvent) DeepCopy() *SignallingEvent {
 	out.C2SEv = deepCopyC2S(ev.C2SEv)
 	out.S2CEv = deepCopyS2C(ev.S2CEv)
 	out.C2CEv = deepCopyC2C(ev.C2CEv)
+	if ev.ICMP != nil {
+		out.ICMP = copyPtr(ev.ICMP)
+		out.ICMP.Error = copyPtr(ev.ICMP.Error)
+	}
 	if ev.Broadcast != nil {
 		broadcast := *ev.Broadcast
 		broadcast.ARP = copyPtr(ev.Broadcast.ARP)

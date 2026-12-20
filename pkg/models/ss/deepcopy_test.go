@@ -12,7 +12,7 @@ func TestSignallingEventDeepCopy(t *testing.T) {
 	mid := "0"
 	line := uint16(1)
 	replyTo := MsgId("original-reply")
-	endpoint := EPAddr{UserId: "user", UserSessionId: "session"}
+	endpoint := testUserAddr("user", "session", "link-user-session")
 	original := &SignallingEvent{
 		InReplyTo: &replyTo,
 		C2SEv: &ClientToSSEv{
@@ -35,6 +35,9 @@ func TestSignallingEventDeepCopy(t *testing.T) {
 			Opaque: `{"deliveryId":"original"}`,
 		},
 		Broadcast: &BroadcastEv{ARP: &ARPEv{EPAddr: &endpoint}},
+		ICMP: &ICMPEv{Error: &ICMPErrorEv{Original: ICMPOriginalHeader{
+			MsgId: "original-expired", From: endpoint, To: testProviderAddr, TTL: 0,
+		}}},
 	}
 	clone := original.DeepCopy()
 	if clone == original || !reflect.DeepEqual(clone, original) {
@@ -54,6 +57,8 @@ func TestSignallingEventDeepCopy(t *testing.T) {
 	clone.C2CEv.Call.ChatControl.Sip.Response.Phrase = "changed"
 	clone.C2CEv.Opaque = "changed"
 	clone.Broadcast.ARP.EPAddr.UserId = "changed"
+	clone.ICMP.Error.Original.MsgId = "changed"
+	clone.ICMP.Error.Original.From.UserId = "changed"
 
 	if *original.InReplyTo != "original-reply" || !*original.C2SEv.Register.Visible ||
 		!*original.S2CEv.RegisterResult.Visible || original.S2CEv.Endpoint.UserId != "user" ||
@@ -65,7 +70,9 @@ func TestSignallingEventDeepCopy(t *testing.T) {
 		original.C2CEv.RTCICECandidate.Candidate != "candidate:1 1 udp 1 192.0.2.1 9 typ host" ||
 		original.C2CEv.Call.ChatControl.Sip.Response.Phrase != "original" ||
 		original.C2CEv.Opaque != `{"deliveryId":"original"}` ||
-		original.Broadcast.ARP.EPAddr.UserId != "user" {
+		original.Broadcast.ARP.EPAddr.UserId != "user" ||
+		original.ICMP.Error.Original.MsgId != "original-expired" ||
+		original.ICMP.Error.Original.From.UserId != "user" {
 		t.Fatalf("DeepCopy mutations leaked into original: %+v", original)
 	}
 	if (*SignallingEvent)(nil).DeepCopy() != nil {

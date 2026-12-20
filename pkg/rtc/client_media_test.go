@@ -207,7 +207,7 @@ func TestHeadlessRTCClientPinsTrackCodecs(t *testing.T) {
 
 	// The raw peer: registers by hand and drives the wire protocol
 	// directly, so the test reads every session description verbatim.
-	toSS, fromSS := net.connect("peer")
+	peerAddr, toSS, fromSS := net.connectWithAddress("peer")
 	sendC2S := func(payload *ss.ClientToSSEv) {
 		t.Helper()
 		select {
@@ -272,7 +272,7 @@ func TestHeadlessRTCClientPinsTrackCodecs(t *testing.T) {
 		for {
 			select {
 			case ev := <-fromSS:
-				if handleClientTestARP(net, toSS, ev, "2-peer") {
+				if handleClientTestARP(net, toSS, ev, "2-peer", peerAddr) {
 					continue
 				}
 				if ev.C2CEv == nil || ev.C2CEv.FromSubscriber != botId {
@@ -413,7 +413,7 @@ func TestHeadlessRTCClientTracksSurviveGlare(t *testing.T) {
 
 	// The raw peer: registers by hand and drives the wire protocol
 	// directly, so the test controls the collision exactly.
-	toSS, fromSS := net.connect("peer")
+	peerAddr, toSS, fromSS := net.connectWithAddress("peer")
 	sendC2S := func(payload *ss.ClientToSSEv) {
 		t.Helper()
 		select {
@@ -469,7 +469,7 @@ func TestHeadlessRTCClientTracksSurviveGlare(t *testing.T) {
 		for {
 			select {
 			case ev := <-fromSS:
-				if handleClientTestARP(net, toSS, ev, "2-peer") {
+				if handleClientTestARP(net, toSS, ev, "2-peer", peerAddr) {
 					continue
 				}
 				if ev.C2CEv == nil || ev.C2CEv.FromSubscriber != botId {

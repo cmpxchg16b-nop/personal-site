@@ -6,6 +6,7 @@ package serverconfig
 import (
 	"encoding/base64"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,11 +23,16 @@ import (
 // configuration document.
 type ServerConfigXML struct {
 	XMLName xml.Name `xml:"serverConfig"`
-	// UnknownMessageFlood controls whether the signalling hub floods events
-	// whose complete destination is absent from its CAM table. It defaults
-	// to false; incomplete destinations are always dropped.
-	UnknownMessageFlood bool                `xml:"unknownMessageFlood,attr"`
-	OIDCLoginOptions    OIDCLoginOptionsXML `xml:"oidcLoginOptions"`
+	// AllowFlood controls whether the signalling switch may forward the
+	// reserved L2 flood address. Nil selects true (ARP requires flooding).
+	// Unknown unicast destinations are always dropped, never flooded.
+	AllowFlood *bool `xml:"allowFlood,attr"`
+	// DHCPSnooping enables Provider-ACK-derived L2/L3/Port bindings and
+	// sticky dynamic leases. AntiARPSpoof and SourceGuard require it.
+	DHCPSnooping     bool                `xml:"dhcpSnooping,attr"`
+	AntiARPSpoof     bool                `xml:"antiARPSpoof,attr"`
+	SourceGuard      bool                `xml:"sourceGuard,attr"`
+	OIDCLoginOptions OIDCLoginOptionsXML `xml:"oidcLoginOptions"`
 	// GithubOAuthLogin is nil when the document has no <githubOAuthLogin/>
 	// element; the Github OAuth login handler is wired only when the element
 	// is present.
@@ -311,6 +317,9 @@ func LoadServerConfig(path string) (*ServerConfigXML, error) {
 	var cfg ServerConfigXML
 	if err := xml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("failed to parse server config file %s: %w", path, err)
+	}
+	if (cfg.AntiARPSpoof || cfg.SourceGuard) && !cfg.DHCPSnooping {
+		return nil, errors.New("antiARPSpoof and sourceGuard require dhcpSnooping")
 	}
 	return &cfg, nil
 }

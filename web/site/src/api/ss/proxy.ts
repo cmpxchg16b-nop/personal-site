@@ -23,11 +23,18 @@
 import {
   isEndpointIdentity,
   readIdentityHint,
-  sameEndpointIdentity,
   writeStoredIdentity,
   type EndpointIdentity,
 } from "./identity";
-import type { EPAddr, SignallingEvent } from "./types";
+import {
+  DEFAULT_TTL,
+  isFloodEPAddr,
+  isUnicastEPAddr,
+  isZeroEPAddr,
+  sameEPAddr,
+  type EPAddr,
+  type SignallingEvent,
+} from "./types";
 
 /**
  * The default signalling server endpoint. A path is resolved against the
@@ -39,8 +46,10 @@ export const DEFAULT_SS_URL = "/api/ss/ws";
 export type SSProxyDisconnectReason = "reconnect" | "shutdown";
 
 export class SSProxy {
-  /** The authoritative, immutable session endpoint from this socket's hello. */
+  /** Session identity for lifecycle/cache comparisons; deliberately no linkId. */
   readonly identity: EndpointIdentity;
+  /** Authoritative complete per-connection L2 address, including linkId. */
+  readonly endpoint: EPAddr;
 
   /** The provider endpoint learned from the same authoritative hello. */
   private readonly provider: EPAddr;
@@ -72,11 +81,12 @@ export class SSProxy {
    * been validated, taking over its close and message handlers; the proxy owns
    * the socket from here on.
    */
-  constructor(ws: WebSocket, identity: EndpointIdentity, provider: EPAddr) {
+  constructor(ws: WebSocket, endpoint: EPAddr, provider: EPAddr) {
     this.ws = ws;
+    this.endpoint = Object.freeze({ ...endpoint });
     this.identity = Object.freeze({
-      userId: identity.userId,
-      userSessionId: identity.userSessionId,
+      userId: endpoint.userId!,
+      userSessionId: endpoint.userSessionId!,
     });
     this.provider = Object.freeze({ ...provider });
 
@@ -94,10 +104,19 @@ export class SSProxy {
         return; // malformed frames are dropped, mirroring the server side
       }
       if (
-        (ev.c2CEv !== undefined || ev.s2CEv !== undefined) &&
-        (!isEndpointIdentity(ev.to) ||
-          !sameEndpointIdentity(ev.to, this.identity))
+        (ev.c2CEv !== undefined ||
+          ev.s2CEv !== undefined ||
+          ev.broadcast !== undefined ||
+          ev.icmp !== undefined) &&
+        !isFloodEPAddr(ev.to) &&
+        (!isUnicastEPAddr(ev.to) || !sameEPAddr(ev.to, this.endpoint))
       ) {
+        return;
+      }
+      if (ev.ttl === undefined) ev = { ...ev, ttl: 0 };
+      if (!Number.isInteger(ev.ttl) || ev.ttl < 0 || ev.ttl > 255) return;
+      if (ev.ttl === 0) {
+        this.reportTimeExceeded(ev);
         return;
       }
       if (ev.c2CEv !== undefined && !this.earlyC2CDone) {
@@ -218,11 +237,48 @@ export class SSProxy {
     }
     if (
       (ev.c2SEv !== undefined || ev.c2CEv !== undefined) &&
-      isEmptyAddress(ev.to)
+      isZeroEPAddr(ev.to)
     ) {
       ev = { ...ev, to: { ...this.provider } };
     }
+    if (ev.ttl === undefined) ev = { ...ev, ttl: DEFAULT_TTL };
     this.ws.send(JSON.stringify(ev));
+  }
+
+  /** Whether addr is exactly the Provider learned from this socket's hello. */
+  isProviderSource(addr: EPAddr): boolean {
+    return sameEPAddr(addr, this.provider);
+  }
+
+  // SSProxy is the browser endpoint's single L3 TTL gate. The original packet
+  // never reaches early-C2C or subscribers; ICMP errors/floods do not recurse.
+  private reportTimeExceeded(ev: SignallingEvent): void {
+    if (ev.icmp !== undefined || isFloodEPAddr(ev.to) || !isUnicastEPAddr(ev.from)) {
+      return;
+    }
+    try {
+      this.send({
+        from: {},
+        to: { ...ev.from },
+        ttl: DEFAULT_TTL,
+        msgId: crypto.randomUUID(),
+        icmp: {
+          error: {
+            type: 11,
+            code: 0,
+            message: "time to live exceeded in transit",
+            original: {
+              msgId: ev.msgId,
+              from: { ...ev.from },
+              to: { ...ev.to },
+              ttl: ev.ttl,
+            },
+          },
+        },
+      });
+    } catch {
+      // A closing socket cannot deliver the asynchronous network error.
+    }
   }
 
   /**
@@ -249,13 +305,6 @@ export class SSProxy {
     }
     this.ondisconnect?.(reason);
   }
-}
-
-function isEmptyAddress(address: EPAddr | null | undefined): boolean {
-  return (
-    address == null ||
-    (!address.userId && !address.userSessionId && !address.serviceId)
-  );
 }
 
 // connectWebSocket opens a WebSocket to url and resolves with it once the
@@ -294,6 +343,7 @@ const ENDPOINT_HELLO_TIMEOUT_MS = 5000;
 
 interface EndpointHello {
   identity: EndpointIdentity;
+  endpoint: EPAddr;
   provider: EPAddr;
 }
 
@@ -337,11 +387,17 @@ function waitForEndpointHello(ws: WebSocket): Promise<EndpointHello> {
       if (
         typeof ev.from?.serviceId !== "string" ||
         ev.from.serviceId.length === 0 ||
+        !isUnicastEPAddr(ev.from) ||
         typeof ev.msgId !== "string" ||
         ev.msgId.length === 0 ||
+        !Number.isInteger(ev.ttl) ||
+        ev.ttl <= 0 ||
+        ev.ttl > 255 ||
         !isEndpointIdentity(ev.to) ||
         !isEndpointIdentity(endpoint) ||
-        !sameEndpointIdentity(ev.to, endpoint)
+        !isUnicastEPAddr(ev.to) ||
+        !isUnicastEPAddr(endpoint) ||
+        !sameEPAddr(ev.to, endpoint)
       ) {
         fail("invalid endpoint hello");
         return;
@@ -353,6 +409,7 @@ function waitForEndpointHello(ws: WebSocket): Promise<EndpointHello> {
           userId: endpoint.userId,
           userSessionId: endpoint.userSessionId,
         },
+        endpoint: { ...endpoint },
         provider: { ...ev.from },
       });
     };
@@ -441,7 +498,7 @@ export function connectSSProxy(
 ): Promise<SSProxy> {
   return connectWebSocket(url).then(async (ws) => {
     const hello = await waitForEndpointHello(ws);
-    return new SSProxy(ws, hello.identity, hello.provider);
+    return new SSProxy(ws, hello.endpoint, hello.provider);
   });
 }
 

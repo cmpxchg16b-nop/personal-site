@@ -8,12 +8,12 @@ import (
 )
 
 func TestWebSocketPortNormalizeUsesInjectedIdentity(t *testing.T) {
-	identity := ss.EPAddr{UserId: "real-user", UserSessionId: "real-session"}
+	identity := ss.EPAddr{UserId: "real-user", UserSessionId: "real-session", LinkId: "real-link"}
 	port := NewWebSocketPort(nil, identity, "real-name", "real-identity", 0)
 	if port.identity != identity || port.username != "real-name" || port.queue == nil {
 		t.Fatalf("constructed port = %+v, want injected identity and a queue", port)
 	}
-	forged := ss.EPAddr{UserId: "forged-user", UserSessionId: "forged-session"}
+	forged := ss.EPAddr{UserId: "forged-user", UserSessionId: "forged-session", LinkId: "forged-link"}
 	original := &ss.SignallingEvent{
 		From:  forged,
 		MsgId: "event",
@@ -37,8 +37,8 @@ func TestWebSocketPortNormalizeUsesInjectedIdentity(t *testing.T) {
 
 	request := original.DeepCopy()
 	request.Broadcast.ARP.Operation = ss.ARPOperationRequest
-	if got := port.Normalize(request); got.Broadcast.ARP.EPAddr != nil {
-		t.Fatalf("ARP request retained forged epAddr: %+v", got)
+	if got := port.Normalize(request); got.Broadcast.ARP.EPAddr == nil || *got.Broadcast.ARP.EPAddr != identity {
+		t.Fatalf("ARP request did not stamp the authenticated sender epAddr: %+v", got)
 	}
 }
 
@@ -47,10 +47,10 @@ func TestWebSocketPortNormalizeUsesInjectedIdentity(t *testing.T) {
 // registration id and c2c source, the way it replaces the envelope's From —
 // while an ordinary channel keeps its client-chosen subscriber ids.
 func TestWebSocketPortNormalizeStampsIdentityNamespace(t *testing.T) {
-	identity := ss.EPAddr{UserId: "real-user", UserSessionId: "real-session"}
+	identity := ss.EPAddr{UserId: "real-user", UserSessionId: "real-session", LinkId: "real-link"}
 	port := NewWebSocketPort(nil, identity, "real-name", "real-identity", 0)
 	original := &ss.SignallingEvent{
-		From:  ss.EPAddr{UserId: "forged-user", UserSessionId: "forged-session"},
+		From:  ss.EPAddr{UserId: "forged-user", UserSessionId: "forged-session", LinkId: "forged-link"},
 		MsgId: "event",
 		C2SEv: &ss.ClientToSSEv{Register: &ss.ClientToSSRegEv{
 			ChannelId: ss.WellKnownChIdSIP, SubscriberId: "forged-subscriber", Username: "forged-name",
@@ -64,6 +64,7 @@ func TestWebSocketPortNormalizeStampsIdentityNamespace(t *testing.T) {
 	if normalized.C2SEv.Register.SubscriberId != "real-identity" ||
 		normalized.C2SEv.Register.Username != "real-name" ||
 		normalized.C2CEv.FromSubscriber != "real-identity" ||
+		normalized.C2CEv.FromUserId != "real-user" ||
 		normalized.C2CEv.ToSubscriber != "service" {
 		t.Fatalf("normalized identity-channel event = %+v, want the session identity as source", normalized)
 	}
@@ -87,5 +88,35 @@ func TestWebSocketPortNormalizeStampsIdentityNamespace(t *testing.T) {
 	if normalized.C2SEv.Register.SubscriberId != "forged-subscriber" ||
 		normalized.C2CEv.FromSubscriber != "forged-source" {
 		t.Fatalf("normalized main-channel event = %+v, want client-chosen ids untouched", normalized)
+	}
+}
+
+func TestPortLinkIDUsesInjectedValue(t *testing.T) {
+	wsAddr := ss.EPAddr{UserId: "user", UserSessionId: "session", LinkId: "ws-link"}
+	ws := NewWebSocketPort(nil, wsAddr, "user", "", 0)
+	if got := ws.LinkId(); got != wsAddr.LinkId || ws.Endpoint().LinkId != wsAddr.LinkId {
+		t.Fatalf("WebSocket Port link = %q (endpoint %+v), want %q", got, ws.Endpoint(), wsAddr.LinkId)
+	}
+
+	channelAddr := ss.EPAddr{ServiceId: "service", LinkId: "channel-link"}
+	channel := NewChannelPort(channelAddr, make(chan *ss.SignallingEvent, 1), make(chan *ss.SignallingEvent))
+	if got := channel.LinkId(); got != channelAddr.LinkId || channel.EPAddr().LinkId != channelAddr.LinkId {
+		t.Fatalf("Channel Port link = %q (endpoint %+v), want %q", got, channel.EPAddr(), channelAddr.LinkId)
+	}
+}
+
+func TestPortLinkIDGeneratedNonEmptyAndUnique(t *testing.T) {
+	wsAddr := ss.EPAddr{UserId: "user", UserSessionId: "session"}
+	wsA := NewWebSocketPort(nil, wsAddr, "user", "", 0)
+	wsB := NewWebSocketPort(nil, wsAddr, "user", "", 0)
+	if wsA.LinkId() == "" || wsB.LinkId() == "" || wsA.LinkId() == wsB.LinkId() {
+		t.Fatalf("generated WebSocket links = %q and %q, want non-empty distinct values", wsA.LinkId(), wsB.LinkId())
+	}
+
+	channelAddr := ss.EPAddr{ServiceId: "service"}
+	channelA := NewChannelPort(channelAddr, make(chan *ss.SignallingEvent, 1), make(chan *ss.SignallingEvent))
+	channelB := NewChannelPort(channelAddr, make(chan *ss.SignallingEvent, 1), make(chan *ss.SignallingEvent))
+	if channelA.LinkId() == "" || channelB.LinkId() == "" || channelA.LinkId() == channelB.LinkId() {
+		t.Fatalf("generated Channel links = %q and %q, want non-empty distinct values", channelA.LinkId(), channelB.LinkId())
 	}
 }

@@ -37,7 +37,7 @@ func newFakeSS(t *testing.T, aging time.Duration) *fakeSS {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	f := &fakeSS{
-		provider: ss.NewSimpleOnMemorySSProviderWithAging(ss.EPAddr{ServiceId: "test-provider"}, aging),
+		provider: ss.NewSimpleOnMemorySSProviderWithAging(ss.EPAddr{ServiceId: "test-provider", LinkId: "provider-link"}, aging),
 		in:       make(chan *ss.SignallingEvent, 256),
 		out:      make(chan *ss.SignallingEvent, 256),
 		cancel:   cancel,
@@ -63,7 +63,7 @@ func (f *fakeSS) route(ctx context.Context) {
 			}
 			f.mu.Lock()
 			for c := range f.clients {
-				if ev.Broadcast != nil {
+				if ev.To.IsFlood() {
 					// The switch floods ARP requests to every port; a terminal
 					// answers only for the layer-3 address it holds (the
 					// transport stamps its layer-2 address), and the fake keeps
@@ -98,9 +98,10 @@ func (c *fakeConn) answerARPIfMine(ctx context.Context, ev *ss.SignallingEvent) 
 	}
 	inReplyTo := ev.MsgId
 	reply := c.port.Normalize(&ss.SignallingEvent{
-		To: ev.From, MsgId: ss.MsgId(c.newMsgID()), InReplyTo: &inReplyTo,
+		To: ev.From, TTL: ss.DefaultTTL, MsgId: ss.MsgId(c.newMsgID()), InReplyTo: &inReplyTo,
 		Broadcast: &ss.BroadcastEv{ARP: &ss.ARPEv{
-			Operation: ss.ARPOperationReply, ChannelId: arp.ChannelId, SubscriberId: arp.SubscriberId,
+			Operation: ss.ARPOperationReply, ChannelId: arp.SenderChannelId, SubscriberId: arp.SenderSubscriberId,
+			SenderChannelId: arp.ChannelId, SenderSubscriberId: arp.SubscriberId,
 		}},
 	})
 	go func() {
@@ -132,6 +133,9 @@ func (f *fakeSS) connect(identity ss.EPAddr, username string, identitySubscriber
 }
 
 func (f *fakeSS) connectAs(identity ss.EPAddr, username string, identitySubscriber ss.SubscriberId, terminal bool) *fakeConn {
+	if identity.LinkId == "" {
+		identity.LinkId = ss.NewLinkId()
+	}
 	c := &fakeConn{
 		ss:                 f,
 		identity:           identity,
@@ -150,13 +154,13 @@ func (c *fakeConn) accepts(ev *ss.SignallingEvent) bool {
 	if ev.Broadcast != nil {
 		return true
 	}
-	return ev.To.UserId == c.identity.UserId && ev.To.UserSessionId == c.identity.UserSessionId
+	return ev.To == c.identity
 }
 
 func (c *fakeConn) Run(ctx context.Context, ssEvIn <-chan *ss.SignallingEvent, ssEvOut chan<- *ss.SignallingEvent) error {
 	endpoint := c.identity
 	hello := &ss.SignallingEvent{
-		From: c.ss.provider.EPAddr(), To: endpoint, MsgId: ss.MsgId("hello-" + string(endpoint.UserSessionId)),
+		From: c.ss.provider.EPAddr(), To: endpoint, TTL: ss.DefaultTTL, MsgId: ss.MsgId("hello-" + string(endpoint.UserSessionId)),
 		S2CEv: &ss.SSToClientEv{Endpoint: &endpoint},
 	}
 	select {
@@ -174,6 +178,9 @@ func (c *fakeConn) Run(ctx context.Context, ssEvIn <-chan *ss.SignallingEvent, s
 					return
 				}
 				normalized := c.port.Normalize(ev)
+				if normalized.TTL == 0 {
+					normalized.TTL = ss.DefaultTTL
+				}
 				if (normalized.C2SEv != nil || normalized.C2CEv != nil) && normalized.To == (ss.EPAddr{}) {
 					normalized.To = c.ss.provider.EPAddr()
 				}
@@ -205,8 +212,15 @@ func (c *fakeConn) newMsgID() string {
 
 func (c *fakeConn) send(t *testing.T, ev *ss.SignallingEvent) {
 	t.Helper()
+	normalized := c.port.Normalize(ev)
+	if normalized.TTL == 0 {
+		normalized.TTL = ss.DefaultTTL
+	}
+	if (normalized.C2SEv != nil || normalized.C2CEv != nil) && normalized.To.IsZero() {
+		normalized.To = c.ss.provider.EPAddr()
+	}
 	select {
-	case c.ss.in <- c.port.Normalize(ev):
+	case c.ss.in <- normalized:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out sending to the fake signalling plane")
 	}
@@ -419,7 +433,7 @@ func testConfig(transport rtc.SignallingTransport) Config {
 }
 
 func serviceIdentity() ss.EPAddr {
-	return ss.EPAddr{UserId: "svc-user", UserSessionId: "svc-session"}
+	return ss.EPAddr{UserId: "svc-user", UserSessionId: "svc-session", LinkId: "svc-link"}
 }
 
 func newProbe(f *fakeSS) *fakeConn {
@@ -462,7 +476,8 @@ func TestClientRegistersAndDelivers(t *testing.T) {
 	if !ack.HelloAck || ack.DeliveryID != "d1" {
 		t.Fatalf("hello ack = %+v, want an ack for d1", ack)
 	}
-	if raw.From != serviceIdentity() || raw.C2CEv.FromSubscriber != ServiceSubscriberID ||
+	if raw.From != f.provider.EPAddr() || raw.TTL != ss.DefaultTTL-1 ||
+		raw.C2CEv.FromUserId != serviceIdentity().UserId || raw.C2CEv.FromSubscriber != ServiceSubscriberID ||
 		raw.C2CEv.ToSubscriber != "alice@example.com" {
 		t.Fatalf("relayed hello ack addressing = %+v / %+v", raw.From, raw.C2CEv)
 	}
@@ -470,7 +485,7 @@ func TestClientRegistersAndDelivers(t *testing.T) {
 	// A browser event reaches the handler under the stamped identity.
 	alice.send(t, tunnelEvent("", Envelope{DeliveryID: "d1", SIPCall: &SIPCallEvent{CallId: "c1", Action: "dial"}}))
 	ev := handler.waitEvent(t, "alice's dial", func(ev recordedEvent) bool { return ev.call != nil && ev.call.CallId == "c1" })
-	// The owner is the sender's layer-2 user id, never its layer-3 address.
+	// The owner is the stamped original subject, never the current L2 hop or L3 address.
 	if ev.userID != "u-alice" || ev.deliveryID != "d1" || ev.call.Action != "dial" {
 		t.Fatalf("handler event = %+v, want alice's user id and delivery d1", ev)
 	}
@@ -651,7 +666,8 @@ func TestClientAnswersSignallingPingWithoutAnyDelivery(t *testing.T) {
 	if reply.C2CEv == nil || reply.C2CEv.Pong == nil {
 		t.Fatalf("probe reply = %+v, want a c2c pong", reply)
 	}
-	if reply.From != serviceIdentity() || reply.C2CEv.FromSubscriber != ServiceSubscriberID ||
+	if reply.From != f.provider.EPAddr() || reply.TTL != ss.DefaultTTL-1 ||
+		reply.C2CEv.FromUserId != serviceIdentity().UserId || reply.C2CEv.FromSubscriber != ServiceSubscriberID ||
 		reply.C2CEv.ToSubscriber != "alice@example.com" {
 		t.Fatalf("pong addressing = %+v / %+v, want the service's identity to alice's", reply.From, reply.C2CEv)
 	}
@@ -723,7 +739,7 @@ func (s *scriptedTransport) Run(ctx context.Context, ssEvIn <-chan *ss.Signallin
 	endpoint := serviceIdentity()
 	select {
 	case ssEvOut <- &ss.SignallingEvent{
-		From: ss.EPAddr{ServiceId: "test-provider"}, To: endpoint, MsgId: "hello",
+		From: ss.EPAddr{ServiceId: "test-provider", LinkId: "provider-link"}, To: endpoint, TTL: ss.DefaultTTL, MsgId: "hello",
 		S2CEv: &ss.SSToClientEv{Endpoint: &endpoint},
 	}:
 	case <-ctx.Done():
@@ -740,7 +756,7 @@ func (s *scriptedTransport) Run(ctx context.Context, ssEvIn <-chan *ss.Signallin
 			inReplyTo := ev.MsgId
 			select {
 			case ssEvOut <- &ss.SignallingEvent{
-				From: ss.EPAddr{ServiceId: "test-provider"}, To: endpoint, MsgId: "reply", InReplyTo: &inReplyTo,
+				From: ss.EPAddr{ServiceId: "test-provider", LinkId: "provider-link"}, To: endpoint, TTL: ss.DefaultTTL, MsgId: "reply", InReplyTo: &inReplyTo,
 				S2CEv: s.reply(ev),
 			}:
 			case <-ctx.Done():

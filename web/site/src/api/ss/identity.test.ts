@@ -39,6 +39,9 @@ describe("endpoint identity", () => {
     ).toBe(false);
     expect(isEndpointIdentity(null)).toBe(false);
     expect(sameEndpointIdentity(identity, { ...identity })).toBe(true);
+    const firstLink = { ...identity, linkId: "first-link" };
+    const replacementLink = { ...identity, linkId: "replacement-link" };
+    expect(sameEndpointIdentity(firstLink, replacementLink)).toBe(true);
     expect(
       sameEndpointIdentity(identity, {
         userId: "user",

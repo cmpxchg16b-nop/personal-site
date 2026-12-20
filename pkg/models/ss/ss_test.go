@@ -15,12 +15,17 @@ import (
 
 // harness wires a provider to buffered in/out channels for a test.
 type harness struct {
-	p   *SimpleOnMemorySSProvider
-	in  chan *SignallingEvent
-	out chan *SignallingEvent
+	p     *SimpleOnMemorySSProvider
+	in    chan *SignallingEvent // client-side input: applies the origin TTL default
+	rawIn chan *SignallingEvent // exact wire input: TTL zero remains expired
+	out   chan *SignallingEvent
 }
 
-var testProviderAddr = EPAddr{ServiceId: "test-provider"}
+var testProviderAddr = EPAddr{ServiceId: "test-provider", LinkId: "test-provider-link"}
+
+func testUserAddr(user, session, link string) EPAddr {
+	return EPAddr{UserId: UserId(user), UserSessionId: UserSessionId(session), LinkId: LinkId(link)}
+}
 
 func startProvider(t *testing.T) *harness {
 	t.Helper()
@@ -30,12 +35,33 @@ func startProvider(t *testing.T) *harness {
 func startProviderWithAging(t *testing.T, aging time.Duration) *harness {
 	t.Helper()
 	h := &harness{
-		p:   NewSimpleOnMemorySSProviderWithAging(testProviderAddr, aging),
-		in:  make(chan *SignallingEvent, 8),
-		out: make(chan *SignallingEvent, 8),
+		p:     NewSimpleOnMemorySSProviderWithAging(testProviderAddr, aging),
+		in:    make(chan *SignallingEvent, 8),
+		rawIn: make(chan *SignallingEvent, 8),
+		out:   make(chan *SignallingEvent, 8),
 	}
-	go h.p.Run(context.Background(), h.in, h.out)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		for {
+			select {
+			case ev := <-h.in:
+				if ev != nil && ev.TTL == 0 {
+					ev = ev.DeepCopy()
+					ev.TTL = DefaultTTL
+				}
+				select {
+				case h.rawIn <- ev:
+				case <-ctx.Done():
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	go h.p.Run(ctx, h.rawIn, h.out)
 	t.Cleanup(h.p.Shutdown)
+	t.Cleanup(cancel)
 	return h
 }
 
@@ -73,8 +99,9 @@ func (h *harness) recvRelayed(t *testing.T, target EPAddr) *SignallingEvent {
 		return ev
 	}
 	arp := ev.Broadcast.ARP
-	if arp == nil || arp.Operation != ARPOperationRequest || arp.EPAddr != nil || ev.From != testProviderAddr {
-		t.Fatalf("ARP request = %+v, want a request from the provider", ev)
+	if arp == nil || arp.Operation != ARPOperationRequest || arp.EPAddr == nil ||
+		*arp.EPAddr != testProviderAddr || ev.From != testProviderAddr || ev.To != FloodEPAddr() {
+		t.Fatalf("ARP request = %+v, want a flooded request from the provider", ev)
 	}
 	inReplyTo := ev.MsgId
 	h.in <- &SignallingEvent{
@@ -83,10 +110,12 @@ func (h *harness) recvRelayed(t *testing.T, target EPAddr) *SignallingEvent {
 		MsgId:     MsgId("arp-reply-" + string(arp.SubscriberId)),
 		InReplyTo: &inReplyTo,
 		Broadcast: &BroadcastEv{ARP: &ARPEv{
-			Operation:    ARPOperationReply,
-			ChannelId:    arp.ChannelId,
-			SubscriberId: arp.SubscriberId,
-			EPAddr:       &target,
+			Operation:          ARPOperationReply,
+			ChannelId:          arp.SenderChannelId,
+			SubscriberId:       arp.SenderSubscriberId,
+			SenderChannelId:    arp.ChannelId,
+			SenderSubscriberId: arp.SubscriberId,
+			EPAddr:             &target,
 		}},
 	}
 	return h.recvOut(t)
@@ -96,10 +125,9 @@ func (h *harness) recvRelayed(t *testing.T, target EPAddr) *SignallingEvent {
 // derived from sub, consuming the ack.
 func (h *harness) mustRegister(t *testing.T, sub SubscriberId, username string) {
 	t.Helper()
-	h.mustRegisterFrom(t, EPAddr{
-		UserId:        UserId("u-" + string(sub)),
-		UserSessionId: UserSessionId("s-" + string(sub)),
-	}, sub, username)
+	h.mustRegisterFrom(t, testUserAddr(
+		"u-"+string(sub), "s-"+string(sub), "link-"+string(sub),
+	), sub, username)
 }
 
 // mustRegisterFrom registers sub with username from the given address,
@@ -114,7 +142,7 @@ func (h *harness) mustRegisterFrom(t *testing.T, from EPAddr, sub SubscriberId, 
 
 func registerEvent(sub SubscriberId, ch ChannelId, username string) *SignallingEvent {
 	return registerEventFrom(
-		EPAddr{UserId: UserId("u-" + string(sub)), UserSessionId: UserSessionId("s-" + string(sub))},
+		testUserAddr("u-"+string(sub), "s-"+string(sub), "link-"+string(sub)),
 		sub, ch, username)
 }
 
@@ -169,7 +197,7 @@ func TestRegisterAck(t *testing.T) {
 // username), while another tuple is rejected.
 func TestReregisterSameTuple(t *testing.T) {
 	h := startProvider(t)
-	aliceAddr := EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}
+	aliceAddr := testUserAddr("u-alice", "s-alice", "link-alice")
 
 	h.mustRegisterFrom(t, aliceAddr, "alice", "alice")
 
@@ -179,7 +207,7 @@ func TestReregisterSameTuple(t *testing.T) {
 	// Same tuple, new username: the profile is updated.
 	h.mustRegisterFrom(t, aliceAddr, "alice", "alice2")
 	h.in <- &SignallingEvent{
-		From:  EPAddr{UserId: "u-q", UserSessionId: "s-q"},
+		From:  testUserAddr("u-q", "s-q", "link-q"),
 		MsgId: "m-q-rename",
 		C2SEv: &ClientToSSEv{UserProfileQuery: &ClientToSSUserProfileQuery{
 			SubscriberId: "alice",
@@ -192,10 +220,10 @@ func TestReregisterSameTuple(t *testing.T) {
 	}
 
 	// The old username is free for someone else.
-	h.mustRegisterFrom(t, EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}, "bob", "alice")
+	h.mustRegisterFrom(t, testUserAddr("u-bob", "s-bob", "link-bob"), "bob", "alice")
 
 	// But the subscriber id stays bound to alice's tuple.
-	h.in <- registerEventFrom(EPAddr{UserId: "u-eve", UserSessionId: "s-eve"},
+	h.in <- registerEventFrom(testUserAddr("u-eve", "s-eve", "link-eve"),
 		"alice", WellKnownChIdMain, "eve")
 	reply = h.recvOut(t)
 	if reply.S2CEv == nil || reply.S2CEv.Err == nil ||
@@ -214,7 +242,7 @@ func TestRegisterAutoAssignedSubscriberId(t *testing.T) {
 	registerAuto := func(user, username string) *RegisterResult {
 		t.Helper()
 		h.in <- registerEventFrom(
-			EPAddr{UserId: UserId("u-" + user), UserSessionId: UserSessionId("s-" + user)},
+			testUserAddr("u-"+user, "s-"+user, "link-"+user),
 			"", WellKnownChIdMain, username)
 		ack := h.recvOut(t)
 		if ack.S2CEv == nil || ack.S2CEv.Err != nil || ack.S2CEv.RegisterResult == nil {
@@ -239,7 +267,7 @@ func TestRegisterAutoAssignedSubscriberId(t *testing.T) {
 
 	// The assigned id is a working registration.
 	h.in <- &SignallingEvent{
-		From:  EPAddr{UserId: "u-q", UserSessionId: "s-q"},
+		From:  testUserAddr("u-q", "s-q", "link-q"),
 		MsgId: "m-q-auto",
 		C2SEv: &ClientToSSEv{UserProfileQuery: &ClientToSSUserProfileQuery{
 			SubscriberId: "1000",
@@ -261,7 +289,7 @@ func TestRegisterAutoAssignedExhaustion(t *testing.T) {
 		id := SubscriberId(strconv.Itoa(n))
 		h.mustRegister(t, id, string(id))
 	}
-	h.in <- registerEventFrom(EPAddr{UserId: "u-late", UserSessionId: "s-late"},
+	h.in <- registerEventFrom(testUserAddr("u-late", "s-late", "link-late"),
 		"", WellKnownChIdMain, "late")
 	reply := h.recvOut(t)
 	if reply.S2CEv == nil || reply.S2CEv.Err == nil ||
@@ -282,7 +310,7 @@ func TestRegisterErrors(t *testing.T) {
 		// A subscriber id is bound to one (user id, user session id,
 		// channel id) tuple: another identity cannot take it.
 		{"duplicate subscriber id", registerEventFrom(
-			EPAddr{UserId: "u-eve", UserSessionId: "s-eve"},
+			testUserAddr("u-eve", "s-eve", "link-eve"),
 			"alice", WellKnownChIdMain, "eve"), ErrorCodeSubscriberIdIsRegistered},
 		{"username taken", registerEvent("bob", WellKnownChIdMain, "alice"), ErrorCodeUsernameTaken},
 		{"unknown channel", registerEvent("bob", "no-such-channel", "bob"), ErrorCodeChannelNotFound},
@@ -312,7 +340,7 @@ func TestRegisterErrors(t *testing.T) {
 // another tuple taking the username is still rejected.
 func TestRegisterSameTupleFreshId(t *testing.T) {
 	h := startProvider(t)
-	addr := EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}
+	addr := testUserAddr("u-alice", "s-alice", "link-alice")
 
 	registerAuto := func(from EPAddr, msgId string) *RegisterResult {
 		t.Helper()
@@ -342,7 +370,7 @@ func TestRegisterSameTupleFreshId(t *testing.T) {
 
 	// The old incarnation's id is gone immediately.
 	h.in <- &SignallingEvent{
-		From:  EPAddr{UserId: "u-q", UserSessionId: "s-q"},
+		From:  testUserAddr("u-q", "s-q", "link-q"),
 		MsgId: "m-q-old",
 		C2SEv: &ClientToSSEv{UserProfileQuery: &ClientToSSUserProfileQuery{
 			SubscriberId: first.SubscriberId,
@@ -360,7 +388,7 @@ func TestRegisterSameTupleFreshId(t *testing.T) {
 	// the old registration and taken over), and another tuple still
 	// cannot take it.
 	h.in <- &SignallingEvent{
-		From:  EPAddr{UserId: "u-q", UserSessionId: "s-q"},
+		From:  testUserAddr("u-q", "s-q", "link-q"),
 		MsgId: "m-q-new",
 		C2SEv: &ClientToSSEv{UserProfileQuery: &ClientToSSUserProfileQuery{
 			SubscriberId: second.SubscriberId,
@@ -371,7 +399,7 @@ func TestRegisterSameTupleFreshId(t *testing.T) {
 	if profile.S2CEv == nil || profile.S2CEv.Profile == nil || profile.S2CEv.Profile.Username != "alice" {
 		t.Fatalf("new incarnation profile = %+v, want username alice", profile)
 	}
-	h.in <- registerEventFrom(EPAddr{UserId: "u-eve", UserSessionId: "s-eve"},
+	h.in <- registerEventFrom(testUserAddr("u-eve", "s-eve", "link-eve"),
 		"eve", WellKnownChIdMain, "alice")
 	reply = h.recvOut(t)
 	if reply.S2CEv == nil || reply.S2CEv.Err == nil ||
@@ -392,7 +420,7 @@ func TestQueryProfile(t *testing.T) {
 
 	query := func(sub SubscriberId, ch ChannelId) *SignallingEvent {
 		return &SignallingEvent{
-			From:  EPAddr{UserId: "u-bob"},
+			From:  testUserAddr("u-bob", "s-bob", "link-bob-query"),
 			MsgId: MsgId("m-query"),
 			C2SEv: &ClientToSSEv{UserProfileQuery: &ClientToSSUserProfileQuery{
 				SubscriberId: sub,
@@ -437,7 +465,7 @@ func TestQueryChannelProfile(t *testing.T) {
 
 	query := func(ch ChannelId) *SignallingEvent {
 		return &SignallingEvent{
-			From:  EPAddr{UserId: "u-bob"},
+			From:  testUserAddr("u-bob", "s-bob", "link-bob-query"),
 			MsgId: MsgId("m-ch-query"),
 			C2SEv: &ClientToSSEv{ChannelProfileQuery: &ClientToSSChannelProfileQuery{ChannelId: ch}},
 		}
@@ -495,13 +523,15 @@ func TestRelayPassesC2CThrough(t *testing.T) {
 		}()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tc.ev.From = EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}
+			tc.ev.From = testUserAddr("u-alice", "s-alice", "link-alice")
 			before := tc.ev.DeepCopy()
 			h.in <- tc.ev
-			got := h.recvRelayed(t, EPAddr{UserId: "u-bob", UserSessionId: "s-bob"})
-			wantTo := EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
+			got := h.recvRelayed(t, testUserAddr("u-bob", "s-bob", "link-bob"))
+			wantTo := testUserAddr("u-bob", "s-bob", "link-bob")
 			want := tc.ev.DeepCopy()
+			want.From = testProviderAddr
 			want.To = wantTo
+			want.TTL = DefaultTTL - 1
 			if got == tc.ev || !reflect.DeepEqual(got, want) {
 				t.Fatalf("relayed event = %+v, want an independent copy %+v", got, want)
 			}
@@ -516,8 +546,8 @@ func TestRelayWaitsForARPAndReusesResolution(t *testing.T) {
 	h := startProvider(t)
 	h.mustRegister(t, "alice", "alice")
 	h.mustRegister(t, "bob", "bob")
-	alice := EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}
-	bob := EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
+	alice := testUserAddr("u-alice", "s-alice", "link-alice")
+	bob := testUserAddr("u-bob", "s-bob", "link-bob")
 	event := func(id MsgId) *SignallingEvent {
 		return &SignallingEvent{From: alice, MsgId: id, C2CEv: &ClientToClientEv{
 			ChannelId: WellKnownChIdMain, FromSubscriber: "alice", ToSubscriber: "bob",
@@ -532,7 +562,7 @@ func TestRelayWaitsForARPAndReusesResolution(t *testing.T) {
 	}
 	arp := request.Broadcast.ARP
 	if arp.Operation != ARPOperationRequest || arp.ChannelId != WellKnownChIdMain ||
-		arp.SubscriberId != "bob" || arp.EPAddr != nil {
+		arp.SubscriberId != "bob" || arp.EPAddr == nil || *arp.EPAddr != testProviderAddr {
 		t.Fatalf("ARP request payload = %+v", arp)
 	}
 
@@ -543,7 +573,8 @@ func TestRelayWaitsForARPAndReusesResolution(t *testing.T) {
 	h.in <- &SignallingEvent{
 		From: bob, To: request.From, MsgId: "bob-arp-reply", InReplyTo: &inReplyTo,
 		Broadcast: &BroadcastEv{ARP: &ARPEv{
-			Operation: ARPOperationReply, ChannelId: arp.ChannelId, SubscriberId: arp.SubscriberId, EPAddr: &bob,
+			Operation: ARPOperationReply, ChannelId: arp.SenderChannelId, SubscriberId: arp.SenderSubscriberId,
+			SenderChannelId: arp.ChannelId, SenderSubscriberId: arp.SubscriberId, EPAddr: &bob,
 		}},
 	}
 	if got := h.recvOut(t); got == first || got.MsgId != first.MsgId || got.To != bob ||
@@ -563,17 +594,116 @@ func TestRelayWaitsForARPAndReusesResolution(t *testing.T) {
 	}
 }
 
+func TestMainChannelRoamingRequiresNewLinkResolution(t *testing.T) {
+	h := startProvider(t)
+	alice := testUserAddr("u-alice", "s-alice", "link-alice")
+	bobOld := testUserAddr("u-bob", "s-bob", "link-bob-old")
+	bobNew := testUserAddr("u-bob", "s-bob", "link-bob-new")
+	h.mustRegisterFrom(t, alice, "alice", "alice")
+	h.mustRegisterFrom(t, bobOld, "bob", "bob")
+
+	relayFromAlice := func(msgID MsgId) *SignallingEvent {
+		return &SignallingEvent{From: alice, MsgId: msgID, C2CEv: &ClientToClientEv{
+			ChannelId: WellKnownChIdMain, FromSubscriber: "alice", ToSubscriber: "bob", Opaque: string(msgID),
+		}}
+	}
+	h.in <- relayFromAlice("m-before-roam")
+	if got := h.recvRelayed(t, bobOld); got.To != bobOld {
+		t.Fatalf("initial relay destination = %+v, want bob's old link %+v", got.To, bobOld)
+	}
+
+	// The same authenticated session and subscriber may roam, but the new
+	// attachment starts with no ARP resolution inherited from the old link.
+	h.mustRegisterFrom(t, bobNew, "bob", "bob")
+	afterRoam := relayFromAlice("m-after-roam")
+	h.in <- afterRoam
+	request := h.expectARPRequestOnChannel(t, WellKnownChIdMain, "bob")
+
+	// A correlated reply from the previous complete address is stale, not a
+	// resolution for the replacement registration.
+	h.answerARP(t, request, bobOld)
+	h.expectNoOut(t)
+	h.answerARP(t, request, bobNew)
+	if got := h.recvOut(t); got.To != bobNew || got.MsgId != afterRoam.MsgId {
+		t.Fatalf("relay after new-link ARP = %+v, want original event on %+v", got, bobNew)
+	}
+
+	expectStaleSourceRejected := func(ev *SignallingEvent) {
+		t.Helper()
+		h.in <- ev
+		reply := h.recvOut(t)
+		if reply.S2CEv == nil || reply.S2CEv.Err == nil ||
+			reply.S2CEv.Err.ErrorCode != ErrorCodeSubscriberNotFound || reply.To != bobOld {
+			t.Fatalf("stale-link reply = %+v, want SubscriberNotFound returned to %+v", reply, bobOld)
+		}
+	}
+	expectStaleSourceRejected(keepAliveEventFrom(
+		bobOld, "bob", WellKnownChIdMain, "m-stale-keepalive",
+	))
+	expectStaleSourceRejected(&SignallingEvent{
+		From: bobOld, MsgId: "m-stale-c2c", C2CEv: &ClientToClientEv{
+			ChannelId: WellKnownChIdMain, FromSubscriber: "bob", ToSubscriber: "alice", Opaque: "forged",
+		},
+	})
+
+	// The current link can renew normally and subsequent relays reuse only its
+	// newly learned ARP entry.
+	h.in <- keepAliveEventFrom(bobNew, "bob", WellKnownChIdMain, "m-new-keepalive")
+	h.expectNoOut(t)
+	h.in <- relayFromAlice("m-new-link-cached")
+	if got := h.recvOut(t); got.To != bobNew || got.Broadcast != nil {
+		t.Fatalf("cached relay after roaming = %+v, want direct delivery to %+v", got, bobNew)
+	}
+}
+
+func TestMainChannelRoamingStaleActivityDoesNotRenewRegistration(t *testing.T) {
+	const aging = 200 * time.Millisecond
+	h := startProviderWithAging(t, aging)
+	bobOld := testUserAddr("u-bob", "s-bob", "link-bob-old")
+	bobNew := testUserAddr("u-bob", "s-bob", "link-bob-new")
+	h.mustRegisterFrom(t, bobOld, "bob", "bob")
+	h.mustRegisterFrom(t, bobNew, "bob", "bob")
+
+	// Pings still receive their ordinary pongs, but activity on the old full
+	// link must not keep the replacement registration alive. The query happens
+	// more than one aging interval after roaming and less than one after the
+	// last stale ping, distinguishing exact-link activity from tuple matching.
+	for i := 1; i <= 3; i++ {
+		time.Sleep(aging / 4)
+		h.in <- &SignallingEvent{
+			From: bobOld, To: testProviderAddr, MsgId: MsgId(fmt.Sprintf("m-stale-ping-%d", i)),
+			C2SEv: &ClientToSSEv{Ping: &PingPongMsg{PingId: "stale", SequenceNumber: uint64(i)}},
+		}
+		pong := h.recvOut(t)
+		if pong.S2CEv == nil || pong.S2CEv.Pong == nil || pong.To != bobOld {
+			t.Fatalf("stale activity pong = %+v, want ordinary pong to old link", pong)
+		}
+	}
+	time.Sleep(3 * aging / 4)
+	h.in <- &SignallingEvent{
+		From: testUserAddr("u-q", "s-q", "link-q-activity"), MsgId: "m-q-after-stale-activity",
+		C2SEv: &ClientToSSEv{UserProfileQuery: &ClientToSSUserProfileQuery{
+			ChannelId: WellKnownChIdMain, SubscriberId: "bob",
+		}},
+	}
+	reply := h.recvOut(t)
+	if reply.S2CEv == nil || reply.S2CEv.Err == nil ||
+		reply.S2CEv.Err.ErrorCode != ErrorCodeSubscriberNotFound {
+		t.Fatalf("profile after stale-link activity = %+v, want expired replacement registration", reply)
+	}
+}
+
 func TestARPWireJSONShape(t *testing.T) {
 	data, err := json.Marshal(&SignallingEvent{
-		From: testProviderAddr, MsgId: "arp-request",
+		From: testProviderAddr, To: FloodEPAddr(), TTL: DefaultTTL, MsgId: "arp-request",
 		Broadcast: &BroadcastEv{ARP: &ARPEv{
-			Operation: ARPOperationRequest, ChannelId: WellKnownChIdMain, SubscriberId: "bob",
+			Operation: ARPOperationRequest, ChannelId: WellKnownChIdMain, SubscriberId: "bob", EPAddr: &testProviderAddr,
 		}},
 	})
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
 	}
-	want := `{"from":{"serviceId":"test-provider"},"to":{},"msgId":"arp-request","broadcast":{"arp":{"operation":"request","channelId":"f887f5b0-7b78-4ceb-a051-f42879f9d98e","subscriberId":"bob"}}}`
+	want := `{"from":{"serviceId":"test-provider","linkId":"test-provider-link"},"to":{"serviceId":"ff:ff:ff:ff:ff:ff","linkId":"ff:ff:ff:ff:ff:ff"},"ttl":64,"msgId":"arp-request","broadcast":{"arp":{"operation":"request","channelId":"f887f5b0-7b78-4ceb-a051-f42879f9d98e","subscriberId":"bob","epAddr":{"serviceId":"test-provider","linkId":"test-provider-link"}}}}`
 	if string(data) != want {
 		t.Fatalf("ARP wire shape = %s, want %s", data, want)
 	}
@@ -594,7 +724,7 @@ func TestRelayUnknownSubscriber(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.c2c.Ping = &PingPongMsg{PingId: "p1", SequenceNumber: 1}
-			h.in <- &SignallingEvent{From: EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}, MsgId: "m-relay", C2CEv: tc.c2c}
+			h.in <- &SignallingEvent{From: testUserAddr("u-alice", "s-alice", "link-alice"), MsgId: "m-relay", C2CEv: tc.c2c}
 			reply := h.recvOut(t)
 			if reply.S2CEv == nil || reply.S2CEv.Err == nil {
 				t.Fatalf("reply = %+v, want an s2CEv error", reply)
@@ -608,8 +738,8 @@ func TestRelayUnknownSubscriber(t *testing.T) {
 
 func TestRelayRejectsSourceOutsideAuthenticatedRegistration(t *testing.T) {
 	h := startProvider(t)
-	alice := EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}
-	bob := EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
+	alice := testUserAddr("u-alice", "s-alice", "link-alice")
+	bob := testUserAddr("u-bob", "s-bob", "link-bob")
 	h.mustRegisterFrom(t, alice, "alice", "alice")
 	h.mustRegisterFrom(t, bob, "bob", "bob")
 
@@ -623,8 +753,8 @@ func TestRelayRejectsSourceOutsideAuthenticatedRegistration(t *testing.T) {
 		from EPAddr
 	}{
 		{name: "another user", from: bob},
-		{name: "another session of the owner", from: EPAddr{UserId: "u-alice", UserSessionId: "s-other"}},
-		{name: "missing authenticated session", from: EPAddr{UserId: "u-alice"}},
+		{name: "another session of the owner", from: testUserAddr("u-alice", "s-other", "link-alice-other")},
+		{name: "missing authenticated session", from: EPAddr{UserId: "u-alice", LinkId: "link-alice"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h.in <- relay(tc.from, MsgId("m-forged-"+tc.name))
@@ -642,16 +772,18 @@ func TestRelayRejectsSourceOutsideAuthenticatedRegistration(t *testing.T) {
 	// resolves the destination exclusively through ARP.
 	h.in <- relay(alice, "m-alice-valid")
 	got := h.recvRelayed(t, bob)
-	if got.From != alice || got.To != bob || got.C2CEv == nil || got.C2CEv.Opaque != "payload" {
+	if got.From != testProviderAddr || got.TTL != DefaultTTL-1 || got.To != bob || got.C2CEv == nil || got.C2CEv.Opaque != "payload" {
 		t.Fatalf("valid relay = %+v, want alice's opaque event delivered to bob", got)
 	}
 }
 
 func TestWireJSONShape(t *testing.T) {
 	data, err := json.Marshal(&SignallingEvent{
-		From:  EPAddr{UserId: "u-alice", UserSessionId: "s-1"},
+		From:  testUserAddr("u-alice", "s-1", "link-alice-1"),
+		TTL:   DefaultTTL,
 		MsgId: "m1",
 		C2CEv: &ClientToClientEv{
+			FromUserId:     "u-alice",
 			FromSubscriber: "alice",
 			ToSubscriber:   "bob",
 			ChannelId:      WellKnownChIdMain,
@@ -661,7 +793,7 @@ func TestWireJSONShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
 	}
-	want := `{"from":{"userId":"u-alice","userSessionId":"s-1"},"to":{},"msgId":"m1","c2CEv":{"fromSubscriber":"alice","toSubscriber":"bob","channelId":"f887f5b0-7b78-4ceb-a051-f42879f9d98e","sessionDesc":{"type":"offer","sdp":"v=0\r\n"}}}`
+	want := `{"from":{"userId":"u-alice","userSessionId":"s-1","linkId":"link-alice-1"},"to":{},"ttl":64,"msgId":"m1","c2CEv":{"fromUserId":"u-alice","fromSubscriber":"alice","toSubscriber":"bob","channelId":"f887f5b0-7b78-4ceb-a051-f42879f9d98e","sessionDesc":{"type":"offer","sdp":"v=0\r\n"}}}`
 	if string(data) != want {
 		t.Fatalf("wire shape = %s, want %s", data, want)
 	}
@@ -674,7 +806,7 @@ func TestListChannels(t *testing.T) {
 	// main channel exists, so the answer is exactly one final page
 	// holding it.
 	h.in <- &SignallingEvent{
-		From:  EPAddr{UserId: "u-q", UserSessionId: "s-q"},
+		From:  testUserAddr("u-q", "s-q", "link-q"),
 		MsgId: MsgId("m-list-channels"),
 		C2SEv: &ClientToSSEv{ListChannels: &ClientToSSListChannels{}},
 	}
@@ -705,7 +837,7 @@ func TestPingPongWithServer(t *testing.T) {
 	h := startProvider(t)
 
 	// Deliberately no registration: pinging the SS itself must work first.
-	from := EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}
+	from := testUserAddr("u-alice", "s-alice", "link-alice")
 	seq := uint64(1)
 	for round := 1; round <= 3; round++ {
 		ev := &SignallingEvent{
@@ -747,7 +879,7 @@ func TestListChannelMembers(t *testing.T) {
 
 	list := func(msgId string, ch ChannelId) *SignallingEvent {
 		return &SignallingEvent{
-			From:  EPAddr{UserId: "u-q", UserSessionId: "s-q"},
+			From:  testUserAddr("u-q", "s-q", "link-q"),
 			MsgId: MsgId(msgId),
 			C2SEv: &ClientToSSEv{ListChannelMembers: &ClientToSSListChannelMembers{ChannelId: ch}},
 		}
@@ -858,7 +990,7 @@ func TestSubscriberVisibility(t *testing.T) {
 	listMembers := func(msgId MsgId) []SubscriberId {
 		t.Helper()
 		h.in <- &SignallingEvent{
-			From:  EPAddr{UserId: "u-query", UserSessionId: "s-query"},
+			From:  testUserAddr("u-query", "s-query", "link-query"),
 			MsgId: msgId,
 			C2SEv: &ClientToSSEv{ListChannelMembers: &ClientToSSListChannelMembers{ChannelId: WellKnownChIdMain}},
 		}
@@ -879,7 +1011,7 @@ func TestSubscriberVisibility(t *testing.T) {
 
 	// An invisible subscriber still has a directly queryable profile.
 	h.in <- &SignallingEvent{
-		From:  EPAddr{UserId: "u-query", UserSessionId: "s-query"},
+		From:  testUserAddr("u-query", "s-query", "link-query"),
 		MsgId: "m-profile-invisible",
 		C2SEv: &ClientToSSEv{UserProfileQuery: &ClientToSSUserProfileQuery{SubscriberId: "bob", ChannelId: WellKnownChIdMain}},
 	}
@@ -890,14 +1022,14 @@ func TestSubscriberVisibility(t *testing.T) {
 
 	// Visibility does not remove the registration from direct c2c routing.
 	h.in <- &SignallingEvent{
-		From:  EPAddr{UserId: "u-alice", UserSessionId: "s-alice"},
+		From:  testUserAddr("u-alice", "s-alice", "link-alice"),
 		MsgId: "m-relay-invisible",
 		C2CEv: &ClientToClientEv{
 			ChannelId: WellKnownChIdMain, FromSubscriber: "alice", ToSubscriber: "bob",
 			Ping: &PingPongMsg{PingId: "p-invisible", SequenceNumber: 1},
 		},
 	}
-	relayed := h.recvRelayed(t, EPAddr{UserId: "u-bob", UserSessionId: "s-bob"})
+	relayed := h.recvRelayed(t, testUserAddr("u-bob", "s-bob", "link-bob"))
 	if relayed.C2CEv == nil || relayed.C2CEv.Ping == nil || relayed.To.UserId != "u-bob" || relayed.To.UserSessionId != "s-bob" {
 		t.Fatalf("relay to invisible bob = %+v, want direct delivery", relayed)
 	}
@@ -910,7 +1042,7 @@ func TestSubscriberVisibility(t *testing.T) {
 		t.Fatalf("members after bob becomes visible = %v, want %v", got, want)
 	}
 	register("m-reg-invisible-again", "bob", &invisible)
-	h.in <- keepAliveEventFrom(EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}, "bob", WellKnownChIdMain, "m-keepalive-invisible")
+	h.in <- keepAliveEventFrom(testUserAddr("u-bob", "s-bob", "link-bob"), "bob", WellKnownChIdMain, "m-keepalive-invisible")
 	h.expectNoOut(t)
 	if got, want := listMembers("m-list-invisible"), []SubscriberId{"alice"}; !slices.Equal(got, want) {
 		t.Fatalf("members after bob becomes invisible = %v, want %v", got, want)
@@ -930,7 +1062,7 @@ func TestChannelVisibilityFiltersPublicListings(t *testing.T) {
 	hidden := newChannelState("hidden", false)
 	hidden.subscribers["carol"] = &subscriberState{id: "carol", username: "carol", visible: true, lastActive: now}
 	channels := map[ChannelId]*channelState{WellKnownChIdMain: main, "hidden": hidden}
-	from := EPAddr{UserId: "u-query", UserSessionId: "s-query"}
+	from := testUserAddr("u-query", "s-query", "link-query")
 	out := make(chan *SignallingEvent, 4)
 
 	listEv := &SignallingEvent{From: from, MsgId: "m-list-channels-visibility", C2SEv: &ClientToSSEv{ListChannels: &ClientToSSListChannels{}}}
@@ -993,7 +1125,7 @@ func keepAliveEventFrom(from EPAddr, sub SubscriberId, ch ChannelId, msgId strin
 // caller's identity is not the registration's tuple.
 func TestChannelKeepAlive(t *testing.T) {
 	h := startProvider(t)
-	aliceAddr := EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}
+	aliceAddr := testUserAddr("u-alice", "s-alice", "link-alice")
 	h.mustRegisterFrom(t, aliceAddr, "alice", "alice")
 
 	// A successful renewal is silent: nothing is answered.
@@ -1010,7 +1142,7 @@ func TestChannelKeepAlive(t *testing.T) {
 		// A subscriber id is bound to its registering (user id, user
 		// session id) tuple: nobody else may renew the membership.
 		{"another identity", keepAliveEventFrom(
-			EPAddr{UserId: "u-eve", UserSessionId: "s-eve"},
+			testUserAddr("u-eve", "s-eve", "link-eve"),
 			"alice", WellKnownChIdMain, "m-ka-eve"), ErrorCodeSubscriberNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1036,14 +1168,14 @@ func TestChannelKeepAlive(t *testing.T) {
 func TestChannelKeepAliveRenewsMembership(t *testing.T) {
 	const aging = 200 * time.Millisecond
 	h := startProviderWithAging(t, aging)
-	aliceAddr := EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}
+	aliceAddr := testUserAddr("u-alice", "s-alice", "link-alice")
 	h.mustRegisterFrom(t, aliceAddr, "alice", "alice")
 
 	profileErr := func(msgId string) *SSToClientEv {
 		t.Helper()
 		// From a third party, so the query itself does not refresh alice.
 		h.in <- &SignallingEvent{
-			From:  EPAddr{UserId: "u-q", UserSessionId: "s-q"},
+			From:  testUserAddr("u-q", "s-q", "link-q"),
 			MsgId: MsgId(msgId),
 			C2SEv: &ClientToSSEv{UserProfileQuery: &ClientToSSUserProfileQuery{
 				SubscriberId: "alice",
@@ -1106,7 +1238,7 @@ func TestSubscriberAging(t *testing.T) {
 	queryProfile := func(sub SubscriberId, msgId string) *SignallingEvent {
 		// From a third party, so the query itself does not refresh sub.
 		return &SignallingEvent{
-			From:  EPAddr{UserId: "u-q", UserSessionId: "s-q"},
+			From:  testUserAddr("u-q", "s-q", "link-q"),
 			MsgId: MsgId(msgId),
 			C2SEv: &ClientToSSEv{UserProfileQuery: &ClientToSSUserProfileQuery{
 				SubscriberId: sub,
@@ -1136,7 +1268,7 @@ func TestSubscriberAging(t *testing.T) {
 	for i := 1; i <= 5; i++ {
 		time.Sleep(aging / 4)
 		h.in <- &SignallingEvent{
-			From:  EPAddr{UserId: "u-bob", UserSessionId: "s-bob"},
+			From:  testUserAddr("u-bob", "s-bob", "link-bob"),
 			To:    testProviderAddr,
 			MsgId: MsgId(fmt.Sprintf("m-keepalive-%d", i)),
 			C2SEv: &ClientToSSEv{Ping: &PingPongMsg{PingId: "keepalive", SequenceNumber: uint64(i)}},

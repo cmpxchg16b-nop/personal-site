@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -31,14 +32,14 @@ const (
 	testEmailHeader         = "X-Test-Email"
 )
 
-var testProviderAddr = ss.EPAddr{ServiceId: "test-provider"}
+var testProviderAddr = ss.EPAddr{ServiceId: "test-provider", LinkId: "test-provider-link"}
 
 func startTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
-	return startTestServerWithProvider(t, ss.NewSimpleOnMemorySSProvider(testProviderAddr), false)
+	return startTestServerWithProvider(t, ss.NewSimpleOnMemorySSProvider(testProviderAddr))
 }
 
-func startTestServerWithProvider(t *testing.T, provider ss.SignallingServiceProvider, unknownMessageFlood bool) *httptest.Server {
+func startTestServerWithProvider(t *testing.T, provider ss.SignallingServiceProvider) *httptest.Server {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	sm := pkgsession.NewOnMemorySessionManager()
@@ -47,7 +48,6 @@ func startTestServerWithProvider(t *testing.T, provider ss.SignallingServiceProv
 	sw := NewSwitch(NewChannelPort(provider.EPAddr(), inMsg, outMsg))
 	h := NewWebSocketSSHandler(ctx, sw, sm)
 	go provider.Run(ctx, inMsg, outMsg)
-	h.UnknownMessageFlood = unknownMessageFlood
 	// The real session middleware builds the request-scoped session object
 	// from context values, exactly as in production.
 	sessionized := pkgsession.WithSessionId(h, sm)
@@ -133,17 +133,18 @@ func dialRaw(t *testing.T, srv *httptest.Server, userId, sessionId, username str
 }
 
 // dial opens a websocket and consumes its hello, keeping every business-event
-// test below independent of the connection-local control frame.
-func dial(t *testing.T, srv *httptest.Server, userId, sessionId, username string) *websocket.Conn {
+// test below independent of the connection-local control frame. The returned
+// endpoint is the actual complete address assigned to this raw connection.
+func dial(t *testing.T, srv *httptest.Server, userId, sessionId, username string) (*websocket.Conn, ss.EPAddr) {
 	t.Helper()
 	c := dialRaw(t, srv, userId, sessionId, username)
-	readHello(t, c, userId, sessionId)
-	return c
+	hello := readHello(t, c, userId, sessionId)
+	return c, *hello.S2CEv.Endpoint
 }
 
 // dialWithEmail is dial for a session whose token carries an email claim —
 // the identity its subscriber id in an identity namespace is derived from.
-func dialWithEmail(t *testing.T, srv *httptest.Server, userId, sessionId, username, email string) *websocket.Conn {
+func dialWithEmail(t *testing.T, srv *httptest.Server, userId, sessionId, username, email string) (*websocket.Conn, ss.EPAddr) {
 	t.Helper()
 	header := http.Header{}
 	header.Set(testUserIdHeader, userId)
@@ -156,19 +157,19 @@ func dialWithEmail(t *testing.T, srv *httptest.Server, userId, sessionId, userna
 		t.Fatalf("Dial(%s, %s): %v", userId, sessionId, err)
 	}
 	t.Cleanup(func() { c.Close() })
-	readHello(t, c, userId, sessionId)
-	return c
+	hello := readHello(t, c, userId, sessionId)
+	return c, *hello.S2CEv.Endpoint
 }
 
 func readHello(t *testing.T, c *websocket.Conn, userId, sessionId string) *ss.SignallingEvent {
 	t.Helper()
 	hello := readEvent(t, c)
-	wantEndpoint := ss.EPAddr{UserId: ss.UserId(userId), UserSessionId: ss.UserSessionId(sessionId)}
 	if hello.From != testProviderAddr {
 		t.Fatalf("hello.From = %+v, want the SS service", hello.From)
 	}
-	if hello.To != wantEndpoint {
-		t.Fatalf("hello.To = %+v, want %+v", hello.To, wantEndpoint)
+	if hello.To.UserId != ss.UserId(userId) || hello.To.UserSessionId != ss.UserSessionId(sessionId) ||
+		hello.To.ServiceId != "" || hello.To.LinkId == "" || !hello.To.IsUnicast() {
+		t.Fatalf("hello.To = %+v, want complete user/session endpoint with a non-empty link", hello.To)
 	}
 	if hello.MsgId == "" {
 		t.Fatal("hello has an empty msgId")
@@ -176,13 +177,27 @@ func readHello(t *testing.T, c *websocket.Conn, userId, sessionId string) *ss.Si
 	if hello.InReplyTo != nil || hello.C2SEv != nil || hello.C2CEv != nil {
 		t.Fatalf("hello carries unexpected request/relay fields: %+v", hello)
 	}
-	if hello.S2CEv == nil || hello.S2CEv.Endpoint == nil || *hello.S2CEv.Endpoint != wantEndpoint {
-		t.Fatalf("hello endpoint = %+v, want %+v", hello.S2CEv, wantEndpoint)
+	if hello.S2CEv == nil || hello.S2CEv.Endpoint == nil || *hello.S2CEv.Endpoint != hello.To {
+		t.Fatalf("hello endpoint = %+v, want its complete destination %+v", hello.S2CEv, hello.To)
 	}
 	return hello
 }
 
+// writeEvent models the client transport's origin defaults. writeWireEvent is
+// the exact-wire escape hatch for zero TTL/address tests.
 func writeEvent(t *testing.T, c *websocket.Conn, ev *ss.SignallingEvent) {
+	t.Helper()
+	out := ev.DeepCopy()
+	if out.TTL == 0 {
+		out.TTL = ss.DefaultTTL
+	}
+	if (out.C2SEv != nil || out.C2CEv != nil) && out.To.IsZero() {
+		out.To = testProviderAddr
+	}
+	writeWireEvent(t, c, out)
+}
+
+func writeWireEvent(t *testing.T, c *websocket.Conn, ev *ss.SignallingEvent) {
 	t.Helper()
 	data, err := json.Marshal(ev)
 	if err != nil {
@@ -212,16 +227,20 @@ func readEvent(t *testing.T, c *websocket.Conn) *ss.SignallingEvent {
 // exercises the handler's anti-spoofing overwrite.
 func resolveARP(t *testing.T, all []*websocket.Conn, target *websocket.Conn, targetAddr ss.EPAddr, claimed ...ss.EPAddr) {
 	t.Helper()
+	if !targetAddr.IsUnicast() || targetAddr.LinkId == "" {
+		t.Fatalf("ARP target address = %+v, want the target's real complete endpoint", targetAddr)
+	}
 	var request *ss.SignallingEvent
 	for _, c := range all {
 		ev := readEvent(t, c)
 		if ev.Broadcast == nil || ev.Broadcast.ARP == nil ||
-			ev.Broadcast.ARP.Operation != ss.ARPOperationRequest || ev.From != testProviderAddr {
+			ev.Broadcast.ARP.Operation != ss.ARPOperationRequest || ev.From != testProviderAddr ||
+			ev.To != ss.FloodEPAddr() || ev.TTL != ss.DefaultTTL {
 			t.Fatalf("broadcast = %+v, want the provider's ARP request", ev)
 		}
 		if request == nil {
 			request = ev
-		} else if ev.MsgId != request.MsgId || *ev.Broadcast.ARP != *request.Broadcast.ARP {
+		} else if ev.MsgId != request.MsgId || !reflect.DeepEqual(ev.Broadcast.ARP, request.Broadcast.ARP) {
 			t.Fatalf("flooded ARP requests differ: %+v vs %+v", ev, request)
 		}
 	}
@@ -229,16 +248,22 @@ func resolveARP(t *testing.T, all []*websocket.Conn, target *websocket.Conn, tar
 	if len(claimed) > 0 {
 		replyAddr = claimed[0]
 	}
-	arp := *request.Broadcast.ARP
-	arp.Operation = ss.ARPOperationReply
-	arp.EPAddr = &replyAddr
+	requestARP := request.Broadcast.ARP
+	arp := &ss.ARPEv{
+		Operation:          ss.ARPOperationReply,
+		ChannelId:          requestARP.SenderChannelId,
+		SubscriberId:       requestARP.SenderSubscriberId,
+		SenderChannelId:    requestARP.ChannelId,
+		SenderSubscriberId: requestARP.SubscriberId,
+		EPAddr:             &replyAddr,
+	}
 	inReplyTo := request.MsgId
 	writeEvent(t, target, &ss.SignallingEvent{
 		From:      targetAddr,
 		To:        request.From,
-		MsgId:     ss.MsgId("arp-reply-" + string(arp.SubscriberId)),
+		MsgId:     ss.MsgId("arp-reply-" + string(arp.SenderSubscriberId)),
 		InReplyTo: &inReplyTo,
-		Broadcast: &ss.BroadcastEv{ARP: &arp},
+		Broadcast: &ss.BroadcastEv{ARP: arp},
 	})
 }
 
@@ -302,28 +327,31 @@ func TestCheckOriginAllowing(t *testing.T) {
 	}
 }
 
-func TestHelloIsFirstFrame(t *testing.T) {
+func TestHelloIsFirstFrameWithConnectionUniqueLink(t *testing.T) {
 	srv := startTestServer(t)
 	first := dialRaw(t, srv, "u-alice", "s-alice", "alice")
 	hello := readHello(t, first, "u-alice", "s-alice")
 
-	second := dialRaw(t, srv, "u-bob", "s-bob", "bob")
-	otherHello := readHello(t, second, "u-bob", "s-bob")
+	second := dialRaw(t, srv, "u-alice", "s-alice", "alice")
+	otherHello := readHello(t, second, "u-alice", "s-alice")
 	if otherHello.MsgId == hello.MsgId {
 		t.Fatalf("two hello events share msgId %q", hello.MsgId)
+	}
+	if hello.To.LinkId == otherHello.To.LinkId || hello.To == otherHello.To {
+		t.Fatalf("same-session connections share an endpoint: %+v and %+v", hello.To, otherHello.To)
 	}
 }
 
 func TestHelloMeansEagerCAMLearningCompleted(t *testing.T) {
 	provider := &injectedProvider{emit: make(chan *ss.SignallingEvent)}
-	srv := startTestServerWithProvider(t, provider, false)
+	srv := startTestServerWithProvider(t, provider)
 	// dial returns only after the hello arrives. This socket sends no message
 	// and never registers, so delivery proves registration-time CAM learning.
-	silent := dial(t, srv, "u-silent", "s-silent", "silent")
+	silent, silentAddr := dial(t, srv, "u-silent", "s-silent", "silent")
 
 	provider.emit <- &ss.SignallingEvent{
 		From:  testProviderAddr,
-		To:    ss.EPAddr{UserId: "u-silent", UserSessionId: "s-silent"},
+		To:    silentAddr,
 		MsgId: "provider-to-silent",
 		S2CEv: &ss.SSToClientEv{Pong: &ss.PingPongMsg{PingId: "eager-cam"}},
 	}
@@ -348,14 +376,13 @@ func TestMissingIdentityHeadersRejected(t *testing.T) {
 
 func TestRegisterAckPopulatedFromHeaders(t *testing.T) {
 	srv := startTestServer(t)
-	alice := dial(t, srv, "u-alice", "s-alice", "alice")
+	alice, aliceAddr := dial(t, srv, "u-alice", "s-alice", "alice")
 
 	// The client leaves From empty; the handler populates it.
 	ack := mustRegister(t, alice, "alice", "alice")
 
-	wantTo := ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}
-	if ack.To != wantTo {
-		t.Fatalf("ack.To = %+v, want %+v", ack.To, wantTo)
+	if ack.To != aliceAddr {
+		t.Fatalf("ack.To = %+v, want %+v", ack.To, aliceAddr)
 	}
 	if ack.From != testProviderAddr {
 		t.Fatalf("ack.From = %+v, want %+v", ack.From, testProviderAddr)
@@ -367,9 +394,9 @@ func TestRegisterAckPopulatedFromHeaders(t *testing.T) {
 
 func TestRelayUnicastNoFlood(t *testing.T) {
 	srv := startTestServer(t)
-	alice := dial(t, srv, "u-alice", "s-alice", "alice")
-	bob := dial(t, srv, "u-bob", "s-bob", "bob")
-	carol := dial(t, srv, "u-carol", "s-carol", "carol")
+	alice, aliceAddr := dial(t, srv, "u-alice", "s-alice", "alice")
+	bob, bobAddr := dial(t, srv, "u-bob", "s-bob", "bob")
+	carol, _ := dial(t, srv, "u-carol", "s-carol", "carol")
 	mustRegister(t, alice, "alice", "alice")
 	mustRegister(t, bob, "bob", "bob")
 	mustRegister(t, carol, "carol", "carol")
@@ -399,21 +426,20 @@ func TestRelayUnicastNoFlood(t *testing.T) {
 	if reply.S2CEv.Err.ErrorCode != ss.ErrorCodeSubscriberNotFound {
 		t.Fatalf("error code = %d, want %d", reply.S2CEv.Err.ErrorCode, ss.ErrorCodeSubscriberNotFound)
 	}
-	if reply.To.UserId != "u-alice" || reply.To.UserSessionId != "s-alice" {
-		t.Fatalf("reply.To = %+v, want alice's address", reply.To)
+	if reply.To != aliceAddr {
+		t.Fatalf("reply.To = %+v, want alice's complete address %+v", reply.To, aliceAddr)
 	}
 
-	// Relay to bob: delivered to bob only, with To rewritten to bob's
-	// (user id, user session id) by the provider.
+	// Relay to bob: delivered to bob only, with To rewritten to bob's complete
+	// (user id, user session id, link id) by the provider.
 	writeEvent(t, alice, ping("bob", "m-ping"))
-	bobAddr := ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
 	resolveARP(t, []*websocket.Conn{alice, bob, carol}, bob, bobAddr)
 	got := readEvent(t, bob)
 	if got.C2CEv == nil || got.C2CEv.Ping == nil || got.C2CEv.Ping.PingId != "p1" {
 		t.Fatalf("bob got %+v, want the relayed ping", got)
 	}
-	if got.To.UserId != "u-bob" || got.To.UserSessionId != "s-bob" {
-		t.Fatalf("relayed To = %+v, want bob's address", got.To)
+	if got.To != bobAddr {
+		t.Fatalf("relayed To = %+v, want bob's complete address %+v", got.To, bobAddr)
 	}
 
 	// Nobody else saw either event. (Negative checks last: a read
@@ -428,14 +454,14 @@ func TestRelayUnicastNoFlood(t *testing.T) {
 // identity before the event reaches anyone.
 func TestForgedFromOverridden(t *testing.T) {
 	srv := startTestServer(t)
-	alice := dial(t, srv, "u-alice", "s-alice", "alice")
-	bob := dial(t, srv, "u-bob", "s-bob", "bob")
+	alice, _ := dial(t, srv, "u-alice", "s-alice", "alice")
+	bob, bobAddr := dial(t, srv, "u-bob", "s-bob", "bob")
 	mustRegister(t, alice, "alice", "alice")
 	mustRegister(t, bob, "bob", "bob")
 
 	// alice sends a ping to bob carrying a forged From.
 	writeEvent(t, alice, &ss.SignallingEvent{
-		From:  ss.EPAddr{UserId: "u-mallory", UserSessionId: "s-mallory"},
+		From:  ss.EPAddr{UserId: "u-mallory", UserSessionId: "s-mallory", LinkId: "forged-link"},
 		To:    testProviderAddr,
 		MsgId: "m-forged",
 		C2CEv: &ss.ClientToClientEv{
@@ -446,12 +472,14 @@ func TestForgedFromOverridden(t *testing.T) {
 		},
 	})
 
-	forgedAddr := ss.EPAddr{UserId: "u-mallory", UserSessionId: "s-mallory"}
-	bobAddr := ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
+	forgedAddr := ss.EPAddr{UserId: "u-mallory", UserSessionId: "s-mallory", LinkId: "forged-link"}
 	resolveARP(t, []*websocket.Conn{alice, bob}, bob, bobAddr, forgedAddr)
 	got := readEvent(t, bob)
-	if got.From.UserId != "u-alice" || got.From.UserSessionId != "s-alice" {
-		t.Fatalf("relayed From = %+v, want alice's session identity, not the forged one", got.From)
+	if got.From != testProviderAddr || got.C2CEv == nil || got.C2CEv.FromUserId != "u-alice" {
+		t.Fatalf("relayed source = %+v / %+v, want Provider L2 and alice's authenticated owner", got.From, got.C2CEv)
+	}
+	if got.TTL != ss.DefaultTTL-1 {
+		t.Fatalf("relayed TTL = %d, want %d", got.TTL, ss.DefaultTTL-1)
 	}
 	if got.To != bobAddr {
 		t.Fatalf("relayed To = %+v, want bob's authenticated address, not forged ARP address", got.To)
@@ -460,8 +488,8 @@ func TestForgedFromOverridden(t *testing.T) {
 
 func TestRelayRejectsForeignSubscriberSource(t *testing.T) {
 	srv := startTestServer(t)
-	alice := dial(t, srv, "u-alice", "s-alice", "alice")
-	mallory := dial(t, srv, "u-mallory", "s-mallory", "mallory")
+	alice, _ := dial(t, srv, "u-alice", "s-alice", "alice")
+	mallory, malloryAddr := dial(t, srv, "u-mallory", "s-mallory", "mallory")
 	mustRegister(t, alice, "alice", "alice")
 	mustRegister(t, mallory, "mallory", "mallory")
 
@@ -479,7 +507,7 @@ func TestRelayRejectsForeignSubscriberSource(t *testing.T) {
 	if reply.S2CEv == nil || reply.S2CEv.Err == nil || reply.S2CEv.Err.ErrorCode != ss.ErrorCodeSubscriberNotFound {
 		t.Fatalf("foreign source reply = %+v, want SubscriberNotFound", reply)
 	}
-	if reply.From != testProviderAddr || reply.To != (ss.EPAddr{UserId: "u-mallory", UserSessionId: "s-mallory"}) {
+	if reply.From != testProviderAddr || reply.To != malloryAddr {
 		t.Fatalf("foreign source error envelope = %+v, want a unicast error to mallory", reply)
 	}
 	expectNoEvent(t, alice)
@@ -492,8 +520,8 @@ func TestRelayRejectsForeignSubscriberSource(t *testing.T) {
 // the impersonated name.
 func TestRegisterUsernameOverriddenFromSession(t *testing.T) {
 	srv := startTestServer(t)
-	alice := dial(t, srv, "u-alice", "s-alice", "alice-real")
-	bob := dial(t, srv, "u-bob", "s-bob", "bob-real")
+	alice, _ := dial(t, srv, "u-alice", "s-alice", "alice-real")
+	bob, _ := dial(t, srv, "u-bob", "s-bob", "bob-real")
 
 	// alice registers asking for a forged display name; bob asks for
 	// alice's real one. Both registrations succeed — the wire value is
@@ -524,12 +552,13 @@ func TestRegisterUsernameOverriddenFromSession(t *testing.T) {
 	}
 }
 
-func newForwardTestConn(key camKey) *WebSocketPort {
-	return &WebSocketPort{
-		queue:    make(chan *ss.SignallingEvent, 1),
-		camKey:   key,
-		identity: ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId},
+func newForwardTestConn(addr ss.EPAddr) *WebSocketPort {
+	if addr.LinkId == "" {
+		panic("forwarding test endpoint must explicitly inject a link")
 	}
+	port := NewWebSocketPort(nil, addr, "", "", 0)
+	port.queue = make(chan *ss.SignallingEvent, 1)
+	return port
 }
 
 func requireForwardedEvent(t *testing.T, c *WebSocketPort, want *ss.SignallingEvent) {
@@ -553,23 +582,27 @@ func requireNoForwardedEvent(t *testing.T, c *WebSocketPort) {
 	}
 }
 
-func TestForwardKnownDeliversToAllMappedConnectionsOnly(t *testing.T) {
-	key := camKey{userId: "u-alice", sessionId: "s-alice"}
-	alice1 := newForwardTestConn(key)
-	alice2 := newForwardTestConn(key)
-	bob := newForwardTestConn(camKey{userId: "u-bob", sessionId: "s-bob"})
+func TestForwardSameSessionLinksAreDistinctCAMAddresses(t *testing.T) {
+	alice1 := newForwardTestConn(ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice", LinkId: "alice-link-1"})
+	alice2 := newForwardTestConn(ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice", LinkId: "alice-link-2"})
+	bob := newForwardTestConn(ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob", LinkId: "bob-link"})
 	sw := NewSwitch(nil)
-	sw.UnknownMessageFlood = true
-	sw.Attach(ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId}, alice1)
-	sw.Attach(ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId}, alice2)
-	sw.Attach(ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}, bob)
-	ev := &ss.SignallingEvent{To: ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId}}
+	sw.Attach(alice1.Endpoint(), alice1)
+	sw.Attach(alice2.Endpoint(), alice2)
+	sw.Attach(bob.Endpoint(), bob)
+	ev := &ss.SignallingEvent{To: alice1.Endpoint()}
 
 	if removed := sw.Forward(context.Background(), ev); len(removed) != 0 {
 		t.Fatalf("unexpected removed ports: %v", removed)
 	}
 	requireForwardedEvent(t, alice1, ev)
-	requireForwardedEvent(t, alice2, ev)
+	requireNoForwardedEvent(t, alice2)
+	requireNoForwardedEvent(t, bob)
+
+	second := &ss.SignallingEvent{To: alice2.Endpoint()}
+	sw.Forward(context.Background(), second)
+	requireForwardedEvent(t, alice2, second)
+	requireNoForwardedEvent(t, alice1)
 	requireNoForwardedEvent(t, bob)
 }
 
@@ -584,7 +617,7 @@ func TestSwitchPortImplementations(t *testing.T) {
 		t.Fatalf("channel port delivered %+v", got)
 	}
 
-	ws := newForwardTestConn(camKey{userId: "u-alice", sessionId: "s-alice"})
+	ws := newForwardTestConn(ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice", LinkId: "alice-link"})
 	var wsEgress Port = ws
 	if !wsEgress.Send(ctx, &ss.SignallingEvent{MsgId: "ws"}) {
 		t.Fatal("WebSocket port rejected an available send")
@@ -597,7 +630,7 @@ func TestSwitchPortImplementations(t *testing.T) {
 	}
 }
 
-func TestForwardUnknownMessageFlood(t *testing.T) {
+func TestForwardUnknownUnicastAlwaysDrops(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		flood bool
@@ -606,22 +639,17 @@ func TestForwardUnknownMessageFlood(t *testing.T) {
 		{name: "enabled floods all current connections", flood: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			alice := newForwardTestConn(camKey{userId: "u-alice", sessionId: "s-alice"})
-			bob := newForwardTestConn(camKey{userId: "u-bob", sessionId: "s-bob"})
+			alice := newForwardTestConn(ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice", LinkId: "alice-link"})
+			bob := newForwardTestConn(ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob", LinkId: "bob-link"})
 			sw := NewSwitch(nil)
-			sw.UnknownMessageFlood = tc.flood
-			sw.Attach(ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}, alice)
-			sw.Attach(ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}, bob)
-			ev := &ss.SignallingEvent{To: ss.EPAddr{UserId: "u-unknown", UserSessionId: "s-unknown"}}
+			sw.AllowFlood = tc.flood
+			sw.Attach(alice.Endpoint(), alice)
+			sw.Attach(bob.Endpoint(), bob)
+			ev := &ss.SignallingEvent{To: ss.EPAddr{UserId: "u-unknown", UserSessionId: "s-unknown", LinkId: "unknown-link"}}
 
 			sw.Forward(context.Background(), ev)
-			for _, c := range []*WebSocketPort{alice, bob} {
-				if tc.flood {
-					requireForwardedEvent(t, c, ev)
-				} else {
-					requireNoForwardedEvent(t, c)
-				}
-			}
+			requireNoForwardedEvent(t, alice)
+			requireNoForwardedEvent(t, bob)
 		})
 	}
 }
@@ -634,15 +662,14 @@ func TestForwardAlwaysDropsIncompleteDestinations(t *testing.T) {
 		{name: "empty"},
 		{name: "user only", to: ss.EPAddr{UserId: "u"}},
 		{name: "session only", to: ss.EPAddr{UserSessionId: "s"}},
-		{name: "service only", to: testProviderAddr},
+		{name: "user and session without link", to: ss.EPAddr{UserId: "u", UserSessionId: "s"}},
 		{name: "user and service", to: ss.EPAddr{UserId: "u", ServiceId: testProviderAddr.ServiceId}},
 		{name: "session and service", to: ss.EPAddr{UserSessionId: "s", ServiceId: testProviderAddr.ServiceId}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newForwardTestConn(camKey{userId: "u-alice", sessionId: "s-alice"})
+			c := newForwardTestConn(ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice", LinkId: "alice-link"})
 			sw := NewSwitch(nil)
-			sw.UnknownMessageFlood = true
-			sw.Attach(ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}, c)
+			sw.Attach(c.Endpoint(), c)
 			sw.Forward(context.Background(), &ss.SignallingEvent{To: tc.to})
 			requireNoForwardedEvent(t, c)
 		})
@@ -650,34 +677,31 @@ func TestForwardAlwaysDropsIncompleteDestinations(t *testing.T) {
 }
 
 func TestForwardKnownFailureDoesNotFallbackToFlood(t *testing.T) {
-	key := camKey{userId: "u-alice", sessionId: "s-alice"}
-	alice := newForwardTestConn(key)
+	aliceAddr := ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice", LinkId: "alice-link"}
+	alice := newForwardTestConn(aliceAddr)
 	alice.queue <- &ss.SignallingEvent{MsgId: "already-full"}
-	bob := newForwardTestConn(camKey{userId: "u-bob", sessionId: "s-bob"})
+	bob := newForwardTestConn(ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob", LinkId: "bob-link"})
 	sw := NewSwitch(nil)
-	sw.UnknownMessageFlood = true
-	sw.Attach(ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId}, alice)
-	sw.Attach(ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}, bob)
+	sw.Attach(alice.Endpoint(), alice)
+	sw.Attach(bob.Endpoint(), bob)
 
-	removed := sw.Forward(context.Background(), &ss.SignallingEvent{To: ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId}})
+	removed := sw.Forward(context.Background(), &ss.SignallingEvent{To: aliceAddr})
 	requireNoForwardedEvent(t, bob)
 	if len(removed) != 1 || removed[0] != alice || sw.Attached(alice) {
 		t.Fatal("slow known consumer remains in the connection set")
 	}
-	if _, ok := sw.table.byAddr[key]; ok {
+	if _, ok := sw.table.byAddr[camKeyOf(aliceAddr)]; ok {
 		t.Fatal("slow known consumer remains in the CAM table")
 	}
 }
 
 func TestSwitchDetachPurgesAllLearnedAddresses(t *testing.T) {
-	key := camKey{userId: "u-alice", sessionId: "s-alice"}
-	otherKey := camKey{userId: "u-other", sessionId: "s-other"}
-	c := newForwardTestConn(key)
-	sibling := newForwardTestConn(key)
+	addr := ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice", LinkId: "alice-link"}
+	otherAddr := ss.EPAddr{UserId: "u-other", UserSessionId: "s-other", LinkId: "other-link"}
+	c := newForwardTestConn(addr)
 	sw := NewSwitch(nil)
-	sw.Attach(ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId}, c)
-	sw.Learn(c, ss.EPAddr{UserId: otherKey.userId, UserSessionId: otherKey.sessionId})
-	sw.Attach(ss.EPAddr{UserId: key.userId, UserSessionId: key.sessionId}, sibling)
+	sw.Attach(c.Endpoint(), c)
+	sw.Learn(c, otherAddr)
 
 	if !sw.Detach(c) {
 		t.Fatal("dropped connection remains registered")
@@ -685,14 +709,40 @@ func TestSwitchDetachPurgesAllLearnedAddresses(t *testing.T) {
 	if _, ok := sw.table.byConn[c]; ok {
 		t.Fatal("dropped connection retains reverse CAM entries")
 	}
-	if _, ok := sw.table.byAddr[otherKey]; ok {
+	if _, ok := sw.table.byAddr[camKeyOf(otherAddr)]; ok {
 		t.Fatal("address learned only by the dropped connection was not purged")
 	}
-	if got := sw.table.byAddr[key]; len(got) != 1 {
-		t.Fatalf("shared address has %d connections, want only its sibling", len(got))
-	} else if _, ok := got[sibling]; !ok {
-		t.Fatal("shared address lost its surviving sibling")
+	if _, ok := sw.table.byAddr[camKeyOf(addr)]; ok {
+		t.Fatal("attached address was not purged with its only Port")
 	}
+}
+
+func TestSwitchDuplicateCompleteAddressDoesNotAliasSecondPort(t *testing.T) {
+	addr := ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice", LinkId: "duplicate-link"}
+	first := newForwardTestConn(addr)
+	second := newForwardTestConn(addr)
+	sw := NewSwitch(nil)
+	sw.Attach(first.Endpoint(), first)
+	sw.Attach(second.Endpoint(), second)
+
+	key := camKeyOf(addr)
+	if got := sw.table.byAddr[key]; got != first {
+		t.Fatalf("duplicate complete address maps to %p, want first Port %p", got, first)
+	}
+	ev := &ss.SignallingEvent{To: addr}
+	sw.Forward(context.Background(), ev)
+	requireForwardedEvent(t, first, ev)
+	requireNoForwardedEvent(t, second)
+
+	if !sw.Detach(first) {
+		t.Fatal("detach first Port")
+	}
+	requireNoForwardedEvent(t, second)
+	if _, ok := sw.table.byAddr[key]; ok {
+		t.Fatal("second Port became a CAM alias after the first Port detached")
+	}
+	sw.Forward(context.Background(), &ss.SignallingEvent{To: addr})
+	requireNoForwardedEvent(t, second)
 }
 
 func TestSwitchConcurrentPortInput(t *testing.T) {
@@ -705,13 +755,15 @@ func TestSwitchConcurrentPortInput(t *testing.T) {
 	sw := NewSwitch(NewChannelPort(testProviderAddr, providerIn, providerOut))
 	var wg sync.WaitGroup
 	for portIndex := range portCount {
-		p := newForwardTestConn(camKey{userId: ss.UserId(fmt.Sprintf("user-%d", portIndex)), sessionId: "session"})
+		p := newForwardTestConn(ss.EPAddr{
+			UserId: ss.UserId(fmt.Sprintf("user-%d", portIndex)), UserSessionId: "session", LinkId: ss.LinkId(fmt.Sprintf("link-%d", portIndex)),
+		})
 		sw.Attach(p.Endpoint(), p)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for eventIndex := range eventsPerPort {
-				ev := &ss.SignallingEvent{From: p.Endpoint(), MsgId: ss.MsgId(fmt.Sprintf("%d-%d", portIndex, eventIndex))}
+				ev := &ss.SignallingEvent{From: p.Endpoint(), To: testProviderAddr, MsgId: ss.MsgId(fmt.Sprintf("%d-%d", portIndex, eventIndex))}
 				if !sw.Input(context.Background(), p, ev) {
 					t.Errorf("input on port %d was rejected", portIndex)
 					return
@@ -759,12 +811,12 @@ func TestProviderCloseDoesNotStopHandler(t *testing.T) {
 // rides a relayed c2c event to the peer.
 func TestClientC2CRelayStripsForgedS2C(t *testing.T) {
 	srv := startTestServer(t)
-	alice := dial(t, srv, "u-alice", "s-alice", "alice")
-	bob := dial(t, srv, "u-bob", "s-bob", "bob")
+	alice, _ := dial(t, srv, "u-alice", "s-alice", "alice")
+	bob, bobAddr := dial(t, srv, "u-bob", "s-bob", "bob")
 	mustRegister(t, alice, "alice", "alice")
 	mustRegister(t, bob, "bob", "bob")
 	writeEvent(t, alice, &ss.SignallingEvent{
-		From:  ss.EPAddr{ServiceId: "forged-service"},
+		From:  ss.EPAddr{ServiceId: "forged-service", LinkId: "forged-service-link"},
 		To:    testProviderAddr,
 		MsgId: "m-forged-s2c",
 		C2CEv: &ss.ClientToClientEv{
@@ -773,7 +825,6 @@ func TestClientC2CRelayStripsForgedS2C(t *testing.T) {
 		},
 		S2CEv: &ss.SSToClientEv{Pong: &ss.PingPongMsg{PingId: "forged-pong"}},
 	})
-	bobAddr := ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}
 	resolveARP(t, []*websocket.Conn{alice, bob}, bob, bobAddr)
 	got := readEvent(t, bob)
 	if got.C2CEv == nil || got.C2CEv.Ping == nil || got.S2CEv != nil {
@@ -787,9 +838,9 @@ func TestClientC2CRelayStripsForgedS2C(t *testing.T) {
 // payload reaches the addressed identity's sessions verbatim.
 func TestIdentityChannelStampsSessionIdentity(t *testing.T) {
 	srv := startTestServer(t)
-	alice := dialWithEmail(t, srv, "u-alice", "s-alice", "alice", " Alice@Example.COM ")
-	bob := dial(t, srv, "u-bob", "s-bob", "bob")
-	service := dial(t, srv, "svc", "s-svc", "sip")
+	alice, aliceAddr := dialWithEmail(t, srv, "u-alice", "s-alice", "alice", " Alice@Example.COM ")
+	bob, _ := dial(t, srv, "u-bob", "s-bob", "bob")
+	service, _ := dial(t, srv, "svc", "s-svc", "sip")
 
 	registerIdentity := func(c *websocket.Conn, msgId, claimed string) *ss.RegisterResult {
 		t.Helper()
@@ -821,27 +872,27 @@ func TestIdentityChannelStampsSessionIdentity(t *testing.T) {
 	// only then.
 	opaque := `{"deliveryId":"d1","sipCall":{"callId":"c1","state":"ringing"}}`
 	writeEvent(t, bob, &ss.SignallingEvent{
-		From:  ss.EPAddr{ServiceId: "forged-service"},
+		From:  ss.EPAddr{ServiceId: "forged-service", LinkId: "forged-service-link"},
 		MsgId: "m-forged-identity",
 		C2CEv: &ss.ClientToClientEv{
 			ChannelId: ss.WellKnownChIdSIP, FromSubscriber: "svc", ToSubscriber: "alice@example.com", Opaque: opaque,
 		},
 	})
-	resolveARP(t, []*websocket.Conn{alice, bob, service}, alice, ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice"})
+	resolveARP(t, []*websocket.Conn{alice, bob, service}, alice, aliceAddr)
 	got := readEvent(t, alice)
-	if got.From != (ss.EPAddr{UserId: "u-bob", UserSessionId: "s-bob"}) ||
-		got.To != (ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice"}) {
-		t.Fatalf("relayed envelope = %+v, want bob's session to alice's", got)
+	if got.From != testProviderAddr || got.TTL != ss.DefaultTTL-1 ||
+		got.To != aliceAddr ||
+		got.C2CEv == nil || got.C2CEv.FromUserId != "u-bob" {
+		t.Fatalf("relayed envelope = %+v, want Provider hop to alice preserving bob's owner", got)
 	}
 	if got.C2CEv == nil || got.C2CEv.FromSubscriber != "u-bob" || got.C2CEv.ToSubscriber != "alice@example.com" ||
 		got.C2CEv.Opaque != opaque {
 		t.Fatalf("relayed c2c = %+v, want bob's identity as source and the opaque payload verbatim", got.C2CEv)
 	}
 
-	// A second session of alice's identity gets its own copy once it has
-	// answered ARP; the first session's port receives it too, as the switch
-	// delivers to every port of the resolved layer-2 address.
-	aliceTab2 := dialWithEmail(t, srv, "u-alice", "s-alice-2", "alice", "alice@example.com")
+	// A second session of alice's identity gets its own complete link address
+	// and receives its copy once that exact endpoint has answered ARP.
+	aliceTab2, aliceTab2Addr := dialWithEmail(t, srv, "u-alice", "s-alice-2", "alice", "alice@example.com")
 	if got := registerIdentity(aliceTab2, "m-reg-alice-2", "").SubscriberId; got != "alice@example.com" {
 		t.Fatalf("the second session's identity subscriber id = %q", got)
 	}
@@ -856,8 +907,8 @@ func TestIdentityChannelStampsSessionIdentity(t *testing.T) {
 	if got := readEvent(t, alice); got.C2CEv == nil || got.C2CEv.Opaque != `{"deliveryId":"d1"}` {
 		t.Fatalf("relayed c2c = %+v, want the service's event for the resolved session", got)
 	}
-	resolveARP(t, []*websocket.Conn{alice, aliceTab2, bob, service}, aliceTab2, ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice-2"})
-	if got := readEvent(t, aliceTab2); got.To != (ss.EPAddr{UserId: "u-alice", UserSessionId: "s-alice-2"}) ||
+	resolveARP(t, []*websocket.Conn{alice, aliceTab2, bob, service}, aliceTab2, aliceTab2Addr)
+	if got := readEvent(t, aliceTab2); got.To != aliceTab2Addr ||
 		got.C2CEv == nil || got.C2CEv.FromSubscriber != "svc" {
 		t.Fatalf("relayed c2c = %+v, want the service's event for the newly resolved session", got)
 	}
@@ -866,8 +917,8 @@ func TestIdentityChannelStampsSessionIdentity(t *testing.T) {
 
 func TestSIPBotIdentityChannelStampsAndRelaysOpaque(t *testing.T) {
 	srv := startTestServer(t)
-	bot := dial(t, srv, "bot:sip", "s-bot", "sip-bot")
-	service := dial(t, srv, "svc", "s-svc", "user-sip")
+	bot, _ := dial(t, srv, "bot:sip", "s-bot", "sip-bot")
+	service, serviceAddr := dial(t, srv, "svc", "s-svc", "user-sip")
 	register := func(c *websocket.Conn, msgID string) *ss.RegisterResult {
 		t.Helper()
 		writeEvent(t, c, &ss.SignallingEvent{
@@ -896,11 +947,11 @@ func TestSIPBotIdentityChannelStampsAndRelaysOpaque(t *testing.T) {
 			ChannelId: ss.WellKnownChIdSIPBot, FromSubscriber: "svc", ToSubscriber: "svc", Opaque: payload,
 		},
 	})
-	serviceAddr := ss.EPAddr{UserId: "svc", UserSessionId: "s-svc"}
 	resolveARP(t, []*websocket.Conn{bot, service}, service, serviceAddr)
 	got := readEvent(t, service)
-	if got.From != (ss.EPAddr{UserId: "bot:sip", UserSessionId: "s-bot"}) || got.To != serviceAddr ||
-		got.C2CEv == nil || got.C2CEv.ChannelId != ss.WellKnownChIdSIPBot ||
+	if got.From != testProviderAddr || got.TTL != ss.DefaultTTL-1 ||
+		got.C2CEv == nil || got.C2CEv.FromUserId != "bot:sip" || got.To != serviceAddr ||
+		got.C2CEv.ChannelId != ss.WellKnownChIdSIPBot ||
 		got.C2CEv.FromSubscriber != "bot:sip" || got.C2CEv.ToSubscriber != "svc" || got.C2CEv.Opaque != payload {
 		t.Fatalf("relayed sip-bot event = %+v, want stamped bot identity and unchanged opaque payload", got)
 	}
@@ -913,23 +964,27 @@ func TestRegisterReturnsWhenHubIsDone(t *testing.T) {
 		hubDone: make(chan struct{}),
 	}
 	close(h.hubDone)
-	if h.register(newForwardTestConn(camKey{userId: "u", sessionId: "s"})) {
+	if h.register(newForwardTestConn(ss.EPAddr{UserId: "u", UserSessionId: "s", LinkId: "link"})) {
 		t.Fatal("register succeeded after the hub stopped")
 	}
 }
 
-func TestReconnectRelearnsAddress(t *testing.T) {
+func TestSameSessionReconnectUsesNewLinkAndDisconnectIsIndependent(t *testing.T) {
 	srv := startTestServer(t)
-	first := dial(t, srv, "u-alice", "s-alice", "alice")
+	first, firstAddr := dial(t, srv, "u-alice", "s-alice", "alice")
 	mustRegister(t, first, "alice", "alice")
+
+	// A second raw connection for the same authenticated session is a new L1
+	// attachment and therefore has a different complete CAM address.
+	second, secondAddr := dial(t, srv, "u-alice", "s-alice", "alice")
+	if firstAddr.LinkId == secondAddr.LinkId || firstAddr == secondAddr {
+		t.Fatalf("reconnected endpoint = %+v, first = %+v; want distinct links", secondAddr, firstAddr)
+	}
 	first.Close()
 
-	// Same (user id, user session id) on a new connection: the handler
-	// must re-learn the address onto the new connection. The provider
-	// still knows "alice", bound to this same (user, session, channel)
-	// tuple, so the re-registration is a refresh — its ack must arrive
-	// here (it would otherwise be routed to the dead first connection).
-	second := dial(t, srv, "u-alice", "s-alice", "alice")
+	// Closing the first link must not remove the second link's Port. The
+	// provider still knows "alice" for this (user, session, channel) tuple, so
+	// re-registration is a refresh whose ack must use the second full EPAddr.
 	writeEvent(t, second, registerEvent("m-reg-again", "alice", "alice"))
 	reply := readEvent(t, second)
 	if reply.S2CEv == nil || reply.S2CEv.Err != nil {
@@ -937,5 +992,8 @@ func TestReconnectRelearnsAddress(t *testing.T) {
 	}
 	if reply.InReplyTo == nil || *reply.InReplyTo != "m-reg-again" {
 		t.Fatalf("reply.InReplyTo = %v, want %q", reply.InReplyTo, "m-reg-again")
+	}
+	if reply.To != secondAddr {
+		t.Fatalf("reply.To = %+v, want second connection endpoint %+v", reply.To, secondAddr)
 	}
 }

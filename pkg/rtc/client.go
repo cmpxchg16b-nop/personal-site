@@ -757,6 +757,7 @@ type clientRun struct {
 	ack    chan<- error
 
 	self            ss.SubscriberId
+	endpoint        ss.EPAddr
 	keepAlive       *time.Ticker
 	keepAlivePrefix string
 	listing         *time.Ticker
@@ -979,12 +980,16 @@ func (c *HeadlessRTCClient) registerOnce(run *clientRun, id ss.SubscriberId) (as
 			if !ok {
 				return "", false, errors.New("rtc: signalling input ended before the registration reply")
 			}
+			if c.rejectExpired(run, ev) {
+				continue
+			}
 			if ev.S2CEv == nil || ev.InReplyTo == nil || *ev.InReplyTo != msgId {
 				if ev.C2CEv != nil {
 					run.pendingC2C = append(run.pendingC2C, ev)
 				}
 				continue // unrelated s2c replies remain irrelevant during registration
 			}
+			run.endpoint = ev.To
 			if result := ev.S2CEv.RegisterResult; result != nil {
 				confirmedVisible := true // a legacy SS omits visible and always lists members
 				if result.Visible != nil {
@@ -1013,6 +1018,9 @@ func (c *HeadlessRTCClient) registerOnce(run *clientRun, id ss.SubscriberId) (as
 // reporting lost membership returns an error so the caller can reconnect and
 // register again; unrelated c2c delivery errors remain non-fatal.
 func (c *HeadlessRTCClient) handleInbound(run *clientRun, ev *ss.SignallingEvent) error {
+	if c.rejectExpired(run, ev) {
+		return nil
+	}
 	if ev.Broadcast != nil && ev.Broadcast.ARP != nil {
 		arp := ev.Broadcast.ARP
 		if arp.Operation != ss.ARPOperationRequest || run.self == "" ||
@@ -1027,9 +1035,11 @@ func (c *HeadlessRTCClient) handleInbound(run *clientRun, ev *ss.SignallingEvent
 			MsgId:     newMsgId(),
 			InReplyTo: &inReplyTo,
 			Broadcast: &ss.BroadcastEv{ARP: &ss.ARPEv{
-				Operation:    ss.ARPOperationReply,
-				ChannelId:    arp.ChannelId,
-				SubscriberId: arp.SubscriberId,
+				Operation:          ss.ARPOperationReply,
+				ChannelId:          arp.SenderChannelId,
+				SubscriberId:       arp.SenderSubscriberId,
+				SenderChannelId:    arp.ChannelId,
+				SenderSubscriberId: arp.SubscriberId,
 			}},
 		}
 		select {
@@ -1043,10 +1053,10 @@ func (c *HeadlessRTCClient) handleInbound(run *clientRun, ev *ss.SignallingEvent
 			return nil
 		}
 		sess := run.sessions[c2c.FromSubscriber]
-		if sess != nil && ev.From.UserId != "" {
-			// The Provider has bound this c2c source to the outer authenticated
-			// session. Member discovery alone never populates this owner.
-			sess.owner = ev.From.UserId
+		if sess != nil && c2c.FromUserId != "" {
+			// WebSocket ingress stamps the original subject; the Provider
+			// preserves it while replacing the outer per-hop source.
+			sess.owner = c2c.FromUserId
 		}
 		if c2c.Opaque != "" && c.opaqueHandler != nil {
 			c.dispatchOpaque(run, c2c.FromSubscriber, c2c.Opaque, c.opaqueHandler)
@@ -1069,8 +1079,8 @@ func (c *HeadlessRTCClient) handleInbound(run *clientRun, ev *ss.SignallingEvent
 				if sess == nil {
 					return nil
 				}
-				if ev.From.UserId != "" {
-					sess.owner = ev.From.UserId
+				if c2c.FromUserId != "" {
+					sess.owner = c2c.FromUserId
 				}
 			}
 			select {
@@ -1091,8 +1101,8 @@ func (c *HeadlessRTCClient) handleInbound(run *clientRun, ev *ss.SignallingEvent
 			if sess == nil {
 				return nil
 			}
-			if ev.From.UserId != "" {
-				sess.owner = ev.From.UserId
+			if c2c.FromUserId != "" {
+				sess.owner = c2c.FromUserId
 			}
 		}
 		// The session's inbound pump drains the channel eagerly, so this
@@ -1119,6 +1129,28 @@ func (c *HeadlessRTCClient) handleInbound(run *clientRun, ev *ss.SignallingEvent
 		}
 	}
 	return nil
+}
+
+// rejectExpired consumes an expired packet before ARP, registration, or
+// business handling and sends at most one non-looping ICMP report. Registration
+// uses the same helper while it owns run.in.
+func (c *HeadlessRTCClient) rejectExpired(run *clientRun, ev *ss.SignallingEvent) bool {
+	if ev == nil || ev.TTL != 0 {
+		return false
+	}
+	from := run.endpoint
+	if from.IsZero() {
+		from = ev.To
+	}
+	report := ss.NewICMPTimeExceeded(ev, from)
+	if report == nil {
+		return true
+	}
+	select {
+	case run.out <- report:
+	case <-run.ctx.Done():
+	}
+	return true
 }
 
 // listingRound tracks one in-flight listChannelMembers request: the

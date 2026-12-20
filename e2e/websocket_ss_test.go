@@ -38,6 +38,7 @@ type epAddrView struct {
 	UserId        string `json:"userId,omitempty"`
 	UserSessionId string `json:"userSessionId,omitempty"`
 	ServiceId     string `json:"serviceId,omitempty"`
+	LinkId        string `json:"linkId,omitempty"`
 }
 
 type registerEvView struct {
@@ -142,6 +143,7 @@ type iceCandidateView struct {
 }
 
 type clientToClientEvView struct {
+	FromUserId      string            `json:"fromUserId"`
 	FromSubscriber  string            `json:"fromSubscriber"`
 	ToSubscriber    string            `json:"toSubscriber"`
 	ChannelId       string            `json:"channelId"`
@@ -152,10 +154,12 @@ type clientToClientEvView struct {
 }
 
 type arpEvView struct {
-	Operation    string      `json:"operation"`
-	ChannelId    string      `json:"channelId"`
-	SubscriberId string      `json:"subscriberId"`
-	EPAddr       *epAddrView `json:"epAddr,omitempty"`
+	Operation          string      `json:"operation"`
+	ChannelId          string      `json:"channelId"`
+	SubscriberId       string      `json:"subscriberId"`
+	SenderChannelId    string      `json:"senderChannelId,omitempty"`
+	SenderSubscriberId string      `json:"senderSubscriberId,omitempty"`
+	EPAddr             *epAddrView `json:"epAddr,omitempty"`
 }
 
 type broadcastEvView struct {
@@ -165,12 +169,25 @@ type broadcastEvView struct {
 type signallingEventView struct {
 	From      epAddrView            `json:"from"`
 	To        epAddrView            `json:"to"`
+	TTL       uint8                 `json:"ttl"`
 	MsgId     string                `json:"msgId"`
 	InReplyTo string                `json:"inReplyTo,omitempty"`
 	C2SEv     *clientToSSEvView     `json:"c2SEv,omitempty"`
 	S2CEv     *ssToClientEvView     `json:"s2CEv,omitempty"`
 	C2CEv     *clientToClientEvView `json:"c2CEv,omitempty"`
 	Broadcast *broadcastEvView      `json:"broadcast,omitempty"`
+	ICMP      *struct {
+		Error *struct {
+			Type     int `json:"type"`
+			Code     int `json:"code"`
+			Original struct {
+				MsgId string     `json:"msgId"`
+				From  epAddrView `json:"from"`
+				To    epAddrView `json:"to"`
+				TTL   uint8      `json:"ttl"`
+			} `json:"original"`
+		} `json:"error"`
+	} `json:"icmp,omitempty"`
 }
 
 // ssWSClient is a websocket client of the signalling endpoint, speaking
@@ -188,6 +205,8 @@ type ssWSClient struct {
 	bearerToken  string
 	userId       string
 	sessionId    string
+	linkId       string
+	provider     epAddrView
 	subscriberId string
 	// username is the session's username (the JWT's username claim) — what
 	// the endpoint stamps onto the client's registrations regardless of
@@ -223,7 +242,7 @@ func dialSSWithToken(t *testing.T, baseURL, token string) *ssWSClient {
 }
 
 // redial (re)connects the client with its session cookie: the new
-// connection carries the same identity as the old one.
+// connection carries the same user/session but a fresh linkId.
 func (c *ssWSClient) redial() {
 	c.t.Helper()
 	header := http.Header{}
@@ -245,8 +264,8 @@ func (c *ssWSClient) redial() {
 	// Every connection starts with a fresh, connection-local endpoint hello.
 	// Consume it here so all subsequent recv calls see business events only.
 	hello := c.recv()
-	if hello.From != (epAddrView{ServiceId: ssServiceId}) {
-		c.t.Fatalf("hello from = %+v, want the SS service", hello.From)
+	if hello.From.ServiceId != ssServiceId || hello.From.LinkId == "" || hello.From.UserId != "" || hello.From.UserSessionId != "" {
+		c.t.Fatalf("hello from = %+v, want the complete SS service link", hello.From)
 	}
 	if hello.MsgId == "" || hello.InReplyTo != "" || hello.C2SEv != nil || hello.C2CEv != nil || hello.Broadcast != nil {
 		c.t.Fatalf("invalid hello envelope: %+v", hello)
@@ -257,8 +276,8 @@ func (c *ssWSClient) redial() {
 	if hello.To != *hello.S2CEv.Endpoint {
 		c.t.Fatalf("hello to = %+v, endpoint = %+v", hello.To, *hello.S2CEv.Endpoint)
 	}
-	if hello.To.UserId == "" || hello.To.UserSessionId == "" || hello.To.ServiceId != "" {
-		c.t.Fatalf("hello endpoint is not a complete user/session address: %+v", hello.To)
+	if hello.To.UserId == "" || hello.To.UserSessionId == "" || hello.To.LinkId == "" || hello.To.ServiceId != "" {
+		c.t.Fatalf("hello endpoint is not a complete user/session/link address: %+v", hello.To)
 	}
 	if c.userId != "" && (hello.To.UserId != c.userId || hello.To.UserSessionId != c.sessionId) {
 		c.t.Fatalf("hello identity = (%q, %q), want (%q, %q)", hello.To.UserId, hello.To.UserSessionId, c.userId, c.sessionId)
@@ -267,9 +286,24 @@ func (c *ssWSClient) redial() {
 	// clients also accept the server-confirmed value on every redial.
 	c.userId = hello.To.UserId
 	c.sessionId = hello.To.UserSessionId
+	c.linkId = hello.To.LinkId
+	c.provider = hello.From
 }
 
 func (c *ssWSClient) send(ev *signallingEventView) {
+	c.t.Helper()
+	if ev.TTL == 0 {
+		ev.TTL = 64
+	}
+	if (ev.C2SEv != nil || ev.C2CEv != nil) &&
+		(ev.To == (epAddrView{}) || ev.To == (epAddrView{ServiceId: ssServiceId})) {
+		ev.To = c.provider
+	}
+	c.sendWire(ev)
+}
+
+// sendWire bypasses client origin defaults for malformed/TTL-expiry tests.
+func (c *ssWSClient) sendWire(ev *signallingEventView) {
 	c.t.Helper()
 	data, err := json.Marshal(ev)
 	if err != nil {
@@ -304,13 +338,14 @@ func (c *ssWSClient) answerARP(ev *signallingEventView) {
 	if arp.Operation != "request" || arp.ChannelId != ssMainChannelId || arp.SubscriberId != c.subscriberId {
 		return
 	}
-	addr := epAddrView{UserId: c.userId, UserSessionId: c.sessionId}
+	addr := epAddrView{UserId: c.userId, UserSessionId: c.sessionId, LinkId: c.linkId}
 	c.send(&signallingEventView{
 		To:        ev.From,
 		MsgId:     "e2e-arp-reply-" + ev.MsgId,
 		InReplyTo: ev.MsgId,
 		Broadcast: &broadcastEvView{ARP: &arpEvView{
-			Operation: "reply", ChannelId: arp.ChannelId, SubscriberId: arp.SubscriberId, EPAddr: &addr,
+			Operation: "reply", ChannelId: arp.SenderChannelId, SubscriberId: arp.SenderSubscriberId,
+			SenderChannelId: arp.ChannelId, SenderSubscriberId: arp.SubscriberId, EPAddr: &addr,
 		}},
 	})
 }
@@ -577,12 +612,13 @@ func TestSSARPResolution(t *testing.T) {
 	var request *signallingEventView
 	for _, client := range []*ssWSClient{alice, bob, carol} {
 		ev := client.recvRaw()
-		if ev.From.ServiceId != ssServiceId || ev.Broadcast == nil || ev.Broadcast.ARP == nil {
+		if ev.From.ServiceId != ssServiceId || ev.From.LinkId == "" || ev.Broadcast == nil || ev.Broadcast.ARP == nil {
 			t.Fatalf("broadcast = %+v, want SS ARP request", ev)
 		}
 		arp := ev.Broadcast.ARP
 		if arp.Operation != "request" || arp.ChannelId != ssMainChannelId ||
-			arp.SubscriberId != "bob" || arp.EPAddr != nil {
+			arp.SubscriberId != "bob" || arp.EPAddr == nil || *arp.EPAddr != ev.From ||
+			ev.To.ServiceId != "ff:ff:ff:ff:ff:ff" || ev.To.LinkId != "ff:ff:ff:ff:ff:ff" || ev.TTL != 64 {
 			t.Fatalf("ARP request payload = %+v", arp)
 		}
 		if request == nil {
@@ -592,16 +628,16 @@ func TestSSARPResolution(t *testing.T) {
 		}
 	}
 
-	bobAddr := epAddrView{UserId: bob.userId, UserSessionId: bob.sessionId}
+	bobAddr := epAddrView{UserId: bob.userId, UserSessionId: bob.sessionId, LinkId: bob.linkId}
 	bob.send(&signallingEventView{
 		To: request.From, MsgId: "e2e-arp-bob-reply", InReplyTo: request.MsgId,
 		Broadcast: &broadcastEvView{ARP: &arpEvView{
-			Operation: "reply", ChannelId: ssMainChannelId, SubscriberId: "bob", EPAddr: &bobAddr,
+			Operation: "reply", SenderChannelId: ssMainChannelId, SenderSubscriberId: "bob", EPAddr: &bobAddr,
 		}},
 	})
 	relayed := bob.recvRaw()
 	if relayed.C2CEv == nil || relayed.C2CEv.Ping == nil || relayed.C2CEv.Ping.PingId != "e2e-arp-first" ||
-		relayed.To.UserId != bob.userId || relayed.To.UserSessionId != bob.sessionId {
+		relayed.To.UserId != bob.userId || relayed.To.UserSessionId != bob.sessionId || relayed.To.LinkId != bob.linkId {
 		t.Fatalf("resolved relay = %+v, want first ping addressed to bob", relayed)
 	}
 
@@ -615,6 +651,30 @@ func TestSSARPResolution(t *testing.T) {
 	carol.expectSilent()
 	alice.expectSilent()
 	bob.expectSilent()
+}
+
+func TestSSExpiredPacketReturnsICMP(t *testing.T) {
+	baseURL := startServer(t)
+	alice := dialSS(t, baseURL)
+	expired := &signallingEventView{
+		To: alice.provider, TTL: 0, MsgId: "e2e-expired",
+		C2SEv: &clientToSSEvView{Ping: &pingPongView{PingId: "must-not-run", SequenceNumber: 1}},
+	}
+	alice.sendWire(expired)
+	report := alice.recvRaw()
+	if report.ICMP == nil || report.ICMP.Error == nil {
+		t.Fatalf("expired packet reply = %+v, want ICMP", report)
+	}
+	failure := report.ICMP.Error
+	if failure.Type != 11 || failure.Code != 0 || report.TTL != 64 ||
+		report.From.ServiceId != ssServiceId || report.To.UserId != alice.userId ||
+		report.To.UserSessionId != alice.sessionId || report.InReplyTo != "" {
+		t.Fatalf("ICMP envelope = %+v, want a fresh direct Time Exceeded", report)
+	}
+	if failure.Original.MsgId != expired.MsgId || failure.Original.TTL != 0 ||
+		failure.Original.To.ServiceId != ssServiceId || failure.Original.From.UserId != alice.userId {
+		t.Fatalf("quoted original header = %+v", failure.Original)
+	}
 }
 
 // TestSSPingPongRelay drives an out-of-band ping session between two
@@ -648,8 +708,8 @@ func TestSSPingPongRelay(t *testing.T) {
 			},
 		})
 
-		// bob receives the ping unchanged, with From carrying alice's
-		// session identity and To translated to bob's address.
+		// bob receives the ping with the Provider's per-hop L2 source,
+		// alice's authenticated original user, and To translated to bob.
 		ping := bob.recv()
 		if ping.C2CEv == nil || ping.C2CEv.Ping == nil {
 			t.Fatalf("round %d: bob got %+v, want a ping", round, ping)
@@ -660,8 +720,8 @@ func TestSSPingPongRelay(t *testing.T) {
 		if ping.C2CEv.Ping.PingId != pingId {
 			t.Errorf("round %d: ping id = %q, want %q", round, ping.C2CEv.Ping.PingId, pingId)
 		}
-		if ping.From.UserId != alice.userId || ping.From.UserSessionId != alice.sessionId {
-			t.Errorf("round %d: ping from = %+v, want alice's session identity", round, ping.From)
+		if ping.From.ServiceId != ssServiceId || ping.TTL != 63 || ping.C2CEv.FromUserId != alice.userId {
+			t.Errorf("round %d: ping source = %+v / owner %q / TTL %d, want Provider hop preserving alice", round, ping.From, ping.C2CEv.FromUserId, ping.TTL)
 		}
 		if ping.To.UserId != bob.userId || ping.To.UserSessionId != bob.sessionId {
 			t.Errorf("round %d: ping to = %+v, want bob's session identity", round, ping.To)
@@ -1106,10 +1166,10 @@ func TestSSDisconnectAndReconnect(t *testing.T) {
 // identity, mid-ping-session. Because ping session state (ping id,
 // seq/ack chain) is purely client-side and registrations outlive
 // connections, alice keeps pinging bob on the SAME ping session without
-// noticing the transient offline — the only requirement is that bob
-// speaks first after reconnecting (any message, e.g. a liveness ping,
-// re-learns his address onto the new connection, switch-style). Bob's
-// profile stays queryable throughout, even while he is offline.
+// noticing the transient offline — but bob must re-register the same
+// subscriber on his new linkId. A liveness ping alone learns only the CAM;
+// registration refresh is what invalidates the old link's ARP resolution.
+// Bob's profile stays queryable throughout, even while he is offline.
 func TestSSQuickReconnectRoaming(t *testing.T) {
 	baseURL := startServer(t)
 
@@ -1200,10 +1260,11 @@ func TestSSQuickReconnectRoaming(t *testing.T) {
 	bob.conn.Close()
 	queryBob("e2e-query-offline")
 
-	// bob quickly reconnects with the same session cookie — the same
-	// identity — and announces himself with a liveness ping to the SS,
-	// re-learning his address onto the new connection.
+	// bob quickly reconnects with the same session cookie and a fresh linkId.
+	// Re-register the same subscriber to refresh its L3 binding and invalidate
+	// the old link's ARP entry, then prove ordinary SS liveness on the new link.
 	bob.redial()
+	bob.register("e2e-reg-bob-roam", "bob", "bob")
 	bob.send(&signallingEventView{
 		To:    epAddrView{ServiceId: ssServiceId},
 		MsgId: "e2e-bob-alive",

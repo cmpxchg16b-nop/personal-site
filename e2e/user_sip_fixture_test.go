@@ -31,7 +31,11 @@ func TestUserSipBrowserFixture(t *testing.T) {
 	// server's /api proxy, whose origin the signalling endpoint must trust.
 	var serveArgs []string
 	if origins := os.Getenv("PERSONAL_SITE_BROWSER_FIXTURE_ALLOWED_ORIGIN"); origins != "" {
-		document := "<serverConfig>\n"
+		document := "<serverConfig"
+		if os.Getenv("PERSONAL_SITE_BROWSER_FIXTURE_SWITCH_SECURITY") == "1" {
+			document += ` dhcpSnooping="true" antiARPSpoof="true" sourceGuard="true"`
+		}
+		document += ">\n"
 		for _, origin := range strings.Split(origins, ",") {
 			document += fmt.Sprintf("  <allowedOrigin>%s</allowedOrigin>\n", strings.TrimSpace(origin))
 		}

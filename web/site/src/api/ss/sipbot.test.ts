@@ -26,8 +26,12 @@ import {
   type SignallingEvent,
 } from "./types";
 
-const ENDPOINT = { userId: "browser-user", userSessionId: "browser-session" };
-const PROVIDER = { serviceId: "ss" };
+const ENDPOINT = {
+  userId: "browser-user",
+  userSessionId: "browser-session",
+  linkId: "browser-link",
+};
+const PROVIDER = { serviceId: "ss", linkId: "provider-link" };
 const SELF = "main-1000";
 const REQUEST_ID = "10000000-0000-4000-8000-000000000001";
 const CALL_ID = "20000000-0000-4000-8000-000000000002";
@@ -82,17 +86,24 @@ function controlEvent(
     fromSubscriber?: string;
     toSubscriber?: string;
     fromUserId?: string;
+    outerUserId?: string;
+    providerSource?: boolean;
   } = {},
 ): SignallingEvent {
   return {
-    from: {
-      userId: overrides.fromUserId ?? SIP_BOT_USER_ID,
-      userSessionId: "bot-session",
-    },
+    from: overrides.providerSource
+      ? { ...PROVIDER }
+      : {
+          userId: overrides.outerUserId ?? SIP_BOT_USER_ID,
+          userSessionId: "bot-session",
+          linkId: "bot-link",
+        },
     to: ENDPOINT,
+    ttl: 64,
     msgId: "inbound-control",
     c2CEv: {
       channelId: overrides.channelId ?? WELLKNOWN_CH_ID_MAIN,
+      fromUserId: overrides.fromUserId ?? SIP_BOT_USER_ID,
       fromSubscriber: overrides.fromSubscriber ?? SIP_BOT_SUBSCRIBER_ID,
       toSubscriber: overrides.toSubscriber ?? SELF,
       opaque,
@@ -105,10 +116,12 @@ function sentEvents(ws: MockWebSocket): SignallingEvent[] {
 }
 
 function sentEnvelopes(ws: MockWebSocket): Array<Record<string, unknown>> {
-  return sentEvents(ws).map((event) => {
+  return sentEvents(ws).flatMap((event) => {
     const opaque = event.c2CEv?.opaque;
-    if (opaque === undefined) throw new Error("missing opaque response");
-    return JSON.parse(opaque) as Record<string, unknown>;
+    // Invalid L3 inputs may legitimately produce an independent ICMP error.
+    return opaque === undefined
+      ? []
+      : [JSON.parse(opaque) as Record<string, unknown>];
   });
 }
 
@@ -186,7 +199,7 @@ describe("sip-bot browser control", () => {
         },
       },
     ]);
-    expect(sentEvents(ws)[0]).toMatchObject({ from: {}, to: PROVIDER });
+    expect(sentEvents(ws)[0]).toMatchObject({ from: {}, ttl: 64, to: PROVIDER });
     // Check the actual wire address independently of the generated message ID.
     expect(sentEvents(ws)[0]?.msgId).toBe("90000000-0000-4000-8000-000000000001");
     expect(sentEvents(ws)[0]?.c2CEv).toMatchObject({
@@ -202,10 +215,24 @@ describe("sip-bot browser control", () => {
     await sibling.cancel();
   });
 
+  it("accepts the authenticated bot owner behind a Provider L2 source", async () => {
+    const dial = vi.fn<UseExternalSIPResult["dial"]>(async () => CALL_ID);
+    const { ws } = setup(dial);
+
+    ws.receive(
+      controlEvent(JSON.stringify(dialEnvelope()), { providerSource: true }),
+    );
+    await flushMicrotasks();
+
+    expect(dial).toHaveBeenCalledOnce();
+    expect(sentEnvelopes(ws)).toHaveLength(1);
+  });
+
   it.each([
     ["wrong channel", { channelId: WELLKNOWN_CH_ID_SIP }],
     ["wrong source subscriber", { fromSubscriber: "impersonator" }],
-    ["wrong stamped user", { fromUserId: "browser-user" }],
+    ["wrong stamped original user", { fromUserId: "browser-user" }],
+    ["wrong direct outer user", { outerUserId: "browser-user" }],
     ["another main incarnation", { toSubscriber: "main-1001" }],
   ])("drops a control event with %s", async (_name, overrides) => {
     const dial = vi.fn(async () => CALL_ID);
@@ -364,7 +391,11 @@ describe("sip-bot browser control", () => {
     const { ws } = setup(dial);
     for (const c2CEv of [null, "opaque", []]) {
       ws.receive({
-        from: { userId: SIP_BOT_USER_ID, userSessionId: "bot-session" },
+        from: {
+          userId: SIP_BOT_USER_ID,
+          userSessionId: "bot-session",
+          linkId: "bot-link",
+        },
         to: ENDPOINT,
         msgId: "malformed-c2c",
         c2CEv,

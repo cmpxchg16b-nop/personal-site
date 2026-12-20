@@ -11,7 +11,7 @@ signalling; business payloads and their direct flow control are not.
 | -------------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
 | Browser ↔ signalling server            | WebSocket `/api/ss/ws`, JSON `SignallingEvent`         | Registration, roaming, member/channel discovery, keepalive, SS ping/pong                                                |
 | Browser ↔ user SIP service             | The same `/api/ss/ws`, `c2CEv.opaque` in the invisible sip channel | External user-level SIP service in the independent `sip` subcommand; the main process relays the opaque string without interpreting it (see [tunnel design](user-sip-tunnel-design.md)) |
-| Provider ↔ terminals                   | `broadcast.arp` on the same WS path                    | Layer-3 `(channelId,subscriberId)` → layer-2 `EPAddr`; the Switch floods requests and never answers                      |
+| Provider ↔ terminals                   | `broadcast.arp` on the same WS path, outer L2 flood    | Layer-3 `(channelId,subscriberId)` → layer-2 `EPAddr`; the Switch floods only the explicit flood address and never answers |
 | Browser ↔ browser                      | The same SS WebSocket relay, `c2CEv`                   | SDP offer/answer, Trickle ICE, ICE-restart request, SIP-subset call dialog, call-status amendments                      |
 | Browser ↔ echo/music bot              | Exactly the same WS c2c relay                          | Ordinary authenticated `HeadlessRTCClient` call/negotiation paths                                                       |
 | Browser ↔ sip-bot                     | Main-channel dcmsg + `c2CEv.opaque`                    | Chat commands plus direct `browser.dial` / bot-call DTMF control; no external SIP or RTP in the bot                    |
@@ -26,30 +26,46 @@ signalling; business payloads and their direct flow control are not.
 
 ## WebSocket wire protocol
 
-Every SS message is a JSON `SignallingEvent` with `from`, `to`, `msgId`,
-optional `inReplyTo`, and one of `c2SEv`, `s2CEv`, `c2CEv`, `broadcast`.
+Every SS message is a JSON `SignallingEvent` with `from`, `to`, required `ttl`,
+`msgId`, optional `inReplyTo`, and one of `c2SEv`, `s2CEv`, `c2CEv`,
+`broadcast`, `icmp`. `EPAddr{}` is the unknown L2 address;
+`{serviceId:"ff:ff:ff:ff:ff:ff",linkId:"ff:ff:ff:ff:ff:ff"}` is the reserved L2 flood address. Complete
+user/session/link and service/link addresses are independent, one-Port CAM keys.
 
 The first server frame on every connection is an endpoint hello:
 `s2CEv.endpoint` and the envelope `to` both carry the authenticated
-`{userId,userSessionId}` of that exact connection. Browser and Go transports
-validate it before registration. Thereafter they accept c2c/s2c only when the
-envelope's complete destination pair matches; this is mandatory when the
-server's opt-in `unknownMessageFlood` mode lets a CAM miss reach every
-connection. Browser identity is also cached in localStorage as a non-
+`{userId,userSessionId,linkId}` of that exact connection. Browser and Go transports
+validate it before registration. Thereafter they accept unicast c2c/s2c/ICMP
+only when the complete destination `EPAddr` matches; explicit L2 flood reaches
+L3 consumers for their own inner-L3 filtering. Unknown L2 unicast destinations
+are always dropped by the Switch, never flooded. Browser identity is also cached in localStorage as a non-
 authoritative pre-dial hint, replaced by every valid hello and cleared on
 401/logout. Both transports also learn the Provider's own address from hello's
 `from`; ordinary outbound events with an empty `to` use that learned address.
 Go transports learn afresh from every connection's hello.
 
 ARP uses the top-level `broadcast` slot. On a layer-3 destination cache miss,
-the Provider emits `broadcast.arp {operation:"request",channelId,subscriberId}`.
-The Switch floods it without answering. Only the matching terminal replies
-with the same tuple, `operation:"reply"`, and its `epAddr`; the Provider then
-learns the mapping and releases queued c2c events. See
+the Provider emits an outer-flood `broadcast.arp` request with the target tuple,
+its own `epAddr`, and empty sender-L3 fields. Only the matching terminal replies
+directly to the request's outer source. A reply exchanges target/sender fields:
+`senderChannelId/senderSubscriberId` name the answering terminal and `epAddr`
+its L2 address. The Provider learns that mapping and releases queued c2c events.
+Switch DAI can validate the sender L3/L2/Port tuple on untrusted ports. See
 [Signalling addressing design](signalling-addressing-design.md).
 
+Locally originated events start with TTL 64. A Provider routing hop rewrites
+the outer `from` to its own address and decrements TTL once; direct L2 switching
+does neither. Every L3 endpoint drops an input with TTL zero and, except for
+another ICMP event, an L2 flood, or an unusable source, returns a fresh
+`icmp.error {type:11,code:0,message,original:{msgId,from,to,ttl}}`. The quoted
+header carries no application payload, and `original.msgId` rather than outer
+`inReplyTo` correlates this asynchronous error. Provider-local replies use the
+observed input L2 source directly, with fresh TTL and no new ARP exchange.
+
 The WebRTC/call `c2CEv` addressing fields are `channelId`, `fromSubscriber`
-and `toSubscriber`. Its payload alternatives include:
+and `toSubscriber`. Required `fromUserId` is stamped from the authenticated
+session at WS ingress and preserved by routers; it identifies the original user
+for authorization after the outer L2 source becomes the Provider. Its payload alternatives include:
 
 - `sessionDesc {type,sdp}` — SDP offer/answer and renegotiation;
 - `rtcICECandidate` — Trickle ICE, including end-of-candidates;

@@ -65,10 +65,11 @@ type Conn struct {
 	cfg    Config
 	logger *slog.Logger
 
-	mu    sync.Mutex
-	self  ss.SubscriberId
-	out   chan<- *ss.SignallingEvent
-	newID func() string
+	mu       sync.Mutex
+	self     ss.SubscriberId
+	provider ss.EPAddr
+	out      chan<- *ss.SignallingEvent
+	newID    func() string
 }
 
 func NewConn(cfg Config) *Conn {
@@ -189,12 +190,25 @@ func (c *Conn) register(ctx context.Context, toSS chan<- *ss.SignallingEvent, fr
 			if !ok {
 				return "", nil, errors.New("sip-bot bridge input ended before registration")
 			}
+			if ev.TTL == 0 {
+				if report := ss.NewICMPTimeExceeded(ev, ev.To); report != nil {
+					select {
+					case toSS <- report:
+					case <-ctx.Done():
+						return "", nil, ctx.Err()
+					}
+				}
+				continue
+			}
 			if ev.S2CEv == nil || ev.InReplyTo == nil || *ev.InReplyTo != msgID {
 				if ev.C2CEv != nil || ev.Broadcast != nil {
 					buffered = append(buffered, ev)
 				}
 				continue
 			}
+			c.mu.Lock()
+			c.provider = ev.From
+			c.mu.Unlock()
 			if result := ev.S2CEv.RegisterResult; result != nil {
 				if result.ChannelId != c.cfg.ChannelID || result.SubscriberId != c.cfg.SelfID {
 					return "", nil, fmt.Errorf("sip-bot bridge registered as (%q,%q), want (%q,%q); check the token subject",
@@ -213,6 +227,12 @@ func (c *Conn) handleInbound(ctx context.Context, ev *ss.SignallingEvent, handle
 	if ev == nil {
 		return nil
 	}
+	if ev.TTL == 0 {
+		if report := ss.NewICMPTimeExceeded(ev, ev.To); report != nil {
+			return c.write(ctx, report)
+		}
+		return nil
+	}
 	if ev.Broadcast != nil && ev.Broadcast.ARP != nil {
 		arp := ev.Broadcast.ARP
 		if arp.Operation != ss.ARPOperationRequest || arp.ChannelId != c.cfg.ChannelID || arp.SubscriberId != self {
@@ -220,7 +240,9 @@ func (c *Conn) handleInbound(ctx context.Context, ev *ss.SignallingEvent, handle
 		}
 		inReplyTo := ev.MsgId
 		return c.write(ctx, &ss.SignallingEvent{To: ev.From, MsgId: ss.MsgId(c.newID()), InReplyTo: &inReplyTo,
-			Broadcast: &ss.BroadcastEv{ARP: &ss.ARPEv{Operation: ss.ARPOperationReply, ChannelId: arp.ChannelId, SubscriberId: arp.SubscriberId}}})
+			Broadcast: &ss.BroadcastEv{ARP: &ss.ARPEv{Operation: ss.ARPOperationReply,
+				ChannelId: arp.SenderChannelId, SubscriberId: arp.SenderSubscriberId,
+				SenderChannelId: arp.ChannelId, SenderSubscriberId: arp.SubscriberId}}})
 	}
 	if ev.S2CEv != nil && ev.S2CEv.Err != nil && ev.InReplyTo != nil {
 		code := ev.S2CEv.Err.ErrorCode
@@ -230,8 +252,12 @@ func (c *Conn) handleInbound(ctx context.Context, ev *ss.SignallingEvent, handle
 		}
 	}
 	c2c := ev.C2CEv
+	c.mu.Lock()
+	provider := c.provider
+	c.mu.Unlock()
 	if c2c == nil || c2c.ChannelId != c.cfg.ChannelID || c2c.ToSubscriber != self ||
-		c2c.FromSubscriber != c.cfg.PeerSubscriberID || ev.From.UserId != c.cfg.PeerUserID || ev.From.UserSessionId == "" {
+		c2c.FromSubscriber != c.cfg.PeerSubscriberID || c2c.FromUserId != c.cfg.PeerUserID ||
+		((provider.IsZero() || ev.From != provider) && (ev.From.UserId != c.cfg.PeerUserID || ev.From.UserSessionId == "")) {
 		return nil
 	}
 	if c2c.Ping != nil {
@@ -245,7 +271,7 @@ func (c *Conn) handleInbound(ctx context.Context, ev *ss.SignallingEvent, handle
 		c.logger.Warn("sip-bot bridge dropped an invalid envelope", "err", err)
 		return nil
 	}
-	handler(ctx, Message{FromUserID: ev.From.UserId, FromSubscriber: c2c.FromSubscriber, Envelope: envelope})
+	handler(ctx, Message{FromUserID: c2c.FromUserId, FromSubscriber: c2c.FromSubscriber, Envelope: envelope})
 	return nil
 }
 

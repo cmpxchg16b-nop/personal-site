@@ -3,6 +3,7 @@ package websocket_ss
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -14,9 +15,11 @@ import (
 // authenticated identity is injected at construction; every inbound packet is
 // deep-copied and normalized here before the Handler or Switch can forward it.
 type WebSocketPort struct {
-	remote string
-	conn   *websocket.Conn
-	queue  chan *ss.SignallingEvent
+	remote    string
+	conn      *websocket.Conn
+	queue     chan *ss.SignallingEvent
+	done      chan struct{}
+	closeOnce sync.Once
 
 	identity ss.EPAddr
 	username string
@@ -40,10 +43,14 @@ func NewWebSocketPort(raw *websocket.Conn, identity ss.EPAddr, username string, 
 	if writeTimeout <= 0 {
 		writeTimeout = DefaultWriteTimeout
 	}
+	if identity.LinkId == "" {
+		identity.LinkId = ss.NewLinkId()
+	}
 	return &WebSocketPort{
 		remote:               remote,
 		conn:                 raw,
 		queue:                make(chan *ss.SignallingEvent, connQueueBufferSize),
+		done:                 make(chan struct{}),
 		identity:             identity,
 		username:             username,
 		identitySubscriberID: identitySubscriberID,
@@ -54,6 +61,7 @@ func NewWebSocketPort(raw *websocket.Conn, identity ss.EPAddr, username string, 
 
 // Endpoint returns the immutable identity injected by the Handler.
 func (p *WebSocketPort) Endpoint() ss.EPAddr { return p.identity }
+func (p *WebSocketPort) LinkId() ss.LinkId   { return p.identity.LinkId }
 
 // EnqueueHello queues the connection-local hello before either pump starts.
 func (p *WebSocketPort) EnqueueHello(ev *ss.SignallingEvent) { p.queue <- ev }
@@ -70,13 +78,9 @@ func (p *WebSocketPort) Normalize(ev *ss.SignallingEvent) *ss.SignallingEvent {
 	out := ev.DeepCopy()
 	out.From = p.identity
 	if out.Broadcast != nil && out.Broadcast.ARP != nil {
-		switch out.Broadcast.ARP.Operation {
-		case ss.ARPOperationRequest:
-			out.Broadcast.ARP.EPAddr = nil
-		case ss.ARPOperationReply:
-			addr := p.identity
-			out.Broadcast.ARP.EPAddr = &addr
-		}
+		// Both requests and replies carry the sender's authenticated L2 address.
+		addr := p.identity
+		out.Broadcast.ARP.EPAddr = &addr
 	}
 	out.S2CEv = nil
 	if out.C2SEv != nil && out.C2SEv.Register != nil {
@@ -87,6 +91,9 @@ func (p *WebSocketPort) Normalize(ev *ss.SignallingEvent) *ss.SignallingEvent {
 	}
 	if out.C2CEv != nil && ss.IsIdentityChannel(out.C2CEv.ChannelId) {
 		out.C2CEv.FromSubscriber = p.identitySubscriberID
+	}
+	if out.C2CEv != nil {
+		out.C2CEv.FromUserId = p.identity.UserId
 	}
 	return out
 }
@@ -127,6 +134,13 @@ func (p *WebSocketPort) RunInput(ctx context.Context, sw *Switch) {
 // per-connection queue reports failure so the switch can drop the slow port.
 func (p *WebSocketPort) Send(_ context.Context, ev *ss.SignallingEvent) bool {
 	select {
+	case <-p.done:
+		return false
+	default:
+	}
+	select {
+	case <-p.done:
+		return false
 	case p.queue <- ev:
 		return true
 	default:
@@ -141,10 +155,9 @@ func (p *WebSocketPort) WritePump(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case ev, ok := <-p.queue:
-			if !ok {
-				return
-			}
+		case <-p.done:
+			return
+		case ev := <-p.queue:
 			data, err := json.Marshal(ev)
 			if err != nil {
 				continue
@@ -157,7 +170,12 @@ func (p *WebSocketPort) WritePump(ctx context.Context) {
 	}
 }
 
-// CloseQueue signals the write pump to close the raw WebSocket connection.
-func (p *WebSocketPort) CloseQueue() { close(p.queue) }
+// CloseQueue idempotently stops the write pump without closing the queue that
+// concurrent snapshot senders may still be selecting on.
+func (p *WebSocketPort) CloseQueue() {
+	if p.done != nil {
+		p.closeOnce.Do(func() { close(p.done) })
+	}
+}
 
 var _ Port = (*WebSocketPort)(nil)

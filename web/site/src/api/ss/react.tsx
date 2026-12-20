@@ -45,6 +45,7 @@ import {
   type SSProxy,
 } from "./proxy";
 import {
+  DEFAULT_TTL,
   ErrorCode,
   WELLKNOWN_CH_ID_MAIN,
   type ChannelId,
@@ -370,7 +371,7 @@ async function registerSubscriber(
   await send({
     // `from` is populated server-side from the caller's session; so is
     // the registration's username — the wire value is ignored.
-    from: {},
+    from: {}, ttl: DEFAULT_TTL,
     to: {},
     msgId,
     c2SEv: {
@@ -439,7 +440,7 @@ async function listChannels(
   );
   await send({
     // `from` is populated server-side from the caller's session.
-    from: {},
+    from: {}, ttl: DEFAULT_TTL,
     to: {},
     msgId: listMsgId,
     c2SEv: { listChannels: {} },
@@ -488,7 +489,7 @@ async function listChannel(
     CHANNEL_LIST_TIMEOUT_MS,
   );
   await send({
-    from: {},
+    from: {}, ttl: DEFAULT_TTL,
     to: {},
     msgId: profileMsgId,
     c2SEv: { channelProfileQuery: { channelId } },
@@ -508,7 +509,7 @@ async function listChannel(
       ev.s2CEv?.channelMbsListResult?.hasMore === false,
   );
   await send({
-    from: {},
+    from: {}, ttl: DEFAULT_TTL,
     to: {},
     msgId: mbsMsgId,
     c2SEv: { listChannelMembers: { channelId } },
@@ -525,7 +526,7 @@ async function listChannel(
       const msgId = crypto.randomUUID();
       const replyPromise = awaitReplyOn(read(), msgId, CHANNEL_LIST_TIMEOUT_MS);
       await send({
-        from: {},
+        from: {}, ttl: DEFAULT_TTL,
         to: {},
         msgId,
         c2SEv: { userProfileQuery: { subscriberId, channelId } },
@@ -737,7 +738,7 @@ export function useSignalling(): SignallingState {
       const seq = nextSeq;
       const ping: SignallingEvent = {
         // `from` is populated server-side from the caller's session.
-        from: {},
+        from: {}, ttl: DEFAULT_TTL,
         to: {},
         msgId,
         c2SEv: { ping: { pingId, sequenceNumber: seq, ackSequenceNumber: 0 } },
@@ -774,16 +775,18 @@ export function useSignalling(): SignallingState {
             arp.subscriberId === currentSubscription.subscriberId
           ) {
             const reply: SignallingEvent = {
-              from: {},
+              from: {}, ttl: DEFAULT_TTL,
               to: ev.from,
               msgId: crypto.randomUUID(),
               inReplyTo: ev.msgId,
               broadcast: {
                 arp: {
                   operation: "reply",
-                  channelId: arp.channelId,
-                  subscriberId: arp.subscriberId,
-                  epAddr: { ...proxy.identity },
+                  channelId: arp.senderChannelId ?? "",
+                  subscriberId: arp.senderSubscriberId ?? "",
+                  senderChannelId: arp.channelId,
+                  senderSubscriberId: arp.subscriberId,
+                  epAddr: { ...proxy.endpoint },
                 },
               },
             };
@@ -935,7 +938,7 @@ export function useSignalling(): SignallingState {
         writer
           .write({
             // `from` is populated server-side from the caller's session.
-            from: {},
+            from: {}, ttl: DEFAULT_TTL,
             to: {},
             msgId,
             c2SEv: {

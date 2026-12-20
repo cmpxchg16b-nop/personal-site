@@ -4,6 +4,7 @@ import type { EndpointIdentity } from "./identity";
 import { SS_IDENTITY_STORAGE_KEY } from "./identity";
 import { closeSSProxy, getSSProxy, type SSProxy } from "./proxy";
 import {
+  L2_FLOOD_ADDRESS,
   WELLKNOWN_SVC_ID_SS,
   type EPAddr,
   type SignallingEvent,
@@ -12,6 +13,11 @@ import {
 const identity: EndpointIdentity = {
   userId: "user",
   userSessionId: "session",
+};
+const ENDPOINT: EPAddr = { ...identity, linkId: "browser-link" };
+const PROVIDER: EPAddr = {
+  serviceId: WELLKNOWN_SVC_ID_SS,
+  linkId: "provider-link",
 };
 
 class MockWebSocket {
@@ -70,12 +76,13 @@ function stubStorage(initial?: EndpointIdentity) {
 }
 
 function hello(
-  endpoint: EndpointIdentity = identity,
+  endpoint: EPAddr = ENDPOINT,
   to: EPAddr = endpoint,
 ): SignallingEvent {
   return {
-    from: { serviceId: WELLKNOWN_SVC_ID_SS },
+    from: PROVIDER,
     to,
+    ttl: 64,
     msgId: "hello-message",
     s2CEv: { endpoint },
   };
@@ -83,11 +90,13 @@ function hello(
 
 function c2c(to: EPAddr | undefined, msgId: string): unknown {
   return {
-    from: { userId: "peer", userSessionId: "peer-session" },
+    from: { userId: "peer", userSessionId: "peer-session", linkId: "peer-link" },
     to,
+    ttl: 64,
     msgId,
     c2CEv: {
       channelId: "channel",
+      fromUserId: "peer",
       fromSubscriber: "1001",
       toSubscriber: "1000",
       ping: { pingId: "peer-ping", sequenceNumber: 1, ackSequenceNumber: 0 },
@@ -97,8 +106,9 @@ function c2c(to: EPAddr | undefined, msgId: string): unknown {
 
 function s2c(to: EPAddr | undefined, msgId: string): unknown {
   return {
-    from: { serviceId: WELLKNOWN_SVC_ID_SS },
+    from: PROVIDER,
     to,
+    ttl: 64,
     msgId,
     s2CEv: {
       pong: { pingId: "ping", sequenceNumber: 1, ackSequenceNumber: 2 },
@@ -130,7 +140,7 @@ async function openAttempt() {
 }
 
 async function connect(
-  endpoint: EndpointIdentity = identity,
+  endpoint: EPAddr = ENDPOINT,
   from?: EPAddr,
 ) {
   const attempt = await openAttempt();
@@ -157,14 +167,24 @@ describe("endpoint hello", () => {
   it("uses the first-frame server identity over the cached hint", async () => {
     const cached = { userId: "cached-user", userSessionId: "cached-session" };
     const storage = stubStorage(cached);
-    const server = { userId: "server-user", userSessionId: "server-session" };
+    const server = {
+      userId: "server-user",
+      userSessionId: "server-session",
+      linkId: "server-link",
+    };
     const { proxy } = await connect(server);
+    const serverIdentity = {
+      userId: server.userId,
+      userSessionId: server.userSessionId,
+    };
 
     expect(storage.getItem).toHaveBeenCalledWith(SS_IDENTITY_STORAGE_KEY);
-    expect(proxy.identity).toEqual(server);
+    expect(proxy.identity).toEqual(serverIdentity);
+    expect(proxy.endpoint).toEqual(server);
     expect(Object.isFrozen(proxy.identity)).toBe(true);
+    expect(Object.isFrozen(proxy.endpoint)).toBe(true);
     expect(JSON.parse(storage.values.get(SS_IDENTITY_STORAGE_KEY)!)).toEqual(
-      server,
+      serverIdentity,
     );
   });
 
@@ -177,9 +197,13 @@ describe("endpoint hello", () => {
   });
 
   it("accepts a custom provider with a non-empty service id", async () => {
-    const { proxy } = await connect(identity, { serviceId: "custom-provider" });
+    const { proxy } = await connect(ENDPOINT, {
+      serviceId: "custom-provider",
+      linkId: "custom-provider-link",
+    });
 
     expect(proxy.identity).toEqual(identity);
+    expect(proxy.endpoint).toEqual(ENDPOINT);
     expect(proxy.destroyed).toBe(false);
   });
 
@@ -221,22 +245,29 @@ describe("endpoint hello", () => {
   const invalidHellos: Array<[string, () => unknown]> = [
     ["missing source service", () => ({ ...hello(), from: {} })],
     ["empty source service", () => ({ ...hello(), from: { serviceId: "" } })],
+    [
+      "missing source link",
+      () => ({ ...hello(), from: { serviceId: WELLKNOWN_SVC_ID_SS } }),
+    ],
     ["empty message id", () => ({ ...hello(), msgId: "" })],
     ["missing endpoint", () => ({ ...hello(), s2CEv: {} })],
+    ["missing endpoint link", () => ({ ...hello(), s2CEv: { endpoint: identity } })],
     [
       "half endpoint",
       () => ({ ...hello(), s2CEv: { endpoint: { userId: "user" } } }),
     ],
-    ["half to address", () => hello(identity, { userId: "user" })],
+    ["half to address", () => hello(ENDPOINT, { userId: "user" })],
+    ["missing to link", () => hello(ENDPOINT, identity)],
     [
       "to/payload mismatch",
       () =>
-        hello(identity, {
+        hello(ENDPOINT, {
           userId: "user",
           userSessionId: "different-session",
+          linkId: "different-link",
         }),
     ],
-    ["ordinary event before hello", () => s2c(identity, "ordinary-first")],
+    ["ordinary event before hello", () => s2c(ENDPOINT, "ordinary-first")],
   ];
 
   it.each(invalidHellos)("rejects and closes on %s", async (_name, make) => {
@@ -278,11 +309,14 @@ describe("endpoint hello", () => {
 
 describe("learned provider routing", () => {
   it("fills empty c2s and c2c destinations with the hello source", async () => {
-    const provider = { serviceId: "custom-provider" };
-    const { ws, proxy } = await connect(identity, provider);
+    const provider = {
+      serviceId: "custom-provider",
+      linkId: "custom-provider-link",
+    };
+    const { ws, proxy } = await connect(ENDPOINT, provider);
     const writer = proxy.getWriteStream().getWriter();
     const c2sEvent: SignallingEvent = {
-      from: {},
+      from: {}, ttl: 64,
       to: {},
       msgId: "c2s",
       c2SEv: {
@@ -290,11 +324,12 @@ describe("learned provider routing", () => {
       },
     };
     const c2cEvent: SignallingEvent = {
-      from: {},
+      from: {}, ttl: 64,
       to: {},
       msgId: "c2c",
       c2CEv: {
         channelId: "channel",
+        fromUserId: "",
         fromSubscriber: "1000",
         toSubscriber: "1001",
       },
@@ -313,13 +348,14 @@ describe("learned provider routing", () => {
   });
 
   it("preserves an explicit destination", async () => {
-    const { ws, proxy } = await connect(identity, {
+    const { ws, proxy } = await connect(ENDPOINT, {
       serviceId: "custom-provider",
+      linkId: "custom-provider-link",
     });
     const writer = proxy.getWriteStream().getWriter();
     const event: SignallingEvent = {
-      from: {},
-      to: { serviceId: "explicit-provider" },
+      from: {}, ttl: 64,
+      to: { serviceId: "explicit-provider", linkId: "explicit-provider-link" },
       msgId: "explicit",
       c2SEv: {
         ping: { pingId: "p", sequenceNumber: 1, ackSequenceNumber: 0 },
@@ -331,29 +367,53 @@ describe("learned provider routing", () => {
     expect(JSON.parse(ws.sent[0])).toEqual(event);
     writer.releaseLock();
   });
+
+  it("applies the origin TTL only at the transport boundary", async () => {
+    const { ws, proxy } = await connect();
+    const event = {
+      from: {},
+      to: {},
+      msgId: "default-ttl",
+      c2SEv: { ping: { pingId: "p", sequenceNumber: 1, ackSequenceNumber: 0 } },
+    } as SignallingEvent;
+    proxy.sendNow(event);
+    expect(JSON.parse(ws.sent[0]).ttl).toBe(64);
+    expect(event.ttl).toBeUndefined();
+  });
 });
 
 describe("recipient filtering and fan-out", () => {
-  it("drops foreign, empty, and half-addressed c2c/s2c events", async () => {
+  it("drops foreign, different-link, empty, and half-addressed c2c/s2c events", async () => {
     const { ws, proxy } = await connect();
     const reader = proxy.getReadStream().getReader();
-    const foreign: EPAddr = { userId: "other", userSessionId: "other-session" };
+    const foreign: EPAddr = {
+      userId: "other",
+      userSessionId: "other-session",
+      linkId: "foreign-link",
+    };
     const otherSession: EPAddr = {
       userId: identity.userId,
       userSessionId: "other-session",
+      linkId: "other-session-link",
     };
+    const otherLink: EPAddr = { ...ENDPOINT, linkId: "other-link" };
 
     ws.receiveJSON(c2c(foreign, "foreign-c2c"));
     ws.receiveJSON(s2c(foreign, "foreign-s2c"));
     ws.receiveJSON(c2c(otherSession, "other-session-c2c"));
     ws.receiveJSON(s2c(otherSession, "other-session-s2c"));
+    ws.receiveJSON(c2c(otherLink, "other-link-c2c"));
+    ws.receiveJSON(s2c(otherLink, "other-link-s2c"));
     ws.receiveJSON(c2c({}, "empty-c2c"));
     ws.receiveJSON(s2c({}, "empty-s2c"));
     ws.receiveJSON(c2c({ userId: identity.userId }, "half-c2c"));
     ws.receiveJSON(s2c({ userSessionId: identity.userSessionId }, "half-s2c"));
     ws.receiveJSON(c2c(undefined, "missing-c2c"));
     ws.receiveJSON(s2c(undefined, "missing-s2c"));
-    const own = c2c(identity, "own-after-foreign");
+    ws.receiveJSON(
+      c2c({ ...ENDPOINT, serviceId: "unexpected" }, "mixed-address"),
+    );
+    const own = c2c(ENDPOINT, "own-after-foreign");
     ws.receiveJSON(own);
 
     const first = await reader.read();
@@ -362,16 +422,80 @@ describe("recipient filtering and fan-out", () => {
     await reader.cancel();
   });
 
+  it("drops TTL-zero input once and returns a quoted ICMP error", async () => {
+    const { ws, proxy } = await connect();
+    const first = proxy.getReadStream().getReader();
+    const second = proxy.getReadStream().getReader();
+    const expired = { ...(c2c(ENDPOINT, "expired") as SignallingEvent), ttl: 0 };
+
+    ws.receiveJSON(expired);
+
+    expect(ws.sent).toHaveLength(1); // shared L3 ingress, not one error per reader
+    const report = JSON.parse(ws.sent[0]) as SignallingEvent;
+    expect(report).toMatchObject({
+      to: expired.from,
+      ttl: 64,
+      icmp: {
+        error: {
+          type: 11,
+          code: 0,
+          message: "time to live exceeded in transit",
+          original: {
+            msgId: expired.msgId,
+            from: expired.from,
+            to: expired.to,
+            ttl: 0,
+          },
+        },
+      },
+    });
+    expect(report.msgId).not.toBe(expired.msgId);
+    expect(report.inReplyTo).toBeUndefined();
+    const live = c2c(ENDPOINT, "live-after-expired");
+    ws.receiveJSON(live);
+    expect((await first.read()).value).toEqual(live);
+    expect((await second.read()).value).toEqual(live);
+    await first.cancel();
+    await second.cancel();
+  });
+
+  it("suppresses ICMP recursion and L2-flood amplification", async () => {
+    const { ws, proxy } = await connect();
+    const expired = c2c(ENDPOINT, "unused") as SignallingEvent;
+    ws.receiveJSON({
+      ...expired,
+      ttl: 0,
+      to: L2_FLOOD_ADDRESS,
+    });
+    ws.receiveJSON({ ...expired, ttl: 0, icmp: { error: {} } });
+    ws.receiveJSON({ ...expired, ttl: 0, from: {} });
+    // Missing TTL is not a legacy exception in this wire version.
+    const missing = c2c(ENDPOINT, "missing-ttl") as Record<string, unknown>;
+    delete missing.ttl;
+    ws.receiveJSON(missing);
+
+    expect(ws.sent).toHaveLength(1);
+    expect((JSON.parse(ws.sent[0]) as SignallingEvent).icmp?.error?.original.msgId).toBe(
+      "missing-ttl",
+    );
+    await proxy.getReadStream().cancel();
+  });
+
   it("replays early self c2c once to the peer demux reader", async () => {
     const { ws, proxy } = await connect();
-    const first = c2c(identity, "early-before-readers");
-    ws.receiveJSON(c2c({ userId: "other", userSessionId: "other" }, "foreign"));
+    const first = c2c(ENDPOINT, "early-before-readers");
+    ws.receiveJSON(
+      c2c(
+        { userId: "other", userSessionId: "other", linkId: "foreign-link" },
+        "foreign",
+      ),
+    );
     ws.receiveJSON(first);
 
     // A ping/registration reader does not claim the peer backlog. An event that
     // arrives now is both live to that reader and retained for the peer demux.
     const ordinary = proxy.getReadStream().getReader();
-    const second = c2c(identity, "early-after-ordinary-reader");
+    const second = c2c(ENDPOINT, "early-after-ordinary-reader");
     ws.receiveJSON(second);
 
     // StrictMode may cancel the first effect's reader before its pending read
@@ -394,7 +518,7 @@ describe("recipient filtering and fan-out", () => {
     const laterReader = proxy
       .getReadStream({ replayEarlyC2C: true })
       .getReader();
-    const live = c2c(identity, "live-after-replay");
+    const live = c2c(ENDPOINT, "live-after-replay");
     ws.receiveJSON(live);
     expect((await demux.read()).value).toEqual(live);
     expect((await laterReader.read()).value).toEqual(live);
@@ -411,8 +535,8 @@ describe("recipient filtering and fan-out", () => {
     ws.receive("not-json");
     ws.receive(new Uint8Array([1, 2, 3]));
 
-    const ownC2C = c2c(identity, "own-c2c");
-    const ownS2C = s2c(identity, "own-s2c");
+    const ownC2C = c2c(ENDPOINT, "own-c2c");
+    const ownS2C = s2c(ENDPOINT, "own-s2c");
     ws.receiveJSON(ownC2C);
     ws.receiveJSON(ownS2C);
     for (const expected of [ownC2C, ownS2C]) {

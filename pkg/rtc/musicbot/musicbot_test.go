@@ -82,7 +82,7 @@ type clientTestNet struct {
 	provOut chan *ss.SignallingEvent
 
 	mu     sync.Mutex
-	routes map[ss.UserId]chan *ss.SignallingEvent
+	routes map[ss.EPAddr]chan *ss.SignallingEvent
 }
 
 // newClientTestNet starts the provider (with the given subscriber aging)
@@ -91,11 +91,13 @@ func newClientTestNet(t *testing.T, aging time.Duration) *clientTestNet {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	net := &clientTestNet{
-		ctx:     ctx,
-		prov:    ss.NewSimpleOnMemorySSProviderWithAging(ss.EPAddr{}, aging),
+		ctx: ctx,
+		prov: ss.NewSimpleOnMemorySSProviderWithAging(ss.EPAddr{
+			ServiceId: "rtc-musicbot-test-provider", LinkId: "rtc-musicbot-test-provider-link",
+		}, aging),
 		provIn:  make(chan *ss.SignallingEvent, 64),
 		provOut: make(chan *ss.SignallingEvent, 64),
-		routes:  map[ss.UserId]chan *ss.SignallingEvent{},
+		routes:  map[ss.EPAddr]chan *ss.SignallingEvent{},
 	}
 	go net.prov.Run(ctx, net.provIn, net.provOut)
 	t.Cleanup(net.prov.Shutdown)
@@ -119,7 +121,7 @@ func newClientTestNet(t *testing.T, aging time.Duration) *clientTestNet {
 				continue
 			}
 			net.mu.Lock()
-			route := net.routes[ev.To.UserId]
+			route := net.routes[ev.To]
 			net.mu.Unlock()
 			if route == nil {
 				continue
@@ -143,11 +145,13 @@ func newClientTestNet(t *testing.T, aging time.Duration) *clientTestNet {
 // connect attaches one client identity to the net and returns the channel
 // pair the client Runs on: (client → server, server → client).
 func (net *clientTestNet) connect(name string) (toSS chan<- *ss.SignallingEvent, fromSS <-chan *ss.SignallingEvent) {
-	addr := ss.EPAddr{UserId: ss.UserId("u-" + name), UserSessionId: ss.UserSessionId("s-" + name)}
+	addr := ss.EPAddr{
+		UserId: ss.UserId("u-" + name), UserSessionId: ss.UserSessionId("s-" + name), LinkId: ss.NewLinkId(),
+	}
 	to := make(chan *ss.SignallingEvent, 64)
 	from := make(chan *ss.SignallingEvent, 64)
 	net.mu.Lock()
-	net.routes[addr.UserId] = from
+	net.routes[addr] = from
 	net.mu.Unlock()
 	go func() {
 		for {
@@ -158,6 +162,12 @@ func (net *clientTestNet) connect(name string) (toSS chan<- *ss.SignallingEvent,
 				}
 				ev = ev.DeepCopy()
 				ev.From = addr // populated server-side on the real transport
+				if ev.TTL == 0 {
+					ev.TTL = ss.DefaultTTL
+				}
+				if ev.C2CEv != nil {
+					ev.C2CEv.FromUserId = addr.UserId
+				}
 				if (ev.C2SEv != nil || ev.C2CEv != nil) && ev.To == (ss.EPAddr{}) {
 					ev.To = net.prov.EPAddr()
 				}

@@ -180,8 +180,11 @@ func newSSTestNet(t *testing.T, subA, subB ss.SubscriberId) *ssTestNet {
 	newClient := func(self, peer ss.SubscriberId) *testClient {
 		t.Helper()
 		c := &testClient{
-			sub:    self,
-			addr:   ss.EPAddr{UserId: ss.UserId("u-" + string(self)), UserSessionId: ss.UserSessionId("s-" + string(self))},
+			sub: self,
+			addr: ss.EPAddr{
+				UserId: ss.UserId("u-" + string(self)), UserSessionId: ss.UserSessionId("s-" + string(self)),
+				LinkId: ss.LinkId("link-" + string(self)),
+			},
 			toSS:   make(chan *ss.SignallingEvent, 16),
 			fromSS: make(chan *ss.SignallingEvent, 16),
 			local:  map[string]*webrtc.DataChannel{},
@@ -217,14 +220,16 @@ func newSSTestNet(t *testing.T, subA, subB ss.SubscriberId) *ssTestNet {
 		provOut: make(chan *ss.SignallingEvent, 16),
 	}
 
-	provider := ss.NewSimpleOnMemorySSProvider(ss.EPAddr{})
+	provider := ss.NewSimpleOnMemorySSProvider(ss.EPAddr{
+		ServiceId: "rtc-negotiate-test-provider", LinkId: "rtc-negotiate-test-provider-link",
+	})
 	go provider.Run(ctx, net.provIn, net.provOut)
 	t.Cleanup(provider.Shutdown)
 	t.Cleanup(cancel)
 
 	// Provider outbound → the addressed client. Both clients exist
 	// before this goroutine starts, so the map need not be guarded.
-	byUser := map[ss.UserId]*testClient{net.a.addr.UserId: net.a, net.b.addr.UserId: net.b}
+	byAddr := map[ss.EPAddr]*testClient{net.a.addr: net.a, net.b.addr: net.b}
 	bySubscriber := map[ss.SubscriberId]*testClient{net.a.sub: net.a, net.b.sub: net.b}
 	go func() {
 		for ev := range net.provOut {
@@ -240,13 +245,16 @@ func newSSTestNet(t *testing.T, subA, subB ss.SubscriberId) *ssTestNet {
 				case net.provIn <- &ss.SignallingEvent{
 					From:      addr,
 					To:        ev.From,
+					TTL:       ss.DefaultTTL,
 					MsgId:     newMsgId(),
 					InReplyTo: &inReplyTo,
 					Broadcast: &ss.BroadcastEv{ARP: &ss.ARPEv{
-						Operation:    ss.ARPOperationReply,
-						ChannelId:    arp.ChannelId,
-						SubscriberId: arp.SubscriberId,
-						EPAddr:       &addr,
+						Operation:          ss.ARPOperationReply,
+						ChannelId:          arp.SenderChannelId,
+						SubscriberId:       arp.SenderSubscriberId,
+						SenderChannelId:    arp.ChannelId,
+						SenderSubscriberId: arp.SubscriberId,
+						EPAddr:             &addr,
 					}},
 				}:
 				case <-ctx.Done():
@@ -254,7 +262,7 @@ func newSSTestNet(t *testing.T, subA, subB ss.SubscriberId) *ssTestNet {
 				}
 				continue
 			}
-			c, ok := byUser[ev.To.UserId]
+			c, ok := byAddr[ev.To]
 			if !ok {
 				continue
 			}
@@ -273,6 +281,12 @@ func newSSTestNet(t *testing.T, subA, subB ss.SubscriberId) *ssTestNet {
 			for ev := range c.toSS {
 				ev = ev.DeepCopy()
 				ev.From = c.addr
+				if ev.TTL == 0 {
+					ev.TTL = ss.DefaultTTL
+				}
+				if ev.C2CEv != nil {
+					ev.C2CEv.FromUserId = c.addr.UserId
+				}
 				select {
 				case net.provIn <- ev:
 				case <-ctx.Done():

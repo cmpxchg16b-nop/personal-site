@@ -37,9 +37,10 @@ A replacement socket goes through these steps:
 
 1. **Validate the connection endpoint before registration.** The server's first
    frame is an endpoint hello carrying the exact connection's
-   `(userId,userSessionId)`. The proxy uses it to reject any flooded c2c/s2c
-   addressed to another endpoint, and atomically replaces the browser's
-   localStorage hint. The same pair preserves the roaming behavior below; a
+   `(userId,userSessionId,linkId)`. The proxy uses the complete address to
+   reject another link's unicast traffic, but stores only the user/session pair
+   as its localStorage lifecycle hint. The same pair preserves roaming across
+   different linkIds; a
    changed pair instead clears retained registration, listing, peer sessions,
    and pre-registration offers/calls before starting a fresh subscriber
    incarnation. Logout/401 clears the cached pair and shuts down without an
@@ -53,6 +54,9 @@ channelId)` tuple, the SS accepts this as a roaming refresh. A new page load
    attempt times out or fails on an open socket, the retained incarnation is not
    cleared: the browser retries every **2 seconds**. Only an explicit
    `SubscriberIdIsRegistered` conflict abandons that id for a fresh incarnation.
+   The replacement linkId invalidates the old link's ARP resolution and Switch
+   source binding; old-link keepalive/activity cannot refresh or relay as the
+   new registration. The new link must answer ARP before routed c2c resumes.
 3. **Keep UI and WebRTC state.** The last confirmed identity and channel listing
    stay available while the socket is down and roaming registration is pending.
    Existing `RTCPeerConnection`s, their tracks and data channels, and the phone
@@ -106,7 +110,7 @@ otherwise the write pump could exit while `Run` stayed blocked forever and the
 outer reconnect loop never ran.
 
 Each Go transport also waits for the endpoint hello before starting its writer
-or forwarding business events, then applies the same destination-pair filter as
+  or forwarding business events, then applies the same complete-EPAddr filter as
 the browser. Eager CAM learning means a still-live old registration can produce
 c2c traffic before the new run's register reply: `HeadlessRTCClient` preserves
 those events in arrival order and replays them after the final subscriber id is
@@ -147,10 +151,9 @@ While that registration remains valid:
 
 - its profile can still be queried;
 - a same-tuple, same-id registration refreshes it;
-- a replacement connection's authenticated address is learned at upgrade,
-  before its endpoint hello, allowing replies and relays to reach it even before
-  the client sends its first message; source learning from inbound messages is
-  retained as well;
+- a replacement connection's new link is CAM-learned at upgrade before hello;
+  direct L2 traffic can use it, but Provider-routed c2c still requires the
+  same-id registration refresh and a fresh ARP resolution on that link;
 - peers do not see a membership leave/rejoin merely because the socket changed.
 
 Registration state is not durable. A server restart loses it, and a sufficiently

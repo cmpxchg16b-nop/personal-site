@@ -10,6 +10,7 @@ import {
   type UseExternalSIPResult,
 } from "./sip";
 import {
+  DEFAULT_TTL,
   WELLKNOWN_CH_ID_MAIN,
   type SignallingEvent,
   type SubscriberId,
@@ -206,7 +207,9 @@ export class SipBotControl {
       c2c.channelId !== WELLKNOWN_CH_ID_MAIN ||
       c2c.fromSubscriber !== SIP_BOT_SUBSCRIBER_ID ||
       c2c.toSubscriber !== subscriberId ||
-      event.from?.userId !== SIP_BOT_USER_ID ||
+      c2c.fromUserId !== SIP_BOT_USER_ID ||
+      (!this.proxy.isProviderSource(event.from) &&
+        event.from?.userId !== SIP_BOT_USER_ID) ||
       typeof c2c.opaque !== "string"
     ) {
       return;
@@ -268,12 +271,12 @@ export class SipBotControl {
     try {
       this.proxy.sendNow({
         // The relay stamps the outer source and validates the main subscriber.
-        from: {},
+        from: {}, ttl: DEFAULT_TTL,
         to: {},
         msgId: this.randomUUID(),
         c2CEv: {
           channelId: WELLKNOWN_CH_ID_MAIN,
-          fromSubscriber: subscriberId,
+          fromUserId: "", fromSubscriber: subscriberId,
           toSubscriber: SIP_BOT_SUBSCRIBER_ID,
           opaque: JSON.stringify(envelope),
         },

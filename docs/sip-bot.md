@@ -146,12 +146,12 @@ main 聊天 channel 的固定 subscriber 是 `sipbot`。`bot:sip` 是具有显�
 
 ### owner 来源
 
-owner 是主进程盖章的外层 `from.userId`（JWT subject），不是聊天 subscriber、email
+owner 是 WebSocket 入口盖章、Router 保留的 `c2CEv.fromUserId`（JWT subject），不是当前每跳外层 `from.userId`、聊天 subscriber、email
 形态的三层地址或 opaque 自报字段。HeadlessRTCClient 只从合法入站 c2c 学习它；尚未
 学习的 peer 为 unknown，命令 fail closed。
 
 为避免冒填 peer，普通 channel 的 c2c relay 现在要求源 subscriber 的注册绑定与外层
-`(userId,userSessionId)` 相同。identity channel 保留现有多 session 强校验。这个约束同时
+完整 EPAddr（含 linkId）相同。identity channel 按 link 保留多连接独立强校验。这个约束同时
 保护聊天 owner 委托和浏览器 bot 控制来源。
 
 ## 7. `sip-bot/v1` 协议摘要

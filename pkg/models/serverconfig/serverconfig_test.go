@@ -14,15 +14,15 @@ import (
 	"testing"
 )
 
-func TestUnknownMessageFloodParsing(t *testing.T) {
+func TestAllowFloodParsing(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		attribute string
 		want      bool
 	}{
-		{name: "default", want: false},
-		{name: "explicit false", attribute: ` unknownMessageFlood="false"`, want: false},
-		{name: "explicit true", attribute: ` unknownMessageFlood="true"`, want: true},
+		{name: "default", want: true},
+		{name: "explicit false", attribute: ` allowFlood="false"`, want: false},
+		{name: "explicit true", attribute: ` allowFlood="true"`, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "serverConfig.xml")
@@ -34,10 +34,39 @@ func TestUnknownMessageFloodParsing(t *testing.T) {
 			if err != nil {
 				t.Fatalf("LoadServerConfig: %v", err)
 			}
-			if cfg.UnknownMessageFlood != tc.want {
-				t.Fatalf("UnknownMessageFlood = %v, want %v", cfg.UnknownMessageFlood, tc.want)
+			got := cfg.AllowFlood == nil || *cfg.AllowFlood
+			if got != tc.want {
+				t.Fatalf("effective AllowFlood = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSwitchSecurityRequiresDHCPSnooping(t *testing.T) {
+	for _, attribute := range []string{` antiARPSpoof="true"`, ` sourceGuard="true"`} {
+		t.Run(attribute, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "serverConfig.xml")
+			doc := "<serverConfig" + attribute + "></serverConfig>"
+			if err := os.WriteFile(path, []byte(doc), 0o644); err != nil {
+				t.Fatalf("write the config: %v", err)
+			}
+			if _, err := LoadServerConfig(path); err == nil ||
+				!strings.Contains(err.Error(), "require dhcpSnooping") {
+				t.Fatalf("LoadServerConfig error = %v, want the snooping prerequisite", err)
+			}
+		})
+	}
+	for _, attribute := range []string{
+		` dhcpSnooping="true" antiARPSpoof="true" sourceGuard="true"`,
+		` dhcpSnooping="true" antiARPSpoof="false" sourceGuard="false"`,
+	} {
+		path := filepath.Join(t.TempDir(), "serverConfig.xml")
+		if err := os.WriteFile(path, []byte("<serverConfig"+attribute+"></serverConfig>"), 0o644); err != nil {
+			t.Fatalf("write the config: %v", err)
+		}
+		if _, err := LoadServerConfig(path); err != nil {
+			t.Fatalf("valid switch security config: %v", err)
+		}
 	}
 }
 

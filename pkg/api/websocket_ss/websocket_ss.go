@@ -65,14 +65,6 @@ type WebSocketSSHandler struct {
 	// request.
 	WriteTimeout time.Duration
 
-	// UnknownMessageFlood sends events with a complete but unlearned
-	// (user id, user session id) destination to every current connection.
-	// The default is false. Enable it only for diagnostics or trusted
-	// environments: flooding can disclose signalling data across sessions
-	// and multiplies outbound traffic. Incomplete destinations are always
-	// dropped, and known destinations are never flooded.
-	UnknownMessageFlood bool
-
 	sm           pkgsession.SessionManager
 	providerAddr ss.EPAddr
 	sw           *Switch
@@ -97,6 +89,14 @@ func NewWebSocketSSHandler(ctx context.Context, sw *Switch, sm pkgsession.Sessio
 		ctx:          ctx,
 		ingress:      make(chan hubNote, ingressBufferSize),
 		hubDone:      make(chan struct{}),
+	}
+	sw.OnRemoved = func(p Port) {
+		if c, ok := p.(*WebSocketPort); ok {
+			// The Switch detached this slow direct-forwarding destination.
+			// Reuse the hub's idempotent close path; RunInput's own close note
+			// may arrive later and finds no active connection.
+			h.note(hubNote{kind: noteClosed, conn: c})
+		}
 	}
 	go h.hub()
 	return h
@@ -124,13 +124,16 @@ func (h *WebSocketSSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return // the upgrader has already answered the request
 	}
-	endpoint := ss.EPAddr{UserId: userId, UserSessionId: sessionId}
+	// A raw connection is a new L1 attachment even when the authenticated
+	// user/session is unchanged. The linkId makes its complete EPAddr unique.
+	endpoint := ss.EPAddr{UserId: userId, UserSessionId: sessionId, LinkId: ss.NewLinkId()}
 	c := NewWebSocketPort(conn, endpoint, username, identitySubscriberID, h.writeTimeout())
 	// The hello is connection-local and is queued before registration can
 	// make any provider event eligible for delivery, so it is always first.
 	c.EnqueueHello(&ss.SignallingEvent{
 		From:  h.providerAddr,
 		To:    endpoint,
+		TTL:   ss.DefaultTTL,
 		MsgId: ss.MsgId(uuid.NewString()),
 		S2CEv: &ss.SSToClientEv{Endpoint: &endpoint},
 	})
@@ -181,9 +184,6 @@ func (h *WebSocketSSHandler) hub() {
 				providerEvents = nil
 				continue // Provider and Handler lifecycles are independent.
 			}
-			// Keep the original Handler configuration field effective while the
-			// actual policy lives on the independent Switch.
-			h.sw.UnknownMessageFlood = h.UnknownMessageFlood
 			h.cleanupRemoved(h.sw.Forward(h.ctx, ev))
 		case n := <-h.ingress:
 			switch n.kind {

@@ -196,11 +196,18 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 	ssOut := make(chan *pkgmodelsss.SignallingEvent, 64)
 	ssSwitch := pkgapiwebsocketss.NewSwitch(pkgapiwebsocketss.NewChannelPort(ssProvider.EPAddr(), ssIn, ssOut))
 	ssHandler := pkgapiwebsocketss.NewWebSocketSSHandler(context.Background(), ssSwitch, sm)
+	if serverCfg != nil {
+		ssProvider.DHCPBinding = serverCfg.DHCPSnooping
+		ssSwitch.DHCPSnooping = serverCfg.DHCPSnooping
+		ssSwitch.AntiARPSpoof = serverCfg.AntiARPSpoof
+		ssSwitch.SourceGuard = serverCfg.SourceGuard
+		ssSwitch.BindingTTL = cmd.SSAging
+	}
 	go ssProvider.Run(context.Background(), ssIn, ssOut)
 	defer ssProvider.Shutdown()
 	ssHandler.Upgrader.CheckOrigin = pkgapiwebsocketss.CheckOriginAllowing(allowedOrigins)
 	if serverCfg != nil {
-		ssHandler.UnknownMessageFlood = serverCfg.UnknownMessageFlood
+		ssSwitch.AllowFlood = serverCfg.AllowFlood == nil || *serverCfg.AllowFlood
 	}
 	muxHandlerDyn.Handle("/api/ss/ws", ssHandler)
 

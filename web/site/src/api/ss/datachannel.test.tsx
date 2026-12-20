@@ -115,10 +115,10 @@ class MockSessions {
     outerFrom = call.fromSubscriberId,
   ): void {
     this.callHandler?.({
-      from: {},
+      from: {}, ttl: 64,
       to: {},
       msgId: crypto.randomUUID(),
-      c2CEv: {
+      c2CEv: { fromUserId: "test-owner",
         channelId: call.channelId,
         fromSubscriber: outerFrom,
         toSubscriber: call.toSubscriberId,

@@ -92,9 +92,9 @@ func TestHeadlessRTCClientAnswersOnlyMatchingARP(t *testing.T) {
 	client := &HeadlessRTCClient{channelId: ss.WellKnownChIdMain}
 	out := make(chan *ss.SignallingEvent, 1)
 	run := &clientRun{ctx: ctx, self: "self", out: out}
-	provider := ss.EPAddr{ServiceId: "test-provider"}
+	provider := ss.EPAddr{ServiceId: "test-provider", LinkId: "test-provider-link"}
 	request := &ss.SignallingEvent{
-		From: provider, MsgId: "arp-request",
+		From: provider, TTL: ss.DefaultTTL, MsgId: "arp-request",
 		Broadcast: &ss.BroadcastEv{ARP: &ss.ARPEv{
 			Operation: ss.ARPOperationRequest, ChannelId: ss.WellKnownChIdMain, SubscriberId: "self",
 		}},
@@ -108,8 +108,9 @@ func TestHeadlessRTCClientAnswersOnlyMatchingARP(t *testing.T) {
 		t.Fatalf("ARP reply = %+v", reply)
 	}
 	arp := reply.Broadcast.ARP
-	if arp.Operation != ss.ARPOperationReply || arp.ChannelId != ss.WellKnownChIdMain ||
-		arp.SubscriberId != "self" || arp.EPAddr != nil {
+	if arp.Operation != ss.ARPOperationReply || arp.ChannelId != "" ||
+		arp.SubscriberId != "" || arp.SenderChannelId != ss.WellKnownChIdMain ||
+		arp.SenderSubscriberId != "self" || arp.EPAddr != nil {
 		t.Fatalf("ARP reply payload = %+v; transport must stamp epAddr", arp)
 	}
 
@@ -135,6 +136,51 @@ func TestHeadlessRTCClientAnswersOnlyMatchingARP(t *testing.T) {
 	}
 }
 
+func TestHeadlessRTCClientTTLExpiryAndICMPSuppression(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	out := make(chan *ss.SignallingEvent, 4)
+	self := ss.EPAddr{UserId: "u-self", UserSessionId: "s-self", LinkId: "self-link"}
+	peer := ss.EPAddr{UserId: "u-peer", UserSessionId: "s-peer", LinkId: "peer-link"}
+	run := &clientRun{ctx: ctx, self: "self", endpoint: self, out: out, sessions: make(map[ss.SubscriberId]*peerSession)}
+	called := make(chan struct{}, 2)
+	client := &HeadlessRTCClient{channelId: ss.WellKnownChIdMain, opaqueHandler: func(context.Context, ss.ChannelId, ss.SubscriberId, string) { called <- struct{}{} }}
+	event := &ss.SignallingEvent{From: peer, To: self, TTL: 0, MsgId: "expired", C2CEv: &ss.ClientToClientEv{
+		FromUserId: "u-peer", ChannelId: ss.WellKnownChIdMain, FromSubscriber: "peer", ToSubscriber: "self", Opaque: "must-not-run",
+	}}
+	if err := client.handleInbound(run, event); err != nil {
+		t.Fatalf("expired input: %v", err)
+	}
+	if len(called) != 0 || len(run.sessions) != 0 {
+		t.Fatal("expired c2c reached business/session state")
+	}
+	report := <-out
+	if report.ICMP == nil || report.ICMP.Error == nil || report.ICMP.Error.Type != ss.ICMPTypeTimeExceeded ||
+		report.From != self || report.To != peer || report.TTL != ss.DefaultTTL ||
+		report.ICMP.Error.Original.MsgId != event.MsgId || report.InReplyTo != nil {
+		t.Fatalf("TTL error = %+v", report)
+	}
+	loop := report.DeepCopy()
+	loop.TTL = 0
+	if err := client.handleInbound(run, loop); err != nil {
+		t.Fatalf("ICMP input: %v", err)
+	}
+	select {
+	case unexpected := <-out:
+		t.Fatalf("ICMP error triggered another packet: %+v", unexpected)
+	default:
+	}
+	event.TTL = 1
+	if err := client.handleInbound(run, event); err != nil {
+		t.Fatalf("TTL 1 input: %v", err)
+	}
+	select {
+	case <-called:
+	case <-time.After(testTimeout):
+		t.Fatal("TTL 1 opaque handler was not invoked")
+	}
+}
+
 // clientTestNet routes between any number of clients and one
 // SimpleOnMemorySSProvider, the way the real transport does: each
 // client's outbound events are stamped with its address and forwarded to
@@ -147,7 +193,7 @@ type clientTestNet struct {
 	provOut chan *ss.SignallingEvent
 
 	mu     sync.Mutex
-	routes map[ss.UserId]chan *ss.SignallingEvent
+	routes map[ss.EPAddr]chan *ss.SignallingEvent
 }
 
 // newClientTestNet starts the provider (with the given subscriber aging)
@@ -156,11 +202,13 @@ func newClientTestNet(t *testing.T, aging time.Duration) *clientTestNet {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	net := &clientTestNet{
-		ctx:     ctx,
-		prov:    ss.NewSimpleOnMemorySSProviderWithAging(ss.EPAddr{}, aging),
+		ctx: ctx,
+		prov: ss.NewSimpleOnMemorySSProviderWithAging(ss.EPAddr{
+			ServiceId: "rtc-client-test-provider", LinkId: "rtc-client-test-provider-link",
+		}, aging),
 		provIn:  make(chan *ss.SignallingEvent, 64),
 		provOut: make(chan *ss.SignallingEvent, 64),
-		routes:  map[ss.UserId]chan *ss.SignallingEvent{},
+		routes:  map[ss.EPAddr]chan *ss.SignallingEvent{},
 	}
 	go net.prov.Run(ctx, net.provIn, net.provOut)
 	t.Cleanup(net.prov.Shutdown)
@@ -184,7 +232,7 @@ func newClientTestNet(t *testing.T, aging time.Duration) *clientTestNet {
 				continue
 			}
 			net.mu.Lock()
-			route := net.routes[ev.To.UserId]
+			route := net.routes[ev.To]
 			net.mu.Unlock()
 			if route == nil {
 				continue
@@ -208,11 +256,21 @@ func newClientTestNet(t *testing.T, aging time.Duration) *clientTestNet {
 // connect attaches one client identity to the net and returns the channel
 // pair the client Runs on: (client → server, server → client).
 func (net *clientTestNet) connect(name string) (toSS chan<- *ss.SignallingEvent, fromSS <-chan *ss.SignallingEvent) {
-	addr := ss.EPAddr{UserId: ss.UserId("u-" + name), UserSessionId: ss.UserSessionId("s-" + name)}
+	_, toSS, fromSS = net.connectWithAddress(name)
+	return toSS, fromSS
+}
+
+// connectWithAddress also returns this attachment's complete address. A new
+// link per call models reconnection of the same user/session without reusing
+// the previous connection's layer-2 identity.
+func (net *clientTestNet) connectWithAddress(name string) (addr ss.EPAddr, toSS chan<- *ss.SignallingEvent, fromSS <-chan *ss.SignallingEvent) {
+	addr = ss.EPAddr{
+		UserId: ss.UserId("u-" + name), UserSessionId: ss.UserSessionId("s-" + name), LinkId: ss.NewLinkId(),
+	}
 	to := make(chan *ss.SignallingEvent, 64)
 	from := make(chan *ss.SignallingEvent, 64)
 	net.mu.Lock()
-	net.routes[addr.UserId] = from
+	net.routes[addr] = from
 	net.mu.Unlock()
 	go func() {
 		for {
@@ -223,6 +281,12 @@ func (net *clientTestNet) connect(name string) (toSS chan<- *ss.SignallingEvent,
 				}
 				ev = ev.DeepCopy()
 				ev.From = addr // populated server-side on the real transport
+				if ev.TTL == 0 {
+					ev.TTL = ss.DefaultTTL
+				}
+				if ev.C2CEv != nil {
+					ev.C2CEv.FromUserId = addr.UserId
+				}
 				if (ev.C2SEv != nil || ev.C2CEv != nil) && ev.To == (ss.EPAddr{}) {
 					ev.To = net.prov.EPAddr()
 				}
@@ -245,12 +309,12 @@ func (net *clientTestNet) connect(name string) (toSS chan<- *ss.SignallingEvent,
 			}
 		}
 	}()
-	return to, from
+	return addr, to, from
 }
 
 // handleClientTestARP is the raw test terminal's ARP responder. Production
 // HeadlessRTCClient instances answer themselves in handleInbound.
-func handleClientTestARP(net *clientTestNet, toSS chan<- *ss.SignallingEvent, ev *ss.SignallingEvent, self ss.SubscriberId) bool {
+func handleClientTestARP(net *clientTestNet, toSS chan<- *ss.SignallingEvent, ev *ss.SignallingEvent, self ss.SubscriberId, selfAddr ss.EPAddr) bool {
 	if ev.Broadcast == nil || ev.Broadcast.ARP == nil {
 		return false
 	}
@@ -262,9 +326,12 @@ func handleClientTestARP(net *clientTestNet, toSS chan<- *ss.SignallingEvent, ev
 			MsgId:     newMsgId(),
 			InReplyTo: &inReplyTo,
 			Broadcast: &ss.BroadcastEv{ARP: &ss.ARPEv{
-				Operation:    ss.ARPOperationReply,
-				ChannelId:    arp.ChannelId,
-				SubscriberId: arp.SubscriberId,
+				Operation:          ss.ARPOperationReply,
+				ChannelId:          arp.SenderChannelId,
+				SubscriberId:       arp.SenderSubscriberId,
+				SenderChannelId:    arp.ChannelId,
+				SenderSubscriberId: arp.SubscriberId,
+				EPAddr:             &selfAddr,
 			}},
 		}
 		select {
@@ -712,6 +779,7 @@ func TestHeadlessRTCClientSendsVisibilityOnEveryRun(t *testing.T) {
 				assertRegistrationVisible(t, registration, tc.want)
 				registrationID := registration.MsgId
 				fromSS <- &ss.SignallingEvent{
+					TTL:       ss.DefaultTTL,
 					InReplyTo: &registrationID,
 					S2CEv: &ss.SSToClientEv{RegisterResult: &ss.RegisterResult{
 						ChannelId: ss.WellKnownChIdMain, SubscriberId: "bot", Visible: &tc.want,
@@ -760,6 +828,7 @@ func TestHeadlessRTCClientRejectsUnconfirmedInvisibility(t *testing.T) {
 	registrationID := registration.MsgId
 	// A legacy server accepts the unknown field but omits effective visibility.
 	fromSS <- &ss.SignallingEvent{
+		TTL:       ss.DefaultTTL,
 		InReplyTo: &registrationID,
 		S2CEv: &ss.SSToClientEv{RegisterResult: &ss.RegisterResult{
 			ChannelId: ss.WellKnownChIdMain, SubscriberId: "bot",
@@ -805,6 +874,7 @@ func TestHeadlessRTCClientRegistrationRetryPreservesVisibility(t *testing.T) {
 	assertRegistrationVisible(t, first, false)
 	firstID := first.MsgId
 	fromSS <- &ss.SignallingEvent{
+		TTL:       ss.DefaultTTL,
 		InReplyTo: &firstID,
 		S2CEv: &ss.SSToClientEv{Err: &ss.SSToClientErrEv{
 			ErrorCode: ss.ErrorCodeSubscriberIdIsRegistered, ErrorMsg: "duplicate id",
@@ -818,6 +888,7 @@ func TestHeadlessRTCClientRegistrationRetryPreservesVisibility(t *testing.T) {
 	assertRegistrationVisible(t, second, false)
 	secondID := second.MsgId
 	fromSS <- &ss.SignallingEvent{
+		TTL:       ss.DefaultTTL,
 		InReplyTo: &secondID,
 		S2CEv: &ss.SSToClientEv{RegisterResult: &ss.RegisterResult{
 			ChannelId: ss.WellKnownChIdMain, SubscriberId: "1000", Visible: &visible,
@@ -908,6 +979,7 @@ func TestHeadlessRTCClientReplaysOfferReceivedBeforeRegistrationReply(t *testing
 	// Eager CAM learning makes this ordering possible: the old registration
 	// still routes the peer's offer to this new connection before its ack.
 	fromSS <- &ss.SignallingEvent{
+		TTL:   ss.DefaultTTL,
 		MsgId: "early-offer",
 		C2CEv: &ss.ClientToClientEv{
 			ChannelId:      ss.WellKnownChIdMain,
@@ -918,6 +990,7 @@ func TestHeadlessRTCClientReplaysOfferReceivedBeforeRegistrationReply(t *testing
 	}
 	registrationID := registration.MsgId
 	fromSS <- &ss.SignallingEvent{
+		TTL:       ss.DefaultTTL,
 		InReplyTo: &registrationID,
 		S2CEv: &ss.SSToClientEv{RegisterResult: &ss.RegisterResult{
 			ChannelId: ss.WellKnownChIdMain, SubscriberId: self,
@@ -1071,7 +1144,7 @@ func TestHeadlessRTCClientSurvivesGlare(t *testing.T) {
 
 	// The raw peer: registers by hand and drives the wire protocol
 	// directly, so the test controls the collision exactly.
-	toSS, fromSS := net.connect("peer")
+	peerAddr, toSS, fromSS := net.connectWithAddress("peer")
 	sendC2S := func(payload *ss.ClientToSSEv) {
 		t.Helper()
 		select {
@@ -1129,7 +1202,7 @@ func TestHeadlessRTCClientSurvivesGlare(t *testing.T) {
 		for {
 			select {
 			case ev := <-fromSS:
-				if handleClientTestARP(net, toSS, ev, "2-peer") {
+				if handleClientTestARP(net, toSS, ev, "2-peer", peerAddr) {
 					continue
 				}
 				if ev.C2CEv == nil || ev.C2CEv.FromSubscriber != botId {
@@ -1331,6 +1404,7 @@ func TestHeadlessRTCClientRunRejectsLostMembership(t *testing.T) {
 			}
 			registrationID := registration.MsgId
 			fromSS <- &ss.SignallingEvent{
+				TTL:       ss.DefaultTTL,
 				InReplyTo: &registrationID,
 				S2CEv: &ss.SSToClientEv{RegisterResult: &ss.RegisterResult{
 					ChannelId: ss.WellKnownChIdMain, SubscriberId: "bot",
@@ -1349,6 +1423,7 @@ func TestHeadlessRTCClientRunRejectsLostMembership(t *testing.T) {
 			// left) must not tear down this client's own registration.
 			unrelatedID := ss.MsgId("unrelated-c2c")
 			fromSS <- &ss.SignallingEvent{
+				TTL:       ss.DefaultTTL,
 				InReplyTo: &unrelatedID,
 				S2CEv: &ss.SSToClientEv{Err: &ss.SSToClientErrEv{
 					ErrorCode: ss.ErrorCodeSubscriberNotFound, ErrorMsg: "to subscriber not found",
@@ -1363,6 +1438,7 @@ func TestHeadlessRTCClientRunRejectsLostMembership(t *testing.T) {
 			// K1's failure remains authoritative even after enough later requests
 			// to exceed any fixed correlation-history window.
 			fromSS <- &ss.SignallingEvent{
+				TTL:       ss.DefaultTTL,
 				InReplyTo: &keepAliveIDs[0],
 				S2CEv: &ss.SSToClientEv{Err: &ss.SSToClientErrEv{
 					ErrorCode: code, ErrorMsg: "membership is gone",

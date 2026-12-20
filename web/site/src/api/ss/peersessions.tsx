@@ -48,6 +48,7 @@ import { sameEndpointIdentity, type EndpointIdentity } from "./identity";
 import { PerfectNegotiator } from "./negotiate";
 import type { SSProxy } from "./proxy";
 import { useSSProxy } from "./react";
+import { DEFAULT_TTL } from "./types";
 import type {
   ChannelId,
   ChatChannel,
@@ -1310,11 +1311,11 @@ export function usePeerSessions(
         );
       }
       return session.sendSignalling({
-        from: {},
+        from: {}, ttl: DEFAULT_TTL,
         to: {},
         msgId: crypto.randomUUID(),
         c2CEv: {
-          fromSubscriber: self,
+          fromUserId: "", fromSubscriber: self,
           toSubscriber: peer,
           channelId,
           call: {

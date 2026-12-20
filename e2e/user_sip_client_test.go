@@ -177,6 +177,7 @@ type tunnelClient struct {
 	t          *testing.T
 	conn       *websocket.Conn
 	provider   ss.EPAddr
+	endpoint   ss.EPAddr
 	self       ss.SubscriberId
 	deliveryID string
 
@@ -228,6 +229,11 @@ func dialTunnel(t *testing.T, topo *userSipTopology, token string) (*tunnelClien
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 	c.provider = hello.From
+	c.endpoint = *hello.S2CEv.Endpoint
+	if !c.endpoint.IsUnicast() || c.endpoint.LinkId == "" {
+		conn.Close()
+		return nil, fmt.Errorf("endpoint hello has invalid complete address %+v", c.endpoint)
+	}
 	go c.readLoop()
 	if err := c.register(); err != nil {
 		c.close()
@@ -251,6 +257,13 @@ func (c *tunnelClient) close() {
 }
 
 func (c *tunnelClient) write(ev *ss.SignallingEvent) error {
+	ev = ev.DeepCopy()
+	if ev.TTL == 0 {
+		ev.TTL = ss.DefaultTTL
+	}
+	if (ev.C2SEv != nil || ev.C2CEv != nil) && ev.To.IsZero() {
+		ev.To = c.provider
+	}
 	data, err := json.Marshal(ev)
 	if err != nil {
 		return err
@@ -286,9 +299,11 @@ func (c *tunnelClient) dispatch(ev *ss.SignallingEvent) {
 				MsgId:     ss.MsgId(uuid.NewString()),
 				InReplyTo: &inReplyTo,
 				Broadcast: &ss.BroadcastEv{ARP: &ss.ARPEv{
-					Operation:    ss.ARPOperationReply,
-					ChannelId:    arp.ChannelId,
-					SubscriberId: arp.SubscriberId,
+					Operation:          ss.ARPOperationReply,
+					ChannelId:          arp.SenderChannelId,
+					SubscriberId:       arp.SenderSubscriberId,
+					SenderChannelId:    arp.ChannelId,
+					SenderSubscriberId: arp.SubscriberId,
 				}},
 			})
 		}

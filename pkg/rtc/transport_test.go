@@ -20,14 +20,16 @@ import (
 var transportTestEndpoint = ss.EPAddr{
 	UserId:        "alice",
 	UserSessionId: "alice-session",
+	LinkId:        "alice-link",
 }
 
-var transportTestProvider = ss.EPAddr{ServiceId: "test-provider"}
+var transportTestProvider = ss.EPAddr{ServiceId: "test-provider", LinkId: "test-provider-link"}
 
 func transportTestHello(endpoint ss.EPAddr) *ss.SignallingEvent {
 	return &ss.SignallingEvent{
 		From:  transportTestProvider,
 		To:    endpoint,
+		TTL:   ss.DefaultTTL,
 		MsgId: "endpoint-hello",
 		S2CEv: &ss.SSToClientEv{Endpoint: &endpoint},
 	}
@@ -172,12 +174,16 @@ func assertTransportTestMessageOrder(t *testing.T, got []*ss.SignallingEvent, wa
 	}
 }
 
-func TestWebSocketSignallingTransportFiltersMixedFlood(t *testing.T) {
+func TestWebSocketSignallingTransportFiltersCompleteDestinations(t *testing.T) {
 	self := transportTestEndpoint
 	selfWithService := self
-	selfWithService.ServiceId = "service-metadata-does-not-change-the-cam-pair"
-	foreign := ss.EPAddr{UserId: "bob", UserSessionId: "bob-session"}
-	sameUserOtherSession := ss.EPAddr{UserId: self.UserId, UserSessionId: "other-session"}
+	selfWithService.ServiceId = "invalid-mixed-unicast-address"
+	foreign := ss.EPAddr{UserId: "bob", UserSessionId: "bob-session", LinkId: "bob-link"}
+	sameUserOtherSession := ss.EPAddr{UserId: self.UserId, UserSessionId: "other-session", LinkId: "other-session-link"}
+	sameSessionOtherLink := self
+	sameSessionOtherLink.LinkId = "other-link"
+	sameSessionMissingLink := self
+	sameSessionMissingLink.LinkId = ""
 	events := []*ss.SignallingEvent{
 		transportTestC2C("foreign-c2c", foreign),
 		transportTestS2C("foreign-s2c", foreign),
@@ -185,24 +191,29 @@ func TestWebSocketSignallingTransportFiltersMixedFlood(t *testing.T) {
 		transportTestC2C("self-c2c-with-service-id", selfWithService),
 		transportTestC2C("same-user-other-session-c2c", sameUserOtherSession),
 		transportTestS2C("same-user-other-session-s2c", sameUserOtherSession),
+		transportTestC2C("same-session-other-link-c2c", sameSessionOtherLink),
+		transportTestS2C("same-session-other-link-s2c", sameSessionOtherLink),
+		transportTestC2C("same-session-missing-link-c2c", sameSessionMissingLink),
+		transportTestS2C("same-session-missing-link-s2c", sameSessionMissingLink),
 		transportTestC2C("empty-to-c2c", ss.EPAddr{}),
 		transportTestS2C("empty-to-s2c", ss.EPAddr{}),
-		transportTestC2C("user-only-to-c2c", ss.EPAddr{UserId: self.UserId}),
-		transportTestS2C("user-only-to-s2c", ss.EPAddr{UserId: self.UserId}),
-		transportTestC2C("session-only-to-c2c", ss.EPAddr{UserSessionId: self.UserSessionId}),
-		transportTestS2C("session-only-to-s2c", ss.EPAddr{UserSessionId: self.UserSessionId}),
+		transportTestC2C("user-only-to-c2c", ss.EPAddr{UserId: self.UserId, LinkId: self.LinkId}),
+		transportTestS2C("user-only-to-s2c", ss.EPAddr{UserId: self.UserId, LinkId: self.LinkId}),
+		transportTestC2C("session-only-to-c2c", ss.EPAddr{UserSessionId: self.UserSessionId, LinkId: self.LinkId}),
+		transportTestS2C("session-only-to-s2c", ss.EPAddr{UserSessionId: self.UserSessionId, LinkId: self.LinkId}),
 		transportTestS2C("self-s2c-1", self),
 		transportTestC2C("self-c2c-2", self),
+		transportTestC2C("explicit-flood-c2c", ss.FloodEPAddr()),
 	}
 
 	got := runTransportTestExchange(t, events...)
 	assertTransportTestMessageOrder(t, got,
-		"self-c2c-1", "self-c2c-with-service-id", "self-s2c-1", "self-c2c-2",
+		"self-c2c-1", "self-s2c-1", "self-c2c-2", "explicit-flood-c2c",
 	)
 }
 
 func TestWebSocketSignallingTransportRepeatedHelloDoesNotChangeIdentity(t *testing.T) {
-	foreign := ss.EPAddr{UserId: "bob", UserSessionId: "bob-session"}
+	foreign := ss.EPAddr{UserId: "bob", UserSessionId: "bob-session", LinkId: "bob-link"}
 	got := runTransportTestExchange(t,
 		transportTestS2C("before-repeated-hello", transportTestEndpoint),
 		transportTestHello(foreign),
@@ -348,11 +359,43 @@ func TestWebSocketSignallingTransportRejectsInvalidEndpointHello(t *testing.T) {
 			},
 		},
 		{
+			name: "sender has no link id",
+			write: func(conn *websocket.Conn) error {
+				ev := transportTestHello(self)
+				ev.From.LinkId = ""
+				return writeTransportTestEvent(conn, ev)
+			},
+		},
+		{
 			name: "empty message id",
 			write: func(conn *websocket.Conn) error {
 				ev := transportTestHello(self)
 				ev.MsgId = ""
 				return writeTransportTestEvent(conn, ev)
+			},
+		},
+		{
+			name: "zero TTL",
+			write: func(conn *websocket.Conn) error {
+				ev := transportTestHello(self)
+				ev.TTL = 0
+				return writeTransportTestEvent(conn, ev)
+			},
+		},
+		{
+			name: "mixed provider source",
+			write: func(conn *websocket.Conn) error {
+				ev := transportTestHello(self)
+				ev.From.UserId = "unexpected"
+				return writeTransportTestEvent(conn, ev)
+			},
+		},
+		{
+			name: "mixed endpoint",
+			write: func(conn *websocket.Conn) error {
+				endpoint := self
+				endpoint.ServiceId = "unexpected"
+				return writeTransportTestEvent(conn, transportTestHello(endpoint))
 			},
 		},
 		{
@@ -364,20 +407,28 @@ func TestWebSocketSignallingTransportRejectsInvalidEndpointHello(t *testing.T) {
 		{
 			name: "missing user session id",
 			write: func(conn *websocket.Conn) error {
-				return writeTransportTestEvent(conn, transportTestHello(ss.EPAddr{UserId: self.UserId}))
+				return writeTransportTestEvent(conn, transportTestHello(ss.EPAddr{UserId: self.UserId, LinkId: self.LinkId}))
 			},
 		},
 		{
 			name: "missing user id",
 			write: func(conn *websocket.Conn) error {
-				return writeTransportTestEvent(conn, transportTestHello(ss.EPAddr{UserSessionId: self.UserSessionId}))
+				return writeTransportTestEvent(conn, transportTestHello(ss.EPAddr{UserSessionId: self.UserSessionId, LinkId: self.LinkId}))
+			},
+		},
+		{
+			name: "missing endpoint link id",
+			write: func(conn *websocket.Conn) error {
+				endpoint := self
+				endpoint.LinkId = ""
+				return writeTransportTestEvent(conn, transportTestHello(endpoint))
 			},
 		},
 		{
 			name: "destination differs from payload",
 			write: func(conn *websocket.Conn) error {
 				ev := transportTestHello(self)
-				other := ss.EPAddr{UserId: "bob", UserSessionId: "bob-session"}
+				other := ss.EPAddr{UserId: "bob", UserSessionId: "bob-session", LinkId: "bob-link"}
 				ev.S2CEv.Endpoint = &other
 				return writeTransportTestEvent(conn, ev)
 			},

@@ -11,6 +11,7 @@ import {
 } from "./siptunnel";
 import {
   ErrorCode,
+  L2_FLOOD_ADDRESS,
   WELLKNOWN_CH_ID_SIP,
   WELLKNOWN_SIP_USER_ID,
   type ClientToClientEv,
@@ -22,7 +23,12 @@ import {
 // accepts is exactly what the relay would deliver.
 
 const SELF = "alice@example.com";
-const ENDPOINT = { userId: "u-alice", userSessionId: "s-alice" };
+const ENDPOINT = {
+  userId: "u-alice",
+  userSessionId: "s-alice",
+  linkId: "browser-link",
+};
+const PROVIDER = { serviceId: "ss", linkId: "provider-link" };
 const FAST_TIMINGS = {
   registerReplyTimeoutMs: 200,
   registerRetryIntervalMs: 10,
@@ -62,9 +68,7 @@ class MockWebSocket {
 
 function connect(): { ws: MockWebSocket; proxy: SSProxy } {
   const ws = new MockWebSocket();
-  const proxy = new SSProxy(ws as unknown as WebSocket, ENDPOINT, {
-    serviceId: "ss",
-  });
+  const proxy = new SSProxy(ws as unknown as WebSocket, ENDPOINT, PROVIDER);
   return { ws, proxy };
 }
 
@@ -108,8 +112,9 @@ function replyRegistered(ws: MockWebSocket): void {
   const register = sent(ws).find((ev) => ev.c2SEv?.register !== undefined);
   if (register === undefined) throw new Error("no registration was sent");
   ws.receive({
-    from: { serviceId: "ss" },
+    from: PROVIDER,
     to: ENDPOINT,
+    ttl: 64,
     msgId: nextId(),
     inReplyTo: register.msgId,
     s2CEv: {
@@ -124,8 +129,9 @@ function replyRegistered(ws: MockWebSocket): void {
 
 function reply(ws: MockWebSocket, inReplyTo: string, s2CEv: unknown): void {
   ws.receive({
-    from: { serviceId: "ss" },
+    from: PROVIDER,
     to: ENDPOINT,
+    ttl: 64,
     msgId: nextId(),
     inReplyTo,
     s2CEv,
@@ -139,11 +145,13 @@ function serviceEvent(
   from = WELLKNOWN_SIP_USER_ID,
 ): SignallingEvent {
   return {
-    from: { userId: "svc", userSessionId: "svc-session" },
+    from: PROVIDER,
     to: ENDPOINT,
+    ttl: 64,
     msgId: nextId(),
     c2CEv: {
       channelId: WELLKNOWN_CH_ID_SIP,
+      fromUserId: WELLKNOWN_SIP_USER_ID,
       fromSubscriber: from,
       toSubscriber: to,
       ...c2c,
@@ -161,14 +169,14 @@ function opaqueEvent(
 
 async function registeredTunnel(
   options: SipTunnelOptions = {},
-): Promise<{ ws: MockWebSocket; tunnel: SipTunnel }> {
+): Promise<{ ws: MockWebSocket; proxy: SSProxy; tunnel: SipTunnel }> {
   const { ws, proxy } = connect();
   const tunnel = makeTunnel(proxy, options);
   tunnel.start();
   await flush();
   replyRegistered(ws);
   await flush();
-  return { ws, tunnel };
+  return { ws, proxy, tunnel };
 }
 
 beforeEach(() => {
@@ -252,11 +260,12 @@ describe("sip tunnel registration and presence", () => {
   });
 
   it("answers ARP only for its own sip-channel identity", async () => {
-    const { ws, tunnel } = await registeredTunnel();
+    const { ws, proxy, tunnel } = await registeredTunnel();
     const before = ws.sent.length;
     const request = (channelId: string, subscriberId: string): SignallingEvent => ({
-      from: { serviceId: "ss" },
-      to: ENDPOINT,
+      from: PROVIDER,
+      to: L2_FLOOD_ADDRESS,
+      ttl: 64,
       msgId: nextId("arp"),
       broadcast: { arp: { operation: "request", channelId, subscriberId } },
     });
@@ -270,13 +279,48 @@ describe("sip tunnel registration and presence", () => {
     await flush();
     const written = JSON.parse(ws.sent.at(-1) ?? "{}") as SignallingEvent;
     expect(written.inReplyTo).toBe(own.msgId);
-    expect(written.to).toEqual({ serviceId: "ss" });
+    expect(written.to).toEqual(PROVIDER);
     expect(written.broadcast?.arp).toEqual({
       operation: "reply",
-      channelId: WELLKNOWN_CH_ID_SIP,
-      subscriberId: SELF,
+      channelId: "",
+      subscriberId: "",
+      senderChannelId: WELLKNOWN_CH_ID_SIP,
+      senderSubscriberId: SELF,
+      epAddr: proxy.endpoint,
     });
     tunnel.stop();
+  });
+
+  it("accepts a direct service only with both authenticated user bindings", async () => {
+    const first = await registeredTunnel();
+    const valid = opaqueEvent(SELF, {
+      deliveryId: first.tunnel.deliveryId,
+      helloAck: true,
+    });
+    valid.from = {
+      userId: WELLKNOWN_SIP_USER_ID,
+      userSessionId: "sip-service-session",
+      linkId: "sip-service-link",
+    };
+    first.ws.receive(valid);
+    await flush();
+    expect(first.tunnel.getStatus()).toEqual({ state: "available" });
+    first.tunnel.stop();
+
+    const second = await registeredTunnel();
+    const forged = opaqueEvent(SELF, {
+      deliveryId: second.tunnel.deliveryId,
+      helloAck: true,
+    });
+    forged.from = {
+      userId: "mallory",
+      userSessionId: "mallory-session",
+      linkId: "mallory-link",
+    };
+    second.ws.receive(forged);
+    await flush();
+    expect(second.tunnel.getStatus()).toEqual({ state: "connecting" });
+    second.tunnel.stop();
   });
 
   it("retries a rejected registration and reports the capability unavailable meanwhile", async () => {
@@ -383,7 +427,7 @@ describe("sip tunnel envelopes", () => {
     ws.receive(serviceEvent(SELF, { opaque: "{not json" }));
     ws.receive(serviceEvent(SELF, { opaque: "" }));
     ws.receive({
-      from: { userId: "svc", userSessionId: "svc-session" },
+      from: { userId: "svc", userSessionId: "svc-session", linkId: "svc-link" },
       to: ENDPOINT,
       msgId: nextId(),
       c2CEv: {
