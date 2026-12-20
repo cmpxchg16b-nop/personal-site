@@ -3,9 +3,9 @@ name: build
 # Builds the single-binary personal-site (linux/amd64 + linux/arm64) and a
 # single multi-arch OCI image whenever code lands on main.
 #
-# The Next.js static export is built by the Dockerfile's web-export stage. The
-# build-web job runs that stage once for the non-container test and binary
-# jobs; the image job builds the export inside its own Docker build.
+# The Next.js static export is owned by the Dockerfile's web-export stage. The
+# image job builds it inside its own Docker build; the non-container test and
+# binary jobs invoke the same stage themselves instead of a separate web job.
 
 on:
   push:
@@ -25,42 +25,11 @@ env:
   GO_VERSION: "1.24"
 
 jobs:
-  # The Dockerfile owns the Next.js build. Run its web-export target once and
-  # share the out/ tree with the test and binary jobs, which do not build an
-  # image and therefore cannot get the export from the Docker build itself.
-  build-web:
-    name: Build web assets
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build Next.js static export
-        run: |
-          docker buildx build \
-            --target web-export \
-            --output type=local,dest=web/site \
-            --cache-from type=gha,scope=web \
-            --cache-to type=gha,mode=max,scope=web \
-            .
-          # Fail early if the export didn't land where //go:embed expects it.
-          test -f web/site/out/index.html
-
-      - name: Upload web export
-        uses: actions/upload-artifact@v4
-        with:
-          name: web-out
-          path: web/site/out
-          retention-days: 1
-
   # Run the whole test suite (unit + e2e) with coverage, then publish the
   # total coverage as a shields.io endpoint badge: a small JSON committed to
   # .github/badges/coverage.json on main, which the README badge points at.
   test:
     name: Tests & coverage badge
-    needs: build-web
     runs-on: ubuntu-latest
     permissions:
       contents: write # push the updated coverage badge
@@ -74,11 +43,18 @@ jobs:
         with:
           submodules: true
 
-      - name: Download web export
-        uses: actions/download-artifact@v4
-        with:
-          name: web-out
-          path: web/site/out
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build web export from Dockerfile
+        run: |
+          docker buildx build \
+            --target web-export \
+            --output type=local,dest=web/site \
+            --cache-from type=gha \
+            .
+          # Fail early if the export didn't land where //go:embed expects it.
+          test -f web/site/out/index.html
 
       - uses: actions/setup-go@v5
         with:
@@ -129,7 +105,6 @@ jobs:
   # Binaries are uploaded as downloadable artifacts per platform.
   build-binary:
     name: Binary ${{ matrix.goos }}/${{ matrix.goarch }}
-    needs: build-web
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -144,11 +119,18 @@ jobs:
         with:
           submodules: true
 
-      - name: Download web export
-        uses: actions/download-artifact@v4
-        with:
-          name: web-out
-          path: web/site/out
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build web export from Dockerfile
+        run: |
+          docker buildx build \
+            --target web-export \
+            --output type=local,dest=web/site \
+            --cache-from type=gha \
+            .
+          # Fail early if the export didn't land where //go:embed expects it.
+          test -f web/site/out/index.html
 
       - uses: actions/setup-go@v5
         with:
