@@ -39,3 +39,8 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Local-only lyric fixtures for the karaoke demo. They may contain
+# copyrighted text and are never committed; the demo loads them through
+# /karaoke-demo?lyrics=/karaoke-private/<file>.json
+/public/karaoke-private/

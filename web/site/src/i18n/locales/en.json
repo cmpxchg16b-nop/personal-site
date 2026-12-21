@@ -309,6 +309,76 @@
       "invisible": "Invisible"
     }
   },
+  "karaokeDemo": {
+    "title": "Karaoke lyrics",
+    "subtitle": "Loopback WebRTC demo: the audio rides an audio track, the lyrics a DataChannel (NDJSON); the receiver plays and verifies with an AudioContext.",
+    "play": "Play",
+    "pause": "Pause",
+    "stop": "Stop",
+    "seek": "Playback position",
+    "jump": "Jump",
+    "landmark": {
+      "intro": "Intro",
+      "chorus": "Chorus {{n}}"
+    },
+    "seekTo": "Go to (s)",
+    "go": "Go",
+    "mute": "Mute",
+    "overlay": "Lyric overlay",
+    "secondLine": "Next line",
+    "lock": "Lock position",
+    "lockLabel": "Lock the lyric position",
+    "resetLabel": "Reset the lyric position",
+    "overlayLabel": "Karaoke lyrics",
+    "lyricsUrlHint": "Now playing: {{title}}. Append ?lyrics=<JSON URL> to the address to load your own lyric data.",
+    "status": {
+      "connection": {
+        "connecting": "WebRTC connecting",
+        "connected": "WebRTC connected",
+        "failed": "WebRTC failed",
+        "closed": "WebRTC closed"
+      },
+      "channel": {
+        "open": "DataChannel open",
+        "closed": "DataChannel closed"
+      },
+      "transport": {
+        "idle": "Not started",
+        "preparing": "Preparing",
+        "playing": "Playing",
+        "paused": "Paused",
+        "stopped": "Stopped"
+      },
+      "audio": {
+        "none": "AudioContext not created",
+        "suspended": "AudioContext suspended",
+        "running": "AudioContext running"
+      }
+    },
+    "diagnostics": {
+      "level": "Level (RMS / peak)",
+      "lyricClock": "Lyric clock",
+      "senderClock": "Sender clock",
+      "clockOffset": "Clock offset",
+      "latency": "Audio latency estimate",
+      "audioContext": "AudioContext",
+      "pitch": "Dominant / expected",
+      "packets": "RTP received / lost",
+      "records": "Records valid / rejected / dropped",
+      "messages": "Messages out / in"
+    },
+    "log": {
+      "title": "NDJSON records",
+      "empty": "No records yet."
+    },
+    "loadError": {
+      "invalidUrl": "The lyric URL is invalid.",
+      "http": "Could not load the lyrics (HTTP {{status}}).",
+      "tooLarge": "The lyric file is too large.",
+      "format": "The lyric file is malformed: {{detail}}",
+      "network": "Could not load the lyrics: network error."
+    }
+  },
   "footer": {
     "copyright": "© {{year}} {{name}}",
     "builtWith": "Built with Next.js and MUI."

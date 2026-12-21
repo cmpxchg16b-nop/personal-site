@@ -309,6 +309,76 @@
       "invisible": "隐身"
     }
   },
+  "karaokeDemo": {
+    "title": "卡拉OK歌词",
+    "subtitle": "回环 WebRTC 演示：音轨走音频轨，歌词走 DataChannel（NDJSON），接收端用 AudioContext 播放并检验。",
+    "play": "播放",
+    "pause": "暂停",
+    "stop": "停止",
+    "seek": "播放进度",
+    "jump": "跳转",
+    "landmark": {
+      "intro": "前奏",
+      "chorus": "副歌 {{n}}"
+    },
+    "seekTo": "跳到（秒）",
+    "go": "跳转",
+    "mute": "静音",
+    "overlay": "歌词层",
+    "secondLine": "下一句",
+    "lock": "锁定位置",
+    "lockLabel": "锁定歌词位置",
+    "resetLabel": "重置歌词位置",
+    "overlayLabel": "卡拉OK歌词",
+    "lyricsUrlHint": "当前曲目：{{title}}。在地址后加 ?lyrics=<JSON 地址> 可加载自己的歌词数据。",
+    "status": {
+      "connection": {
+        "connecting": "WebRTC 连接中",
+        "connected": "WebRTC 已连接",
+        "failed": "WebRTC 失败",
+        "closed": "WebRTC 已关闭"
+      },
+      "channel": {
+        "open": "DataChannel 已打开",
+        "closed": "DataChannel 未打开"
+      },
+      "transport": {
+        "idle": "未开始",
+        "preparing": "准备中",
+        "playing": "播放中",
+        "paused": "已暂停",
+        "stopped": "已停止"
+      },
+      "audio": {
+        "none": "AudioContext 未创建",
+        "suspended": "AudioContext 已挂起",
+        "running": "AudioContext 运行中"
+      }
+    },
+    "diagnostics": {
+      "level": "电平（均方根 / 峰值）",
+      "lyricClock": "歌词时钟",
+      "senderClock": "发送端时钟",
+      "clockOffset": "时钟偏差",
+      "latency": "音频延迟估计",
+      "audioContext": "AudioContext",
+      "pitch": "主频 / 期望",
+      "packets": "RTP 收包 / 丢包",
+      "records": "记录 有效 / 拒绝 / 丢弃",
+      "messages": "消息 发送 / 接收"
+    },
+    "log": {
+      "title": "NDJSON 报文",
+      "empty": "还没有报文。"
+    },
+    "loadError": {
+      "invalidUrl": "歌词地址无效。",
+      "http": "歌词加载失败（HTTP {{status}}）。",
+      "tooLarge": "歌词文件过大。",
+      "format": "歌词文件格式错误：{{detail}}",
+      "network": "歌词加载失败：网络错误。"
+    }
+  },
   "footer": {
     "copyright": "© {{year}} {{name}}",
     "builtWith": "使用 Next.js 与 MUI 构建。"
