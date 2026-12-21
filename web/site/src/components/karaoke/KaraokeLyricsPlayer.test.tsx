@@ -117,6 +117,13 @@ function mount(props: KaraokeLyricsPlayerProps): void {
   });
 }
 
+function freshRoot(): void {
+  container.remove();
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+}
+
 function fillOf(index: number): string | null {
   const character = container.querySelectorAll<HTMLElement>("[data-karaoke-ch]")[index];
   return character?.style.getPropertyValue("--karaoke-p") ?? null;
@@ -182,8 +189,9 @@ describe("KaraokeLyricsPlayer clock", () => {
     const source = new FakeSource();
     playing(source, 2);
     mount({ source });
-    const dot = () =>
-      container.querySelector<HTMLElement>("[data-karaoke-dot]");
+    const allDots = () =>
+      container.querySelectorAll<HTMLElement>("[data-karaoke-dot]");
+    const dot = () => allDots()[allDots().length - 1];
     expect(dot()?.style.getPropertyValue("--karaoke-f")).toBe("1.000");
     act(() => {
       source.now = 2.3;
@@ -214,7 +222,7 @@ describe("KaraokeLyricsPlayer clock", () => {
     mount({ source });
     expect(overlay()).toBeNull();
 
-    playing(source, 4);
+    act(() => playing(source, 4));
     mount({ source });
     expect(overlay()).not.toBeNull();
 
@@ -257,9 +265,9 @@ describe("KaraokeLyricsPlayer lifetime", () => {
   it("survives being mounted and unmounted again and again", () => {
     const source = new FakeSource();
     playing(source, 3.2);
+    act(() => root.unmount());
     for (let i = 0; i < 5; i++) {
-      // A root cannot be rendered into again once it has been unmounted.
-      root = createRoot(container);
+      freshRoot();
       act(() => {
         root.render(
           <StrictMode>
@@ -307,7 +315,7 @@ describe("KaraokeLyricsPlayer position", () => {
 
     // A new tab: the same overlay, back where it was left.
     act(() => root.unmount());
-    root = createRoot(container);
+    freshRoot();
     playingAt(4);
     expect(overlay()?.style.getPropertyValue("--karaoke-x")).toBe("40px");
     expect(overlay()?.style.getPropertyValue("--karaoke-y")).toBe("60px");
@@ -373,7 +381,7 @@ describe("KaraokeLyricsPlayer position", () => {
     expect(overlay()?.style.getPropertyValue("--karaoke-x")).toBe("40px");
 
     act(() => root.unmount());
-    root = createRoot(container);
+    freshRoot();
     playingAt(4);
     expect(overlay()?.dataset.locked).toBe("true");
     act(() => lock()?.click());

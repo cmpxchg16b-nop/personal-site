@@ -120,6 +120,9 @@ function parseAnchors(
     if (item.t < lastT || item.p < lastP) {
       return "anchors must not go backwards in time or position";
     }
+    if (item.t === lastT && item.p !== lastP) {
+      return "anchors at the same time must keep the same position";
+    }
     anchors.push({ t: item.t, p: item.p });
     lastT = item.t;
     lastP = item.p;

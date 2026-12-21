@@ -48,6 +48,7 @@ export {
   cueDotStates,
   karaokeStage,
   lineProgress,
+  lineScrollProgress,
   STAGE_LEAVE_SECONDS,
 } from "./progress";
 export type { CueDotState, KaraokeRole, KaraokeStageLine } from "./progress";

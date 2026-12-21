@@ -119,6 +119,13 @@ function mount(element: React.ReactNode): void {
   });
 }
 
+function freshRoot(): void {
+  container.remove();
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+}
+
 /** Renders a hook and keeps its latest result where the test can reach it. */
 function harness<T>(use: () => T): { current: T | null; Probe: () => null } {
   const result: { current: T | null; Probe: () => null } = {
@@ -171,8 +178,9 @@ describe("useLoopbackKaraoke", () => {
 
   it("disposes every session across repeated mounts", () => {
     const { Probe } = withSong();
+    act(() => root.unmount());
     for (let i = 0; i < 4; i++) {
-      root = createRoot(container);
+      freshRoot();
       mount(
         <StrictMode>
           <Probe />

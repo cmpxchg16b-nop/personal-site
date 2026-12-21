@@ -2,7 +2,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { KaraokeLogEntry } from "../data/channel";
-import { DEFAULT_SLEW_GAIN } from "../audio/clock";
+import {
+  DEFAULT_SLEW_GAIN,
+  DEFAULT_SLEW_SECONDS,
+  LATENCY_SLEW_SECONDS,
+} from "../audio/clock";
 import {
   FakeAudioContext,
   FakeDataChannel,
@@ -110,10 +114,15 @@ describe("LoopbackKaraokeReceiver", () => {
     expect(receiver.source.getSnapshot().status).toBe("playing");
     expect(receiver.source.time()).toBeCloseTo(7, 10);
 
-    // A small error is slewed, not jumped: a share of it at a time.
+    // A small error starts without a jump, then slews towards its target.
     send('{"type":"clock","at":7.04}\n');
     expect(receiver.lastSyncError).toBeCloseTo(0.04, 10);
-    expect(receiver.source.time()).toBeCloseTo(7 + 0.04 * DEFAULT_SLEW_GAIN, 10);
+    expect(receiver.source.time()).toBeCloseTo(7, 10);
+    now += DEFAULT_SLEW_SECONDS;
+    expect(receiver.source.time()).toBeCloseTo(
+      7 + DEFAULT_SLEW_SECONDS + 0.04 * DEFAULT_SLEW_GAIN,
+      10,
+    );
 
     send('{"type":"transport","state":"paused","at":7}\n');
     now = 30;
@@ -176,7 +185,9 @@ describe("LoopbackKaraokeReceiver", () => {
       packetsReceived: 50,
       packetsLost: 1,
     });
-    expect(receiver.source.time()).toBeCloseTo(9.96, 10);
+    expect(receiver.source.time()).toBeCloseTo(10, 10);
+    FakeAudioContext.instances[0].currentTime = LATENCY_SLEW_SECONDS;
+    expect(receiver.source.time()).toBeCloseTo(10 + LATENCY_SLEW_SECONDS - 0.04, 10);
 
     // A paused frame stays where it is when the estimate is refined.
     send('{"type":"transport","state":"paused","at":20}\n');

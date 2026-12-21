@@ -22,13 +22,13 @@ export interface KaraokeAnchor {
 
 /**
  * The special start cue shown to the left of its line: three dots that go
- * out one by one, the last of which blinks a few times before it vanishes
- * exactly when the line's first character starts to color.
+ * out from left to right. The rightmost dot blinks a few times before it
+ * vanishes exactly when the line's first character starts to color.
  *
  * - `at`: when the three dots appear.
- * - `out`: when the first two dots are gone, in the order they go: `out[0]`
- *   is the rightmost dot (the one next to the text), `out[1]` the middle one.
- *   The remaining leftmost dot blinks from `out[1]` until the line's `start`.
+ * - `out`: when the first two dots are gone, in reading order: `out[0]` is
+ *   the leftmost dot and `out[1]` the middle one. The remaining rightmost
+ *   dot blinks from `out[1]` until the line's `start`.
  */
 export interface KaraokeCue {
   readonly at: number;

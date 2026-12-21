@@ -169,6 +169,23 @@ describe("KaraokeStore", () => {
     expect(store.getSnapshot().song?.id).toBe("next");
   });
 
+  it("keeps lines through a repeated song header on seek or reconnect", () => {
+    const { store, notifications } = setup();
+    store.setSong({ id: "s", title: "Song", duration: 30 });
+    store.addLine(buildLine(record("l1", 1)));
+    const snapshot = store.getSnapshot();
+    notifications.length = 0;
+
+    store.setSong({ id: "s", title: "Song", duration: 30 });
+    expect(store.getSnapshot()).toBe(snapshot);
+    expect(notifications).toHaveLength(0);
+
+    store.setSong({ id: "s", title: "Corrected", duration: 30 });
+    expect(store.getSnapshot().lines).toBe(snapshot.lines);
+    expect(store.getSnapshot().song?.title).toBe("Corrected");
+    expect(notifications).toHaveLength(1);
+  });
+
   it("passes transport changes to the clock and tells subscribers", () => {
     const { store, clock, notifications } = setup();
     store.setTransport("playing", 5);

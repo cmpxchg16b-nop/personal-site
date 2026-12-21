@@ -6,6 +6,7 @@ import {
   cueDotStates,
   karaokeStage,
   lineProgress,
+  lineScrollProgress,
   STAGE_LEAVE_SECONDS,
 } from "./progress";
 import type { KaraokeAnchor, KaraokeCue, KaraokeLine } from "./types";
@@ -80,15 +81,6 @@ describe("lineProgress", () => {
     expect(lineProgress(held, 3.5)).toBeCloseTo(2, 10);
   });
 
-  it("steps at two anchors of the same time", () => {
-    const step = line("甲乙丙", 0, [
-      { t: 1, p: 1 },
-      { t: 1, p: 3 },
-    ]);
-    expect(lineProgress(step, 0.5)).toBeCloseTo(0.5, 10);
-    expect(lineProgress(step, 1)).toBeCloseTo(3, 9);
-  });
-
   it("sweeps unevenly through a sparsely anchored line", () => {
     const sparse = line("我们再唱起这一首歌", 0, [
       { t: 2.4, p: 4.5 },
@@ -96,6 +88,20 @@ describe("lineProgress", () => {
     ]);
     expect(lineProgress(sparse, 1.2)).toBeCloseTo(2.25, 10);
     expect(lineProgress(sparse, 3.6)).toBeCloseTo(6.75, 10);
+  });
+});
+
+describe("lineScrollProgress", () => {
+  it("moves only between the singing start and last anchor", () => {
+    expect(lineScrollProgress(REFERENCE, 3.2)).toBeCloseTo(0, 9);
+    expect(lineScrollProgress(REFERENCE, 3.8)).toBeCloseTo(2 / 9, 9);
+    expect(lineScrollProgress(REFERENCE, 5.9)).toBeCloseTo(1, 9);
+    expect(lineScrollProgress(REFERENCE, 99)).toBeCloseTo(1, 9);
+  });
+
+  it("stays put for a zero-duration line", () => {
+    const held = line("甲", 1, [{ t: 1, p: 0 }]);
+    expect(lineScrollProgress(held, 2)).toBeCloseTo(0, 9);
   });
 });
 
@@ -117,44 +123,44 @@ describe("cueDotStates", () => {
     for (const dot of dots(-0.5) ?? []) expect(dot.opacity).toBeCloseTo(0, 9);
   });
 
-  it("takes the dots away one by one, rightmost first", () => {
+  it("takes the dots away one by one, leftmost first", () => {
     const at1 = dots(1) ?? [];
-    expect(at1.map((dot) => dot.opacity)).toEqual([near(1), near(1), near(0)]);
+    expect(at1.map((dot) => dot.opacity)).toEqual([near(0), near(1), near(1)]);
     const at2 = dots(2) ?? [];
-    expect(at2.map((dot) => dot.opacity)).toEqual([near(1), near(0), near(0)]);
+    expect(at2.map((dot) => dot.opacity)).toEqual([near(0), near(0), near(1)]);
   });
 
   it("fades each dot out just before its time is up", () => {
     const fading = dots(0.91) ?? [];
-    expect(fading[2].opacity).toBeGreaterThan(0);
-    expect(fading[2].opacity).toBeLessThan(1);
-    expect(dots(0.5)?.[2].opacity).toBeCloseTo(1, 9);
+    expect(fading[0].opacity).toBeGreaterThan(0);
+    expect(fading[0].opacity).toBeLessThan(1);
+    expect(dots(0.5)?.[0].opacity).toBeCloseTo(1, 9);
   });
 
   it("breathes the last dot between solid and hollow", () => {
-    expect(dots(2)?.[0].fill).toBeCloseTo(1, 9);
-    expect(dots(2.3)?.[0].fill).toBeCloseTo(0, 10);
-    expect(dots(2.6)?.[0].fill).toBeCloseTo(1, 10);
-    expect(dots(2.9)?.[0].fill).toBeCloseTo(0, 10);
-    expect(dots(2.15)?.[0].fill).toBeCloseTo(0.5, 10);
+    expect(dots(2)?.[2].fill).toBeCloseTo(1, 9);
+    expect(dots(2.3)?.[2].fill).toBeCloseTo(0, 10);
+    expect(dots(2.6)?.[2].fill).toBeCloseTo(1, 10);
+    expect(dots(2.9)?.[2].fill).toBeCloseTo(0, 10);
+    expect(dots(2.15)?.[2].fill).toBeCloseTo(0.5, 10);
     // Every moment of the blink keeps the dot visible.
     for (const time of [2.1, 2.3, 2.45, 2.6, 2.8]) {
-      expect(dots(time)?.[0].opacity).toBeCloseTo(1, 9);
+      expect(dots(time)?.[2].opacity).toBeCloseTo(1, 9);
     }
   });
 
   it("fades the last dot away over the final half breath", () => {
-    expect(dots(2.9)?.[0].opacity).toBeCloseTo(1, 9);
-    expect(dots(3.05)?.[0].opacity).toBeCloseTo(0.5, 10);
-    expect(dots(3.2)?.[0].opacity).toBeCloseTo(0, 9);
-    expect(dots(5)?.[0].opacity).toBeCloseTo(0, 9);
+    expect(dots(2.9)?.[2].opacity).toBeCloseTo(1, 9);
+    expect(dots(3.05)?.[2].opacity).toBeCloseTo(0.5, 10);
+    expect(dots(3.2)?.[2].opacity).toBeCloseTo(0, 9);
+    expect(dots(5)?.[2].opacity).toBeCloseTo(0, 9);
   });
 
   it("blinks at the requested period", () => {
-    expect(dots(2.5, 1)?.[0].fill).toBeCloseTo(0, 10);
-    expect(dots(3, 1)?.[0].fill).toBeCloseTo(1, 10);
+    expect(dots(2.5, 1)?.[2].fill).toBeCloseTo(0, 10);
+    expect(dots(3, 1)?.[2].fill).toBeCloseTo(1, 10);
     // A period of zero would divide by zero: the default stands.
-    expect(dots(2.3, 0)?.[0].fill).toBeCloseTo(0, 10);
+    expect(dots(2.3, 0)?.[2].fill).toBeCloseTo(0, 10);
   });
 
   it("has nothing to say about a line without a cue", () => {
@@ -208,6 +214,13 @@ describe("karaokeStage", () => {
     ]);
     expect(karaokeStage(lines, 4, 1).map((e) => e.line)).toEqual([b]);
     expect(karaokeStage(lines, 4, 0)).toEqual([]);
+  });
+
+  it("never overlaps multiple previews beyond the supported two rows", () => {
+    expect(karaokeStage(lines, 4, 3).map((entry) => entry.role)).toEqual([
+      "current",
+      "next",
+    ]);
   });
 
   it("brings a cued line on stage with its cue", () => {

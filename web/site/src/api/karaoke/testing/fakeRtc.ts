@@ -241,6 +241,8 @@ export class FakeAudioContext {
   /** What `createBufferSource().start()` was last called with. */
   lastStart: { when: number; offset: number } | null = null;
   lastStopAt: number | null = null;
+  outputTimestamp: AudioTimestamp = { contextTime: 0, performanceTime: 0 };
+  lastBufferSource: { onended: (() => void) | null } | null = null;
 
   constructor() {
     this.state = FakeAudioContext.nextState;
@@ -262,7 +264,7 @@ export class FakeAudioContext {
   createBufferSource(): unknown {
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const ctx = this;
-    return {
+    const source = {
       buffer: null as unknown,
       onended: null as (() => void) | null,
       connect() {},
@@ -274,6 +276,12 @@ export class FakeAudioContext {
         ctx.lastStopAt = when;
       },
     };
+    this.lastBufferSource = source;
+    return source;
+  }
+
+  getOutputTimestamp(): AudioTimestamp {
+    return { ...this.outputTimestamp };
   }
 
   createMediaStreamDestination(): unknown {

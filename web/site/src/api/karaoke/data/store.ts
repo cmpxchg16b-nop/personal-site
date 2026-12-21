@@ -103,6 +103,20 @@ export class KaraokeStore implements KaraokeSource {
 
   /** Starts a new song: every line buffered so far is dropped. */
   setSong(song: KaraokeSong): void {
+    // Publisher.restart() repeats the header for a seek or reconnect. It is
+    // not a new song: keep the current frame populated while replacement line
+    // records arrive, rather than flashing an empty lyric overlay.
+    if (this.song?.id === song.id) {
+      if (
+        this.song.title === song.title &&
+        this.song.duration === song.duration
+      ) {
+        return;
+      }
+      this.song = song;
+      this.publish();
+      return;
+    }
     this.song = song;
     this.lines = [];
     this.publish();

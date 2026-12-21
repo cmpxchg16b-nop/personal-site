@@ -19,8 +19,9 @@
 //     line it has just replaced) — karaokeStage();
 //   - how far each character is filled — lineProgress();
 //   - what the start cue's dots look like — cueDotStates().
-// The fill reaches the DOM as one CSS custom property per character, so a
-// frame's work is a few style writes and no layout.
+// Fill reaches the DOM as one CSS custom property per character; line motion
+// is transform/opacity sampled from `since`. React still reconciles the stage
+// each frame, but playback progress does not alter the text layout geometry.
 //
 // Apart from the text, the overlay is transparent: the box has no
 // background and takes no pointer, so the page underneath stays clickable.
@@ -50,7 +51,7 @@ export interface KaraokeLyricsProps {
   time: number;
   /** Whether the song is on (playing or paused). When false nothing is drawn. */
   active?: boolean;
-  /** How many lines are on stage at most: the current one and its previews. */
+  /** Current-only (1) or current plus one preview (2); larger values are capped. */
   maxLines?: number;
   /** Font size of the current line; previews are drawn at 62% of it. */
   fontSize?: number | string;
@@ -58,6 +59,8 @@ export interface KaraokeLyricsProps {
   baseColor?: string;
   /** The color text fills with as it is sung. */
   fillColor?: string;
+  /** Half-width of the active character's color transition, in CSS pixels. */
+  fillSoftness?: number;
   /** The outline color, for legibility over any wallpaper. */
   strokeColor?: string;
   /** The outline width in pixels. */
@@ -137,6 +140,7 @@ export default function KaraokeLyrics({
   fontSize = "clamp(26px, 4vw, 48px)",
   baseColor = "#ffffff",
   fillColor = "#ffd54a",
+  fillSoftness = 1.25,
   strokeColor = "#101010",
   strokeWidth = 3,
   cueColor,
@@ -151,14 +155,28 @@ export default function KaraokeLyrics({
   className,
   sx,
 }: KaraokeLyricsProps) {
-  const stage = active ? karaokeStage(lines, time, maxLines) : [];
+  const lineCount = Number.isFinite(maxLines)
+    ? Math.min(2, Math.trunc(maxLines))
+    : 2;
+  const stage = active ? karaokeStage(lines, time, lineCount) : [];
   if (stage.length === 0) return null;
+  const current = stage.find((entry) => entry.role === "current");
+  const staggered = align === "center" && lineCount >= 2;
+  const rowById = new Map(lines.map((line, index) => [line.id, (index % 2) as 0 | 1]));
+  // The incoming current line already occupies the opposite stable row. Hold
+  // the following preview until the previous line has left that row instead
+  // of painting two different lines over one another during the handoff.
+  const visibleStage = stage.some((entry) => entry.role === "previous")
+    ? stage.filter((entry) => entry.role !== "next")
+    : stage;
+  const softness = Number.isFinite(fillSoftness) ? Math.max(0, fillSoftness) : 1.25;
 
   const placement = bottom ?? (positioning === "fixed" ? "7vh" : "7%");
   const variables = {
     "--karaoke-size": typeof fontSize === "number" ? `${fontSize}px` : fontSize,
     "--karaoke-base": baseColor,
     "--karaoke-fill": fillColor,
+    "--karaoke-fill-softness": `${softness}px`,
     "--karaoke-stroke": strokeColor,
     "--karaoke-stroke-width": `${strokeWidth}px`,
     "--karaoke-cue": cueColor ?? fillColor,
@@ -191,25 +209,33 @@ export default function KaraokeLyrics({
       onKeyDown={interaction?.onKeyDown}
       style={variables}
       sx={[
-        karaokeRootSx(align, positioning, maxLines),
+        karaokeRootSx(align, positioning, lineCount),
         ...(Array.isArray(sx) ? sx : [sx]),
       ]}
     >
-      {stage.map((entry) => (
+      <span data-karaoke-sr="" aria-live="polite" aria-atomic="true">
+        {current?.line.text ?? ""}
+      </span>
+      {visibleStage.map((entry) => (
         <KaraokeLine
           key={entry.line.id}
           line={entry.line}
           role={entry.role}
           time={time}
           since={entry.since}
-          blinkPeriod={cueBlinkPeriod}
-          control={
-            interaction !== undefined && entry.role === "current" ? (
-              <Controls interaction={interaction} />
-            ) : undefined
+          row={
+            staggered
+              ? (rowById.get(entry.line.id) ?? 0)
+              : entry.role === "next"
+                ? 1
+                : 0
           }
+          blinkPeriod={cueBlinkPeriod}
         />
       ))}
+      {interaction !== undefined && (
+        <Controls key="controls" interaction={interaction} />
+      )}
     </Box>
   );
 }

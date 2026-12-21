@@ -99,6 +99,24 @@ describe("AudioSink", () => {
     expect(sink.now()).toBeCloseTo(after + 7, 3);
   });
 
+  it("interpolates between batched audio timestamps on the high-resolution clock", () => {
+    const performanceNow = vi.spyOn(performance, "now").mockReturnValue(10_000);
+    const sink = new AudioSink();
+    sink.unlock();
+    // At 10s the output position is 0.98s; adding output latency puts the
+    // render clock at 1s. clockOffset was 10s when the context opened.
+    ctx().currentTime = 1;
+    ctx().outputTimestamp = { contextTime: 0.98, performanceTime: 10_000 };
+    expect(sink.now()).toBeCloseTo(11, 9);
+
+    // Neither audio value changes between display frames. The reading still
+    // advances continuously, with output latency retained in the render axis.
+    performanceNow.mockReturnValue(10_008);
+    expect(sink.now()).toBeCloseTo(11.008, 9);
+    performanceNow.mockReturnValue(10_016);
+    expect(sink.now()).toBeCloseTo(11.016, 9);
+  });
+
   it("runs on the system clock, and arms a gesture unlock, while suspended", () => {
     FakeAudioContext.nextState = "suspended";
     FakeAudioContext.gestureRequired = true;

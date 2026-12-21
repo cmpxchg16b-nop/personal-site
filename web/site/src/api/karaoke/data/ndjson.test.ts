@@ -220,6 +220,20 @@ describe("parseRecord", () => {
     );
   });
 
+  it("rejects a color jump between anchors at the same instant", () => {
+    const withAnchors = (anchors: unknown) =>
+      rejected(JSON.stringify({ ...LINE, anchors }));
+    expect(withAnchors([{ t: LINE.start, p: 1 }])).toBe(
+      "line: anchors at the same time must keep the same position",
+    );
+    expect(
+      withAnchors([
+        { t: 3.8, p: 2 },
+        { t: 3.8, p: 3 },
+      ]),
+    ).toBe("line: anchors at the same time must keep the same position");
+  });
+
   it("rejects a malformed line or cue", () => {
     expect(rejected(JSON.stringify({ ...LINE, id: "" }))).toBe(
       "line: id must be a non-empty string",

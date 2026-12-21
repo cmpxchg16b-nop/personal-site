@@ -4,6 +4,8 @@ import {
   DEFAULT_DEADBAND,
   DEFAULT_HARD_RESYNC,
   DEFAULT_SLEW_GAIN,
+  DEFAULT_SLEW_SECONDS,
+  LATENCY_SLEW_SECONDS,
   PlaybackClock,
 } from "./clock";
 
@@ -47,10 +49,37 @@ describe("PlaybackClock", () => {
   });
 
   it("slews a small error towards the sender", () => {
-    const { clock } = makeClock();
+    const { clock, source } = makeClock();
     clock.play(0);
     expect(clock.sync(0.04)).toBeCloseTo(0.04, 10);
-    expect(clock.time()).toBeCloseTo(0.04 * DEFAULT_SLEW_GAIN, 10);
+    expect(clock.time()).toBeCloseTo(0, 10);
+    source.now = DEFAULT_SLEW_SECONDS / 2;
+    expect(clock.time()).toBeCloseTo(
+      DEFAULT_SLEW_SECONDS / 2 + 0.04 * DEFAULT_SLEW_GAIN * 0.5,
+      10,
+    );
+    source.now = DEFAULT_SLEW_SECONDS;
+    expect(clock.time()).toBeCloseTo(
+      DEFAULT_SLEW_SECONDS + 0.04 * DEFAULT_SLEW_GAIN,
+      10,
+    );
+  });
+
+  it("does not run backwards while absorbing a small negative error", () => {
+    const { clock, source } = makeClock();
+    clock.play(10);
+    expect(clock.sync(9.96)).toBeCloseTo(-0.04, 10);
+    expect(clock.time()).toBeCloseTo(10, 10);
+    source.now = DEFAULT_SLEW_SECONDS / 2;
+    expect(clock.time()).toBeCloseTo(
+      10 + DEFAULT_SLEW_SECONDS / 2 - 0.04 * DEFAULT_SLEW_GAIN * 0.5,
+      10,
+    );
+    source.now = DEFAULT_SLEW_SECONDS;
+    expect(clock.time()).toBeCloseTo(
+      10 + DEFAULT_SLEW_SECONDS - 0.04 * DEFAULT_SLEW_GAIN,
+      10,
+    );
   });
 
   it("leaves an error inside the deadband alone", () => {
@@ -64,7 +93,7 @@ describe("PlaybackClock", () => {
     const { clock } = makeClock();
     clock.play(0);
     expect(clock.sync(DEFAULT_HARD_RESYNC)).toBeCloseTo(DEFAULT_HARD_RESYNC, 10);
-    expect(clock.time()).toBe(DEFAULT_HARD_RESYNC);
+    expect(clock.time()).toBeCloseTo(DEFAULT_HARD_RESYNC, 10);
     expect(clock.sync(DEFAULT_HARD_RESYNC)).toBeCloseTo(0, 10);
   });
 
@@ -90,11 +119,16 @@ describe("PlaybackClock", () => {
   });
 
   it("allows for the time a record took to arrive", () => {
-    const { clock } = makeClock();
+    const { clock, source } = makeClock();
     clock.play(0);
     // The sender read 0.01 when it sent the record; it took 30ms to arrive.
     expect(clock.sync(0.01, 0.03)).toBeCloseTo(0.04, 10);
-    expect(clock.time()).toBeCloseTo(0.04 * DEFAULT_SLEW_GAIN, 10);
+    expect(clock.time()).toBeCloseTo(0, 10);
+    source.now = DEFAULT_SLEW_SECONDS;
+    expect(clock.time()).toBeCloseTo(
+      DEFAULT_SLEW_SECONDS + 0.04 * DEFAULT_SLEW_GAIN,
+      10,
+    );
   });
 
   it("ignores a record that arrived late", () => {
@@ -126,7 +160,13 @@ describe("PlaybackClock", () => {
     // A record that was held up for 100ms makes the receiver look ahead;
     // the one before it still says how far behind, and that is what counts.
     expect(clock.sync(1.18)).toBeCloseTo(left, 10);
-    expect(clock.time()).toBeCloseTo(1.25 + 0.03 * DEFAULT_SLEW_GAIN + left * DEFAULT_SLEW_GAIN, 10);
+    const partiallyCorrected = 0.03 * DEFAULT_SLEW_GAIN;
+    expect(clock.time()).toBeCloseTo(1.25 + partiallyCorrected, 10);
+    source.now += DEFAULT_SLEW_SECONDS;
+    expect(clock.time()).toBeCloseTo(
+      1.25 + DEFAULT_SLEW_SECONDS + partiallyCorrected + left * DEFAULT_SLEW_GAIN,
+      10,
+    );
   });
 
   it("stops weighing a record once it is old", () => {
@@ -165,24 +205,61 @@ describe("PlaybackClock", () => {
     source.now = 1;
     expect(clock.time()).toBeCloseTo(11, 10);
     clock.setLatency(0.05);
-    expect(clock.time()).toBeCloseTo(10.95, 10);
+    expect(clock.time()).toBeCloseTo(11, 10);
     // The latency is not part of the sync error.
     expect(clock.sync(11)).toBeCloseTo(0, 10);
+    source.now = 1 + LATENCY_SLEW_SECONDS;
+    expect(clock.time()).toBeCloseTo(11 + LATENCY_SLEW_SECONDS - 0.05, 10);
     expect(clock.latencySeconds).toBeCloseTo(0.05, 9);
   });
 
+  it("keeps a paused picture fixed while the latency estimate changes", () => {
+    const { clock, source } = makeClock();
+    clock.play(5);
+    source.now = 1;
+    clock.setLatency(0.1);
+    source.now = 1 + LATENCY_SLEW_SECONDS / 2;
+    const pausedAt = clock.senderTime;
+    clock.pause(pausedAt);
+    const resting = clock.time();
+    clock.setLatency(0.3);
+    source.now = 60;
+    expect(clock.time()).toBeCloseTo(resting, 10);
+    expect(clock.latencySeconds).toBeCloseTo(0.05, 9);
+    // Resume inherits the applied latency, not the pending target.
+    clock.play(pausedAt);
+    expect(clock.time()).toBeCloseTo(resting, 10);
+  });
+
+  it("keeps a playing seek exact after an in-flight latency slew", () => {
+    const { clock, source } = makeClock();
+    clock.play(0);
+    clock.setLatency(0.1);
+    source.now = LATENCY_SLEW_SECONDS / 2;
+    const applied = clock.latencySeconds;
+    expect(applied).toBeCloseTo(0.05, 10);
+
+    // This is LoopbackKaraokeSession.seek's sender-side compensation.
+    clock.play(13 + applied);
+    expect(clock.time()).toBeCloseTo(13, 10);
+    source.now = LATENCY_SLEW_SECONDS;
+    expect(clock.time()).toBeCloseTo(13.5, 10);
+  });
+
   it("keeps the latency estimate sane", () => {
-    const { clock } = makeClock();
+    const { clock, source } = makeClock();
     clock.play(1);
     clock.setLatency(-1);
     expect(clock.latencySeconds).toBeCloseTo(0, 9);
     clock.setLatency(Number.NaN);
     expect(clock.latencySeconds).toBeCloseTo(0, 9);
     clock.setLatency(99);
+    expect(clock.latencySeconds).toBeCloseTo(0, 9);
+    source.now = LATENCY_SLEW_SECONDS;
     expect(clock.latencySeconds).toBeCloseTo(0.5, 9);
     // Never before the start of the song.
     clock.setLatency(0.5);
-    expect(clock.time()).toBeCloseTo(0.5, 9);
+    expect(clock.time()).toBeCloseTo(1 + LATENCY_SLEW_SECONDS - 0.5, 9);
   });
 
   it("runs on the system clock when given no clock of its own", () => {

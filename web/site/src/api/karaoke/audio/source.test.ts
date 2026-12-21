@@ -124,6 +124,36 @@ describe("AudioSource", () => {
     expect(ctx().lastStart).toMatchObject({ when: near(0), offset: near(7) });
   });
 
+  it("recognizes natural end immediately and reports it once", () => {
+    const onEnded = vi.fn();
+    const source = new AudioSource(TRACK, { onEnded });
+    source.prepare();
+    source.play();
+    const ctx = FakeAudioContext.instances[0];
+    ctx.currentTime = 30;
+    ctx.lastBufferSource?.onended?.();
+
+    expect(source.isPlaying).toBe(false);
+    expect(source.time()).toBeCloseTo(30, 9);
+    expect(onEnded).toHaveBeenCalledTimes(1);
+    ctx.lastBufferSource?.onended?.();
+    expect(onEnded).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores an old voice's delayed end after pause and resume", () => {
+    const onEnded = vi.fn();
+    const source = new AudioSource(TRACK, { onEnded });
+    source.prepare();
+    source.play();
+    const oldVoice = FakeAudioContext.instances[0].lastBufferSource;
+    source.pause();
+    source.play();
+
+    oldVoice?.onended?.();
+    expect(source.isPlaying).toBe(true);
+    expect(onEnded).not.toHaveBeenCalled();
+  });
+
   it("does not play before it is prepared", () => {
     const { source } = setup();
     source.play();

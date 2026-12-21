@@ -368,13 +368,36 @@ describe("LoopbackKaraokeSender transport", () => {
     });
   });
 
+  it("rewinds a pre-audio seek when stopped", async () => {
+    const { sender, channel, records } = await setup();
+    channel.open();
+    sender.seek(12);
+    sender.stop();
+
+    expect(sender.transport).toBe("stopped");
+    expect(sender.time()).toBeCloseTo(0, 9);
+    expect(records().at(-1)).toMatchObject({
+      type: "transport",
+      state: "stopped",
+      at: near(0),
+    });
+    sender.play();
+    await settle();
+    expect(FakeAudioContext.instances[0].lastStart).toMatchObject({
+      when: near(0),
+      offset: near(0),
+    });
+  });
+
   it("ends the song by itself", async () => {
     const { sender, channel, records, states } = await setup();
     channel.open();
     sender.play();
     await settle();
-    FakeAudioContext.instances[0].currentTime = 30;
-    vi.advanceTimersByTime(250);
+    const ctx = FakeAudioContext.instances[0];
+    ctx.currentTime = 30;
+    // No publishing tick: the audio source's own ended event stops transport.
+    ctx.lastBufferSource?.onended?.();
 
     expect(sender.transport).toBe("stopped");
     expect(records().at(-1)).toMatchObject({
@@ -383,6 +406,7 @@ describe("LoopbackKaraokeSender transport", () => {
       at: near(0),
     });
     expect(states).toEqual(["playing", "stopped"]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("tells the channel's state", async () => {

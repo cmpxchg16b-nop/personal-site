@@ -221,6 +221,7 @@ export class LoopbackKaraokeSender {
     this.epoch += 1;
     this.setPreparing(false);
     this.audio?.stop();
+    this.position = 0;
     this.stopTicker();
     this.setState("stopped");
     this.publisher.setTransport("stopped");
@@ -273,7 +274,7 @@ export class LoopbackKaraokeSender {
 
   private attachAudio(track: AudioTrackData): void {
     if (this.audio === null) {
-      const audio = new AudioSource(track);
+      const audio = new AudioSource(track, { onEnded: () => this.finish() });
       // Inside the user gesture that asked for sound.
       audio.prepare();
       audio.seek(this.position);
@@ -318,11 +319,20 @@ export class LoopbackKaraokeSender {
   private tick(): void {
     if (this.disposed || this.state !== "playing") return;
     if (this.time() >= this.song.lyrics.duration) {
-      this.audio?.stop();
-      this.stopTicker();
-      this.setState("stopped");
-      this.publisher.setTransport("stopped");
+      this.finish();
+      return;
     }
+    this.publisher.flush();
+  }
+
+  /** Natural audio end, with the 250ms tick retained only as a fallback. */
+  private finish(): void {
+    if (this.disposed || this.state !== "playing") return;
+    this.audio?.stop();
+    this.position = 0;
+    this.stopTicker();
+    this.setState("stopped");
+    this.publisher.setTransport("stopped");
     this.publisher.flush();
   }
 }

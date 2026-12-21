@@ -47,6 +47,7 @@ export class AudioSource {
   readonly duration: number;
 
   private readonly data: AudioTrackData;
+  private readonly onEnded: (() => void) | null;
   private ctx: AudioContext | null = null;
   private destination: MediaStreamAudioDestinationNode | null = null;
   private buffer: AudioBuffer | null = null;
@@ -55,9 +56,10 @@ export class AudioSource {
   private position = 0;
   private disposed = false;
 
-  constructor(track: AudioTrackData) {
+  constructor(track: AudioTrackData, options: { onEnded?: () => void } = {}) {
     this.data = track;
     this.duration = track.duration;
+    this.onEnded = options.onEnded ?? null;
   }
 
   /** The track to put on the wire, or null before prepare(). */
@@ -152,6 +154,16 @@ export class AudioSource {
     gain.connect(destination);
     source.start(now, offset);
     this.voice = { source, gain, startedAt: now, offset };
+    source.onended = () => {
+      source.disconnect();
+      gain.disconnect();
+      // pause/seek/stop clear this.voice before their delayed stop takes
+      // effect. An old voice's ended event must never stop its replacement.
+      if (this.voice?.source !== source) return;
+      this.voice = null;
+      this.position = this.duration;
+      this.onEnded?.();
+    };
   }
 
   private stopVoice(): void {
@@ -163,10 +175,6 @@ export class AudioSource {
     voice.gain.gain.cancelScheduledValues(now);
     voice.gain.gain.setValueAtTime(voice.gain.gain.value, now);
     voice.gain.gain.linearRampToValueAtTime(0, now + VOICE_FADE);
-    voice.source.onended = () => {
-      voice.source.disconnect();
-      voice.gain.disconnect();
-    };
     voice.source.stop(now + 2 * VOICE_FADE);
   }
 }

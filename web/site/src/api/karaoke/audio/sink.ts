@@ -63,13 +63,34 @@ export class AudioSink {
    * Monotonic playback time in seconds: the AudioContext's own clock
    * while it is running — the clock the sound is rendered on — and the
    * system clock while it is not, continuous across the change.
+   *
+   * currentTime advances in audio-callback-sized steps. getOutputTimestamp
+   * pairs the output stream's context position with a high-resolution system
+   * timestamp, so between callbacks we can advance on performance.now()
+   * without abandoning the audio clock. outputLatency restores the render
+   * clock coordinate; PlaybackClock still subtracts that latency exactly once
+   * when it calculates the audible lyric position.
    */
   now(): number {
     const ctx = this.graph?.ctx;
+    const systemNow = monotonicNow();
     if (ctx !== undefined && ctx.state === "running") {
+      const stamp = ctx.getOutputTimestamp?.();
+      if (
+        stamp !== undefined &&
+        stamp.contextTime !== undefined &&
+        Number.isFinite(stamp.contextTime) &&
+        stamp.performanceTime !== undefined &&
+        stamp.performanceTime > 0
+      ) {
+        const elapsed = Math.max(0, systemNow - stamp.performanceTime / 1000);
+        return (
+          stamp.contextTime + this.outputLatency + elapsed + this.clockOffset
+        );
+      }
       return ctx.currentTime + this.clockOffset;
     }
-    return monotonicNow();
+    return systemNow;
   }
 
   /** The AudioContext's state, or "none" before it is created. */

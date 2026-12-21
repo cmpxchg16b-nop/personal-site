@@ -40,6 +40,17 @@ export function lineProgress(line: KaraokeLine, time: number): number {
   return position < 0 ? 0 : position > length ? length : position;
 }
 
+/**
+ * How far an overflowing line should scroll, from its first sung instant to
+ * its last anchor. The renderer uses this only for current/frozen previous
+ * lines; previews always stay at zero. CSS turns it into actual overflow px.
+ */
+export function lineScrollProgress(line: KaraokeLine, time: number): number {
+  const end = line.anchors[line.anchors.length - 1]?.t ?? line.start;
+  if (!(time > line.start) || !(end > line.start)) return 0;
+  return clamp01((time - line.start) / (end - line.start));
+}
+
 /** How long a dot takes to fade away, ending exactly at its out time. */
 export const CUE_DOT_FADE = 0.18;
 
@@ -73,9 +84,9 @@ function dotOpacity(time: number, appearsAt: number, goneAt: number): number {
  * `time`, or null when the line carries no cue.
  *
  * - Before `cue.at` nothing is visible.
- * - The rightmost dot fades out by `cue.out[0]`, the middle one by
+ * - The leftmost dot fades out by `cue.out[0]`, the middle one by
  *   `cue.out[1]` (each fade ends exactly at its out time).
- * - The last dot stays solid until the middle one is gone, then breathes
+ * - The rightmost dot stays solid until the middle one is gone, then breathes
  *   between solid and hollow with `blinkPeriod` — solid at `out[1]`, hollow
  *   half a period later, solid again a period later — and fades away over
  *   the final half period, gone exactly when the line's coloring starts.
@@ -103,9 +114,9 @@ export function cueDotStates(
       : 1;
 
   const dots: CueDotState[] = [
-    { opacity: lastOpacity, fill },
-    { opacity: dotOpacity(time, cue.at, cue.out[1]), fill: 1 },
     { opacity: dotOpacity(time, cue.at, cue.out[0]), fill: 1 },
+    { opacity: dotOpacity(time, cue.at, cue.out[1]), fill: 1 },
+    { opacity: lastOpacity, fill },
   ];
   return dots;
 }
@@ -147,14 +158,17 @@ export function karaokeStage(
   maxLines: number,
   leave: number = STAGE_LEAVE_SECONDS,
 ): KaraokeStageLine[] {
-  if (maxLines <= 0) return [];
+  const requested = Number.isFinite(maxLines) ? Math.trunc(maxLines) : 2;
+  if (requested <= 0) return [];
   let current = -1;
   for (let i = 0; i < lines.length; i++) {
     if (lines[i].activateAt <= time) current = i;
     else break;
   }
   const stage: KaraokeStageLine[] = [];
-  const limit = current === -1 ? 1 : maxLines;
+  // The layout has one current row and at most one preview row. Returning
+  // more previews would paint them directly on top of one another.
+  const limit = Math.min(current === -1 ? 1 : requested, 2);
   for (let i = Math.max(current, 0); i < lines.length && stage.length < limit; i++) {
     const line = lines[i];
     stage.push({

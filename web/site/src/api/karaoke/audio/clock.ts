@@ -28,6 +28,8 @@ export interface PlaybackClockOptions {
   deadband?: number;
   /** The share of a soft error removed by one sync. */
   slewGain?: number;
+  /** Seconds over which a soft sender-clock correction is applied. */
+  slewSeconds?: number;
   /** How long a record keeps its say, in seconds; 2 by default. */
   window?: number;
 }
@@ -37,6 +39,10 @@ export interface PlaybackClockOptions {
 export const DEFAULT_HARD_RESYNC = 0.05;
 export const DEFAULT_DEADBAND = 0.005;
 export const DEFAULT_SLEW_GAIN = 0.35;
+export const DEFAULT_SLEW_SECONDS = 0.24;
+// Even a maximally changed latency estimate moves more slowly than playback,
+// so a routine latency update cannot make the sung boundary run backwards.
+export const LATENCY_SLEW_SECONDS = 1;
 export const DEFAULT_WINDOW = 2;
 
 // However many records a window holds, never more than this.
@@ -54,13 +60,20 @@ export class PlaybackClock implements PlaybackClockPort {
   private readonly hardResync: number;
   private readonly deadband: number;
   private readonly slewGain: number;
+  private readonly slewSeconds: number;
   private readonly window: number;
 
   // The sender's media time at `anchor` (the reading of `now` back then).
   private base = 0;
   private anchor = 0;
   private running = false;
+  private resting = false;
+  private restingTime = 0;
+  private restingLatency = 0;
+  // A soft correction is a continuous transition, not an immediate base jump.
+  private baseSlew: { from: number; startedAt: number } | null = null;
   private latency = 0;
+  private latencySlew: { from: number; startedAt: number } | null = null;
   // The records of the last `window` seconds, each as the `base` it
   // points to: the sender's stamp carried back to the anchor, before any
   // allowance for its journey. Independent of the base in force, so a
@@ -72,43 +85,105 @@ export class PlaybackClock implements PlaybackClockPort {
     this.hardResync = options.hardResync ?? DEFAULT_HARD_RESYNC;
     this.deadband = options.deadband ?? DEFAULT_DEADBAND;
     this.slewGain = options.slewGain ?? DEFAULT_SLEW_GAIN;
+    this.slewSeconds =
+      options.slewSeconds !== undefined && Number.isFinite(options.slewSeconds)
+        ? Math.max(0, options.slewSeconds)
+        : DEFAULT_SLEW_SECONDS;
     this.window = options.window ?? DEFAULT_WINDOW;
+  }
+
+  private static smoothstep(phase: number): number {
+    const t = phase <= 0 ? 0 : phase >= 1 ? 1 : phase;
+    return t * t * (3 - 2 * t);
+  }
+
+  private baseAt(now: number): number {
+    const slew = this.baseSlew;
+    if (slew === null || this.slewSeconds === 0) return this.base;
+    const phase = PlaybackClock.smoothstep((now - slew.startedAt) / this.slewSeconds);
+    return slew.from + (this.base - slew.from) * phase;
+  }
+
+  private latencyAt(now: number): number {
+    const slew = this.latencySlew;
+    if (slew === null) return this.latency;
+    const phase = PlaybackClock.smoothstep(
+      (now - slew.startedAt) / LATENCY_SLEW_SECONDS,
+    );
+    return slew.from + (this.latency - slew.from) * phase;
+  }
+
+  /** The latency in the current transport coordinate, not merely the target. */
+  private currentLatency(now: number): number {
+    if (this.running) return this.latencyAt(now);
+    return this.resting ? this.restingLatency : this.latency;
+  }
+
+  /** Explicit re-anchors keep the applied latency; the next poll may slew anew. */
+  private freezeLatency(now: number): void {
+    const applied = this.currentLatency(now);
+    this.latency = applied;
+    this.restingLatency = applied;
+    this.latencySlew = null;
   }
 
   /** The media position to draw right now, in seconds. */
   time(): number {
-    const position = this.running
-      ? this.base + (this.now() - this.anchor)
-      : this.base;
-    return position > this.latency ? position - this.latency : 0;
+    const now = this.now();
+    if (!this.running) return this.restingTime;
+    const position = this.baseAt(now) + (now - this.anchor) - this.latencyAt(now);
+    return position > 0 ? position : 0;
   }
 
   /** The sender's media position as last anchored, before the latency shift. */
   get senderTime(): number {
-    return this.running ? this.base + (this.now() - this.anchor) : this.base;
+    const now = this.now();
+    return this.running ? this.baseAt(now) + (now - this.anchor) : this.base;
   }
 
   /** The latency estimate currently subtracted, in seconds. */
   get latencySeconds(): number {
-    return this.latency;
+    return this.currentLatency(this.now());
   }
 
   play(at: number): void {
+    const now = this.now();
+    // Resume and playing seeks must not inherit a latency transition from a
+    // different transport coordinate. Freeze the value used to compensate
+    // this command, so the target frame remains exact on subsequent frames.
+    this.freezeLatency(now);
     this.base = at;
-    this.anchor = this.now();
+    this.anchor = now;
     this.running = true;
+    this.resting = false;
+    this.baseSlew = null;
     this.recent.length = 0;
   }
 
   pause(at: number): void {
+    const now = this.now();
+    const applied = this.currentLatency(now);
+    this.restingTime = Math.max(0, at - applied);
+    this.restingLatency = applied;
     this.base = at;
+    this.anchor = now;
     this.running = false;
+    this.resting = true;
+    this.baseSlew = null;
+    // A paused picture stays at this exact position even if latency polling
+    // continues. The new estimate is used when playback resumes.
+    this.latencySlew = null;
     this.recent.length = 0;
   }
 
   stop(): void {
+    this.freezeLatency(this.now());
     this.base = 0;
+    this.restingTime = 0;
     this.running = false;
+    this.resting = false;
+    this.baseSlew = null;
+    this.latencySlew = null;
     this.recent.length = 0;
   }
 
@@ -143,19 +218,29 @@ export class PlaybackClock implements PlaybackClockPort {
     for (const each of this.recent) {
       if (each.mark > leastDelayed) leastDelayed = each.mark;
     }
-    const error = leastDelayed + delay - this.base;
+    const currentBase = this.baseAt(now);
+    const error = leastDelayed + delay - currentBase;
     if (Math.abs(error) >= this.hardResync) {
       // Where the least delayed record says the song is.
       this.base = leastDelayed + delay;
+      this.baseSlew = null;
     } else if (Math.abs(error) > this.deadband) {
-      this.base += error * this.slewGain;
+      const from = currentBase;
+      this.base = from + error * this.slewGain;
+      this.baseSlew =
+        this.slewSeconds > 0 ? { from, startedAt: now } : null;
     }
     return error;
   }
 
-  /** Sets the audio latency to subtract; the drawn position shifts by the change. */
+  /** Smoothly changes the audio latency subtracted while playing. */
   setLatency(seconds: number): void {
     if (!Number.isFinite(seconds)) return;
-    this.latency = seconds < 0 ? 0 : seconds > MAX_LATENCY ? MAX_LATENCY : seconds;
+    const target = seconds < 0 ? 0 : seconds > MAX_LATENCY ? MAX_LATENCY : seconds;
+    const now = this.now();
+    const from = this.currentLatency(now);
+    this.latency = target;
+    this.latencySlew =
+      this.running && target !== from ? { from, startedAt: now } : null;
   }
 }

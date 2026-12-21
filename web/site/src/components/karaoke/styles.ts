@@ -1,48 +1,56 @@
 import type { SxProps, Theme } from "@mui/material/styles";
-import { keyframes } from "@mui/material/styles";
+import type { CSSProperties } from "react";
 import { STAGE_LEAVE_SECONDS } from "@/api/karaoke/data";
+import type { KaraokeRole } from "@/api/karaoke/data";
 import type { KaraokeAlign } from "./types";
 import type { KaraokePositioning } from "./types";
 
-// Row geometry, in em of the overlay's font size. Every line is laid out
-// once, at full size, in the same grid cell; its role only transforms it —
-// so a preview being promoted to the current line never reflows anything,
-// and the overlay's own width is simply the widest line's.
+// Row geometry, in em of the overlay's font size. In two-line mode a line's
+// row comes from its stable lyric-index parity, never from its current role.
 export const LINE_HEIGHT = 1.35;
 export const ROW_GAP = 0.25;
 export const NEXT_SCALE = 0.62;
 export const NEXT_OPACITY = 0.62;
-// How long a line takes to move up from the preview row into the current
-// row, in milliseconds.
-const ENTER_MS = 280;
+// Promotion changes scale/opacity in the same slot, never horizontal or
+// vertical placement. The phase freezes on pause and seeks exactly.
+export const ENTER_SECONDS = 0.28;
 
 // How far from the side edge a left- or right-aligned overlay starts.
 const EDGE = { fixed: "4vw", absolute: "4%" } as const;
 
-// Where a line stands is a function of how long it has been in its role
-// (`--karaoke-since`), not of what happened to be rendered before: each
-// role's animation is started at the phase that time says it should be
-// at (a negative delay). A frame taken in the middle of a change of line
-// therefore looks the same whether it was reached by playing or by
-// seeking, and a line that mounts already half gone is drawn half gone.
-const enterCurrent = keyframes({
-  from: {
-    transform: `translateY(${LINE_HEIGHT + ROW_GAP}em) scale(${NEXT_SCALE})`,
-    opacity: NEXT_OPACITY,
-  },
-  to: { transform: "translateY(0) scale(1)", opacity: 1 },
-});
-// The replaced line clears the row quickly, so the incoming line never
-// has to be read through it.
-const leaveCurrent = keyframes({
-  "0%": { opacity: 1, transform: "translateY(0)" },
-  "45%": { opacity: 0.2, transform: "translateY(-0.35em)" },
-  "100%": { opacity: 0, transform: "translateY(-0.7em)" },
-});
-const appearNext = keyframes({
-  from: { opacity: 0 },
-  to: { opacity: NEXT_OPACITY },
-});
+function clamp01(value: number): number {
+  return value <= 0 ? 0 : value >= 1 ? 1 : value;
+}
+
+/** The exact visual phase of a line at its media-time role age. */
+export function karaokeLineStyle(
+  role: KaraokeRole,
+  since: number,
+  row: 0 | 1 = 0,
+): CSSProperties {
+  const age = Number.isFinite(since) ? Math.max(0, since) : 0;
+  const rowY = row * (LINE_HEIGHT + ROW_GAP);
+  if (role === "next") {
+    return {
+      transform: `translateY(${rowY}em) scale(${NEXT_SCALE})`,
+      opacity: NEXT_OPACITY,
+    };
+  }
+  const phase = clamp01(
+    age / (role === "current" ? ENTER_SECONDS : STAGE_LEAVE_SECONDS),
+  );
+  if (role === "previous") {
+    return {
+      opacity: (1 - phase) ** 2,
+      transform: `translateY(${rowY}em) scale(1)`,
+    };
+  }
+  const eased = 1 - (1 - phase) ** 3;
+  return {
+    opacity: NEXT_OPACITY + (1 - NEXT_OPACITY) * eased,
+    transform: `translateY(${rowY}em) scale(${NEXT_SCALE + (1 - NEXT_SCALE) * eased})`,
+  };
+}
 
 /**
  * The overlay's styles. Colors, sizes and offsets are not here: they come
@@ -53,6 +61,9 @@ export function karaokeRootSx(
   positioning: KaraokePositioning,
   maxLines: number,
 ): SxProps<Theme> {
+  // A bounded, explicit root width supports CSS container-query units for
+  // overflow scrolling. Side alignment uses all but its edge safe area.
+  const staggered = align === "center" && maxLines >= 2;
   return {
     position: positioning,
     ...(align === "center"
@@ -64,18 +75,30 @@ export function karaokeRootSx(
     // The default placement, plus however far the user has dragged it.
     transform:
       "translate(calc(var(--karaoke-anchor-x, 0%) + var(--karaoke-x, 0px)), var(--karaoke-y, 0px))",
-    // Shrink to the widest line; a line too long for the viewport (or the
-    // container) wraps between its characters.
     display: "grid",
+    gridTemplateColumns: "minmax(0, 1fr)",
     justifyItems: align === "left" ? "start" : align === "right" ? "end" : "center",
     alignItems: "start",
-    width: "max-content",
+    width:
+      align === "center"
+        ? positioning === "fixed"
+          ? "88vw"
+          : "88%"
+        : positioning === "fixed"
+          ? "calc(96vw - 16px)"
+          : "calc(96% - 16px)",
     maxWidth:
-      positioning === "fixed" ? "calc(100vw - 32px)" : "calc(100% - 32px)",
+      align === "center"
+        ? positioning === "fixed"
+          ? "calc(100vw - 32px)"
+          : "calc(100% - 32px)"
+        : positioning === "fixed"
+          ? "calc(96vw - 16px)"
+          : "calc(96% - 16px)",
     // Exactly as tall as its rows.
     height: `calc(var(--karaoke-size) * ${
       maxLines >= 2
-        ? LINE_HEIGHT + ROW_GAP + LINE_HEIGHT * NEXT_SCALE
+        ? LINE_HEIGHT * 2 + ROW_GAP
         : LINE_HEIGHT
     })`,
     fontSize: "var(--karaoke-size)",
@@ -88,6 +111,7 @@ export function karaokeRootSx(
     pointerEvents: "none",
     userSelect: "none",
     contain: "layout style",
+    containerType: "inline-size",
     "&:focus-visible": {
       outline: "2px solid rgba(255, 255, 255, 0.75)",
       outlineOffset: 6,
@@ -97,23 +121,37 @@ export function karaokeRootSx(
     "& [data-karaoke-line]": {
       gridArea: "1 / 1",
       display: "block",
+      boxSizing: "border-box",
+      width: "max-content",
+      minWidth: 0,
+      maxWidth: "100%",
+      paddingInline: "var(--karaoke-stroke-width)",
+      overflow: "hidden",
+      whiteSpace: "nowrap",
       transformOrigin:
         align === "left" ? "0 0" : align === "right" ? "100% 0" : "50% 0",
       willChange: "transform, opacity",
     },
     "& [data-karaoke-line][data-role='current']": {
-      animation: `${enterCurrent} ${ENTER_MS}ms cubic-bezier(0.2, 0.7, 0.2, 1) both`,
-      animationDelay: "calc(var(--karaoke-since, 0) * -1s)",
-    },
-    "& [data-karaoke-line][data-role='next']": {
-      transform: `translateY(${LINE_HEIGHT + ROW_GAP}em) scale(${NEXT_SCALE})`,
-      opacity: NEXT_OPACITY,
-      animation: `${appearNext} 200ms ease both`,
+      zIndex: 1,
     },
     "& [data-karaoke-line][data-role='previous']": {
-      animation: `${leaveCurrent} ${STAGE_LEAVE_SECONDS * 1000}ms linear both`,
-      animationDelay: "calc(var(--karaoke-since, 0) * -1s)",
+      pointerEvents: "none",
     },
+    ...(staggered
+      ? {
+          "& [data-karaoke-line][data-karaoke-row='0']": {
+            justifySelf: "start",
+            textAlign: "left",
+            transformOrigin: "0 0",
+          },
+          "& [data-karaoke-line][data-karaoke-row='1']": {
+            justifySelf: "end",
+            textAlign: "left",
+            transformOrigin: "100% 0",
+          },
+        }
+      : {}),
 
     // The line's text for assistive technology: present, not visible.
     "& [data-karaoke-sr]": {
@@ -135,24 +173,36 @@ export function karaokeRootSx(
       position: "relative",
       display: "inline-block",
     },
-    "&[data-interactive='true']:not([data-locked='true']) [data-karaoke-ink]": {
+    // Scroll only actual overflow. 100% is the text width and 100cqw the
+    // bounded root width; short lines clamp to zero instead of moving right.
+    "& [data-karaoke-text]": {
+      display: "inline-block",
+      whiteSpace: "nowrap",
+      textAlign: "left",
+      transform:
+        "translateX(min(0px, calc((100cqw - 100% - 2 * var(--karaoke-stroke-width)) * var(--karaoke-scroll, 0))))",
+      willChange: "transform",
+    },
+    "&[data-interactive='true']:not([data-locked='true']) [data-role='current'] [data-karaoke-ink]": {
       pointerEvents: "auto",
       cursor: "grab",
       // A touch drag moves the overlay instead of scrolling the page.
       touchAction: "none",
     },
-    "&[data-interactive='true'][data-dragging='true'] [data-karaoke-ink]": {
+    "&[data-interactive='true'][data-dragging='true'] [data-role='current'] [data-karaoke-ink]": {
       cursor: "grabbing",
     },
 
-    // The controls (reset, lock) sit on the corner of the current line's
-    // text. They are not shown at all until the pointer is over the lyric
+    // The controls (reset, lock) sit on the overlay's corner and keep their
+    // DOM identity across lines. They are hidden until the pointer is over it
     // — or a keyboard user tabs to them, who would otherwise focus
     // something invisible — and a locked overlay takes no pointer at all.
     "& [data-karaoke-controls]": {
       position: "absolute",
-      top: "-0.3em",
-      right: "-0.3em",
+      top: 0,
+      right: 0,
+      transform: "translate(35%, -35%)",
+      zIndex: 2,
       display: "inline-flex",
       gap: "2px",
       opacity: 0,
@@ -184,10 +234,11 @@ export function karaokeRootSx(
     // One character, in two layers. The element itself is the outline
     // layer: the glyph with a transparent fill under a centered stroke.
     // The ::after layer sits on top with the same glyph, filled with a
-    // gradient that is cut at --karaoke-p — a percentage of this
-    // character's own width — so the sung color can end anywhere inside
-    // the character. The fill layer covers the inner half of the stroke,
-    // which is therefore only seen outside the glyph.
+    // gradient centered on --karaoke-p — a percentage of this character's
+    // own width. A narrow feather avoids a one-pixel hard edge; it is zero
+    // for empty/full characters so neither endpoint leaks the other color.
+    // The fill layer covers the inner half of the stroke, which is therefore
+    // only seen outside the glyph.
     //
     // The outline needs two precautions. A text stroke is painted over
     // the fill by default, so on bold text a few pixels of it hide the
@@ -208,7 +259,7 @@ export function karaokeRootSx(
         position: "absolute",
         inset: 0,
         backgroundImage:
-          "linear-gradient(90deg, var(--karaoke-fill) 0, var(--karaoke-fill) var(--karaoke-p, 0%), var(--karaoke-base) var(--karaoke-p, 0%), var(--karaoke-base) 100%)",
+          "linear-gradient(90deg, var(--karaoke-fill) 0%, var(--karaoke-fill) clamp(0%, calc(var(--karaoke-p, 0%) - var(--karaoke-feather, 0px)), 100%), var(--karaoke-base) clamp(0%, calc(var(--karaoke-p, 0%) + var(--karaoke-feather, 0px)), 100%), var(--karaoke-base) 100%)",
         WebkitBackgroundClip: "text",
         backgroundClip: "text",
         color: "transparent",
@@ -248,14 +299,20 @@ export function karaokeRootSx(
     // simply not drawn. The coloring itself is the content, not motion.
     "@media (prefers-reduced-motion: reduce)": {
       "& [data-karaoke-line][data-role='current']": {
-        animation: "none",
-        transform: "none",
-        opacity: 1,
+        opacity: "1 !important",
       },
-      "& [data-karaoke-line][data-role='next']": { animation: "none" },
+      "& [data-karaoke-line][data-role='current'][data-karaoke-row='0']": {
+        transform: "translateY(0) scale(1) !important",
+      },
+      "& [data-karaoke-line][data-role='current'][data-karaoke-row='1']": {
+        transform: `translateY(${LINE_HEIGHT + ROW_GAP}em) scale(1) !important`,
+      },
       "& [data-karaoke-line][data-role='previous']": {
-        animation: "none",
-        opacity: 0,
+        opacity: "0 !important",
+      },
+      // The countdown remains informative without a breathing motion.
+      "& [data-karaoke-dot]::before": {
+        opacity: 1,
       },
     },
   };
