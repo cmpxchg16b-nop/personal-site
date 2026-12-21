@@ -10,25 +10,38 @@
 
 ## 1. 总体架构
 
-```
-  发送端（模拟音乐源）                     WebRTC                    接收端
- ┌───────────────────┐            ┌──────────────────┐        ┌────────────────────┐
- │ audio/AudioSource │ 音轨        │ link/KaraokePeer │        │ audio/AudioSink    │
- │  播放音轨数据      ├───────────►│  RTCPeerConnection│───────►│  AudioContext 播放  │
- │  给出精确位置      │  (Opus)    │  audio track      │        │  分析器、电平/音高  │
- ├───────────────────┤            ├──────────────────┤        ├────────────────────┤
- │ data/             │ NDJSON      │ DataChannel       │        │ data/              │
- │  LyricsPublisher  ├───────────►│ "karaoke-lyrics"  ├───────►│  LyricsSubscriber  │
- │  记录、分批、时钟  │  文本       │  有序、可靠        │        │  校验 → KaraokeStore│
- └───────────────────┘            └──────────────────┘        └─────────┬──────────┘
-                                                                        │ KaraokeSource
-                                                                        │ (snapshot + time)
-                                                              ┌─────────▼──────────┐
-                                                              │ components/karaoke │
-                                                              │  KaraokeLyricsPlayer│
-                                                              │   └ KaraokeLyrics   │
-                                                              │      lines + time   │
-                                                              └────────────────────┘
+```mermaid
+graph LR
+    subgraph SENDER["发送端（模拟音乐源）"]
+        AS["audio/AudioSource<br/>播放音轨数据，给出精确位置"]
+        PUB["data/LyricsPublisher<br/>记录、分批、时钟"]
+    end
+
+    subgraph LINK["link / KaraokePeer（WebRTC）"]
+        TRACK["音轨（Opus）"]
+        DC["DataChannel karaoke-lyrics<br/>有序、可靠"]
+    end
+
+    subgraph RECEIVER["接收端"]
+        SINK["audio/AudioSink<br/>AudioContext 播放、分析器"]
+        CLOCK["audio/PlaybackClock<br/>发送端位置 − 音频延迟"]
+        SUB["data/LyricsSubscriber → KaraokeStore<br/>校验、记录、时钟同步"]
+        SINK -->|"now()"| CLOCK
+        SUB -->|"play / pause / sync"| CLOCK
+        CLOCK -->|"time()"| SUB
+    end
+
+    subgraph UI["components/karaoke"]
+        PLAYER["KaraokeLyricsPlayer"]
+        LYRICS["KaraokeLyrics<br/>lines + time"]
+        PLAYER --> LYRICS
+    end
+
+    AS -->|"MediaStreamTrack"| TRACK
+    TRACK --> SINK
+    PUB -->|"NDJSON 文本"| DC
+    DC --> SUB
+    SUB -->|"KaraokeSource：snapshot + time"| PLAYER
 ```
 
 ### 1.1 模块与端口
@@ -83,7 +96,19 @@
 - 剩下的最左边的点从 `out[1]` 起在实心与空心之间呼吸（周期 0.6 s：实心 → 半个周期后空心 → 一个周期后实心），并在最后半个周期内淡出，**正好在 `start`（第一个字开始着色）时消失**。
 - 点消失后仍占位，文字不会跳动。
 
-以参考时间线为例（`at = t0`，`out = [t0+1, t0+2]`，`start = t0+3.2`）：t0 三个实心点；+1 s 最右点灭；+2 s 中间点灭；+2.3 s 空心、+2.6 s 实心、+2.9 s 空心；+3.2 s 最后一个点消失，同时第一个字开始着色。
+以参考时间线为例（`at = t0`，`out = [t0+1, t0+2]`，`start = t0+3.2`）：
+
+```mermaid
+timeline
+    title 起始提示的参考时间线
+    t0 : 三个实心点出现
+    t0 + 1s : 最右点消失
+    t0 + 2s : 中间点消失 : 末点开始呼吸
+    t0 + 2.3s : 空心
+    t0 + 2.6s : 实心
+    t0 + 2.9s : 空心 : 开始淡出
+    t0 + 3.2s : 末点消失 : 首字开始着色
+```
 
 ### 2.4 校验
 
@@ -119,6 +144,26 @@
 ### 3.3 与发送端同步
 
 发送端是权威：每次传输变化和每 0.5 s 的 `clock` 记录都告诉接收端歌曲在哪；两次记录之间接收端自己外推，从不等待网络。
+
+```mermaid
+sequenceDiagram
+    participant S as 发送端 LyricsPublisher
+    participant R as 接收端 LyricsSubscriber + PlaybackClock
+    S->>R: transport playing @ at
+    Note over R: 时钟锚在 at（此时单向延迟估计为 0）
+    R->>S: ping (id, t)
+    S-->>R: pong (id, t, at)
+    Note over R: 往返 = now − t；第 3 次回声起，单向延迟 = 最短往返的一半
+    loop 播放中，每 0.5 s
+        S-->>R: clock @ at
+        Note over R: 取最近 2 s 里最不迟到的一条<br/>偏差 > 5 ms 追赶 35%，≥ 50 ms 直接对齐
+    end
+    loop 播放中，每 1 s
+        R->>S: ping (id, t)
+        S-->>R: pong (id, t, at)
+    end
+    Note over R: 每秒读入站统计：绘制位置 = 发送端位置 −（抖动缓冲 + 输出延迟）
+```
 
 一条记录可能因为与时钟无关的原因迟到（主线程忙、重传），而迟到的记录总是让接收端显得"更靠前"。所以 `sync(at, delay)` 这样做：
 
@@ -164,6 +209,14 @@
 ### 4.3 换行与退场
 
 所有行都按完整尺寸排在同一个网格单元里，角色只做变换，所以预览行升为当前行时不会重排。入场、退场、预览出现都是 `since` 的函数：动画用 `animation-delay: calc(var(--karaoke-since) * -1s)` 从"已经过了多久"的位置开始播。于是同一个时刻的画面，无论它是播出来的还是跳过去的，都一样；中途挂载的行也直接画在半途。
+
+```mermaid
+stateDiagram-v2
+    [*] --> next: 上一行登场
+    next --> current: 它的 activateAt 到了
+    current --> previous: 下一行登场
+    previous --> [*]: since ≥ 退场时长
+```
 
 `prefers-reduced-motion` 下不做位移与淡入淡出。
 
