@@ -285,6 +285,8 @@ CONNECT /api/ss/wt           Authorization: Bearer <ticket>，成功后立即消
 WT listener 用 `http3.ConfigureTLSConfig`、`webtransport.Server.Upgrade` 和独立 UDP socket。
 HTTP 与 HTTP/3 任一 listener 失败都终止本次 serve；shutdown 同时关闭两者和 client hub。
 HTTPS health probe 使用相同 scheme，并把配置的证书加入 probe 的信任池以支持回环自签测试。
+证书文件由 `serve` 按文件元数据定期检查和热更新，HTTP/3 与可选 HTTPS 共用最新证书；
+cert-manager Secret 挂载和续期语义见 [TLS 服务证书热更新](tls-certificate-hot-reload.md)。
 
 共享日志中间件包装 `http.ResponseWriter` 时必须显式保留 http3 的
 `Settingser`/`HTTPStreamer` 能力，否则 `Upgrade` 无法取得设置和 HTTP stream。本实现转发

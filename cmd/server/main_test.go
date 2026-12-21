@@ -96,15 +96,15 @@ func TestConfigureServeTLSValidation(t *testing.T) {
 		{name: "key without certificate", cmd: ServeCmd{TLSKeyFile: "key.pem"}, want: "both --tls-cert-file"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			config, err := configureServeTLS(&tc.cmd)
-			if err == nil || !strings.Contains(err.Error(), tc.want) || config != nil {
-				t.Fatalf("configureServeTLS = %#v, %v; want error containing %q", config, err, tc.want)
+			config, reloader, err := configureServeTLS(&tc.cmd)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || config != nil || reloader != nil {
+				t.Fatalf("configureServeTLS = %#v, %#v, %v; want error containing %q", config, reloader, err, tc.want)
 			}
 		})
 	}
-	config, err := configureServeTLS(&ServeCmd{})
-	if err != nil || config != nil {
-		t.Fatalf("plain HTTP TLS config = %#v, %v; want nil, nil", config, err)
+	config, reloader, err := configureServeTLS(&ServeCmd{})
+	if err != nil || config != nil || reloader != nil {
+		t.Fatalf("plain HTTP TLS config = %#v, %#v, %v; want nil, nil, nil", config, reloader, err)
 	}
 }
 

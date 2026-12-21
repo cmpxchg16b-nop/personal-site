@@ -15,23 +15,23 @@ import (
 )
 
 // configureServeTLS validates the certificate flags before either listener is
-// started and loads one key pair for independent TCP and QUIC TLS configs.
-func configureServeTLS(cmd *ServeCmd) (*tls.Config, error) {
+// started and prepares one hot-reloaded key pair for the TCP and QUIC configs.
+func configureServeTLS(cmd *ServeCmd) (*tls.Config, *certificateReloader, error) {
 	if (cmd.TLSCertFile == "") != (cmd.TLSKeyFile == "") {
-		return nil, errors.New("TLS requires both --tls-cert-file and --tls-key-file")
+		return nil, nil, errors.New("TLS requires both --tls-cert-file and --tls-key-file")
 	}
 	required := cmd.HTTPS || cmd.WebTransportAddr != ""
 	if required && cmd.TLSCertFile == "" {
-		return nil, errors.New("HTTPS/WebTransport requires --tls-cert-file and --tls-key-file")
+		return nil, nil, errors.New("HTTPS/WebTransport requires --tls-cert-file and --tls-key-file")
 	}
 	if cmd.TLSCertFile == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
-	certificate, err := tls.LoadX509KeyPair(cmd.TLSCertFile, cmd.TLSKeyFile)
+	reloader, err := newCertificateReloader(cmd.TLSCertFile, cmd.TLSKeyFile)
 	if err != nil {
-		return nil, fmt.Errorf("load TLS certificate pair: %w", err)
+		return nil, nil, fmt.Errorf("load TLS certificate pair: %w", err)
 	}
-	return &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12}, nil
+	return reloader.tlsConfig(), reloader, nil
 }
 
 type listenerResult struct {

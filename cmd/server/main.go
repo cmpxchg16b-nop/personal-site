@@ -108,9 +108,20 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 	serveCtx, stopServe := context.WithCancel(ctx)
 	defer stopServe()
 
-	tlsConfig, err := configureServeTLS(cmd)
+	tlsConfig, certReloader, err := configureServeTLS(cmd)
 	if err != nil {
 		return err
+	}
+	if certReloader != nil {
+		reloaderDone := make(chan struct{})
+		go func() {
+			defer close(reloaderDone)
+			certReloader.run(serveCtx)
+		}()
+		defer func() {
+			stopServe()
+			<-reloaderDone
+		}()
 	}
 
 	if cmd.WebRTCUDPMuxListenAddress != "" || len(cmd.WebRTCPublicIPs) > 0 {
