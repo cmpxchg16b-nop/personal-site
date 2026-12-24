@@ -1,7 +1,7 @@
 name: build
 
-# Builds the single-binary personal-site (linux/amd64 + linux/arm64) and a
-# single multi-arch OCI image whenever code lands on main.
+# Builds personal-site executables (linux/amd64 + linux/arm64) and a single
+# multi-arch OCI image whenever code lands on main.
 #
 # The Next.js static export is owned by the Dockerfile's web-export stage. The
 # image job builds it inside its own Docker build; the non-container test and
@@ -101,7 +101,7 @@ jobs:
             git push origin HEAD:main
           fi
 
-  # Cross-compile the single-binary executable for every target platform.
+  # Cross-compile the application executable for every target platform.
   # Binaries are uploaded as downloadable artifacts per platform.
   build-binary:
     name: Binary ${{ matrix.goos }}/${{ matrix.goarch }}

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<serverConfig
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xsi:noNamespaceSchemaLocation="serverConfig.xsd"
+>
+  <musicBot
+    url="ws://personal-site:18972/api/ss/ws"
+    jwt="REPLACE_WITH_MUSIC_BOT_JWT"
+  >
+    <audioSource
+      id="chiptune-001"
+      name="chiptune"
+      description="A synthesized chiptune loop"
+      author="personal-site"
+      sampleFormatType="mu_law"
+      bitDepth="8"
+      numericType="unsigned_integer"
+      numChannels="1"
+      sampleRate="8000"
+      numTotalSamples="128000"
+      url="assets/chiptune.ulaw"
+    />
+  </musicBot>
+</serverConfig>

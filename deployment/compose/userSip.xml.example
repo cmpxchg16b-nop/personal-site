@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<serverConfig
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xsi:noNamespaceSchemaLocation="serverConfig.xsd"
+>
+  <userSip
+    url="ws://personal-site:18972/api/ss/ws"
+    jwt="REPLACE_WITH_USER_SIP_JWT"
+    keepAliveInterval="5s"
+    replyTimeout="5s"
+    reconnectInterval="5s"
+    pingInterval="5s"
+    pongTimeout="15s"
+  />
+</serverConfig>

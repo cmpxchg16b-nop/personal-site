@@ -5,6 +5,11 @@ bin/
 /.env.local
 /.env.proxy
 /serverConfig.xml
+/echoBot.xml
+/musicBot.xml
+/sipBot.xml
+/userSip.xml
+/certs/
 signing/key.pem
 coverage.out
 /mediamtx.yml

@@ -15,8 +15,8 @@ My personal site and blog, built with simplicity and brevity in mind.
   flip between them yourself with the toggle in the top bar.
 - **Bilingual.** English and 中文 out of the box, with a language switcher in
   the top bar; all site copy lives in the two translation bundles.
-- **A small Go backend.** One self-contained binary that embeds and serves
-  the static export, and answers the site's API endpoints: `GET
+- **A small Go backend.** The application embeds and serves the static export,
+  and answers the site's API endpoints: `GET
 /api/profile` (the caller's identity, from its JWT session), `GET
 /api/healthz`, the dynamic blog data under `/api/dyn/` (see below), and
   short-link redirects under `/links/` (see below), and the live stream's
@@ -188,9 +188,9 @@ version:
   volumes, FFT visualizations); remote videos render in floating,
   draggable cards.
 - **Independent headless Go bots.** `HeadlessRTCClient` (`pkg/rtc`) is the Go
-  counterpart of the browser client. The same binary exposes `bot echo`,
-  `bot music`, and `bot sip` Kong subcommands, but each bot runs as a separate
-  process with its own XML document, Pod, and fixed dual-stack UDPMux port;
+  counterpart of the browser client. The shared application image exposes `bot
+  echo`, `bot music`, and `bot sip` Kong subcommands, but each bot runs as a
+  separate process with its own XML document, container, and fixed dual-stack UDPMux port;
   `serve` never embeds one. The echo bot (`pkg/rtc/echobot`) answers text
   verbatim, declines calls, and hashes received files; the music bot
   (`pkg/rtc/musicbot`) answers its chat CLI and calls with configured songs;
@@ -328,13 +328,14 @@ cd web/site && npm run dev   # http://localhost:3000, /api proxied to :8080
 go run ./cmd/server serve --config-xml=serverConfig.xml   # in another terminal
 ```
 
-## Container image
+## Container image and Compose
 
 ```sh
 docker build -t personal-site .
-docker run --rm -p 8080:8080 personal-site
+docker run --rm -e JWT_SECRET -p 8080:8080 personal-site serve
 ```
 
+Set `JWT_SECRET` in the environment before running the container.
 The Dockerfile builds the Next.js static export in its own stage, so
 `web/site/out` does not need to exist beforehand.
 
@@ -346,6 +347,80 @@ interface and exits non-zero on failure.
 Mount a configuration document to serve your dynamic blog data from the
 container, e.g. `-v "$PWD/serverConfig.xml:/app/serverConfig.xml"` and
 `serve --config-xml=serverConfig.xml` appended to the entrypoint arguments.
+
+### Full Compose stack
+
+The root `docker-compose.yaml` mirrors the current five-process architecture:
+`personal-site` (`serve`), `echo-bot`, `music-bot`, `sip-bot`, and `user-sip`.
+They share one application image but have independent commands, XML documents,
+lifecycles, and WebRTC UDPMux sockets. A small Nginx `edge` service terminates
+TCP HTTPS and proxies HTTP/WebSocket to `personal-site`, taking the place of the
+Kubernetes deployment's external Gateway. The main process still terminates
+WebTransport TLS itself. The public TCP and UDP paths share `PUBLIC_PORT` (443
+by default), so the default same-origin WebTransport URL works unchanged.
+
+Prepare the gitignored operator files:
+
+```sh
+cp serverConfig.xml.example serverConfig.xml
+cp deployment/compose/.env.example .env
+cp deployment/compose/echoBot.xml.example echoBot.xml
+cp deployment/compose/musicBot.xml.example musicBot.xml
+cp deployment/compose/sipBot.xml.example sipBot.xml
+cp deployment/compose/userSip.xml.example userSip.xml
+mkdir -p certs/ca
+```
+
+Set a strong `JWT_SECRET` and the public IPv4/IPv6 addresses in `.env`. Provide
+your own certificate and private key as `certs/tls.crt` and `certs/tls.key`;
+the certificate must cover the public hostname. UID/GID 65532 must be able to
+read every mounted XML file and the TLS pair; token-bearing XML and the private
+key can be owned by `root:65532` with mode 0640 rather than made world-readable.
+`PUBLIC_PORT` may be changed (for example, to 8443), but its TCP and UDP
+mappings must stay together so the site's default same-origin WebTransport URL
+remains valid.
+
+If obtaining a publicly trusted certificate is impractical for a self-hosted
+deployment, a self-signed certificate or private CA is also supported; clients
+must trust that certificate or CA.
+
+For outbound TLS, optional custom CA roots are supported through
+`SSL_CERT_FILE` (for example, `/ca/ca-bundle.crt`) or `SSL_CERT_DIR` (for
+example, `/ca`, with colon-separated directories also accepted). Compose passes
+them to all five application services and mounts `certs/ca` at `/ca:ro`. This
+covers any current or future client using Go's system root pool, including
+WSS/WebTransport signalling, HTTPS music resources, SIP over TLS, OIDC/OAuth,
+and other outbound connections. Leaving both unset preserves the normal public
+CA behavior; setting them overrides Go's default locations, so include public
+roots too when needed. These variables configure client trust, not the Nginx or
+WebTransport serving certificate.
+
+Build the shared image, then issue a token for each independent machine client:
+
+```sh
+docker compose build
+docker run --rm --env-file .env personal-site:local sign --sub bot:echo --username "Echo Bot"
+docker run --rm --env-file .env personal-site:local sign --sub bot:music --username "Music Bot"
+docker run --rm --env-file .env personal-site:local sign --sub bot:sip --username "SIP Bot"
+docker run --rm --env-file .env personal-site:local sign --sub 72a47f35-462e-4dc9-9096-3014a89ec54b --username sip --validity=0
+```
+
+Paste each output into the `jwt` attribute of its corresponding XML file. The
+Compose file mounts these documents directly: unlike the Kubernetes init
+containers, it does **not** expand `${...}` placeholders inside XML. Each bot or
+user-SIP document should contain only that process's token.
+
+Start the stack and inspect it:
+
+```sh
+docker compose up -d --wait
+docker compose ps
+```
+
+Publish TCP and UDP `PUBLIC_PORT`, plus UDP 18973, 18974, 18975, and 18976
+one-to-one through the host firewall and any upstream NAT, without a STUN/TURN
+or ICE proxy. The Compose sample does not create the separate MediaMTX/WHEP
+subsystem or Kubernetes Gateway routes.
 
 ## Making it yours
 

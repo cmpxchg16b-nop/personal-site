@@ -100,8 +100,9 @@ That's the entire call policy. Notably it predates the media API: when the inter
 
 ## 5. Hosting: independent processes and machine clients
 
-The echo and music bots share `HeadlessRTCClient` and the same server binary,
-but run as **separate processes** through `bot echo` and `bot music` (`cmd/server/bot.go`):
+The echo and music bots share `HeadlessRTCClient` and the same application
+codebase and container image, but run as **separate processes** through `bot
+echo` and `bot music` (`cmd/server/bot.go`):
 
 - Each command reads its own `<serverConfig>` document containing only its `<echoBot/>` or `<musicBot/>` element (`BotClientXML`: url, jwt, channelId, subscriberId, visible, timing knobs). `serve` never starts bots. `visible` defaults to true; false hides public listings without blocking direct signalling.
 - Identity remains a **static session JWT** issued offline with `sign` (e.g. `--sub bot:echo --username "Echo Bot"`). The SS endpoint validates it and stamps its subject/session and username onto the registration. A bad token surfaces as logged 401s in the reconnect loop; the config-file JWT is never refreshed.

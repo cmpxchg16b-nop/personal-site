@@ -426,18 +426,18 @@ stub whose μ-law songs play unaffected). The shipped example song is
 8 kHz mono μ-law by the one-off `go run ./cmd/synthchiptune`. The
 peer's own audio is drained and discarded.
 
-The server binary itself hosts the bots when the configuration document
-carries an `<echoBot/>` or `<musicBot/>` element (see `serverConfig.xsd`):
-`cmd/server`
-drives them over a `WebSocketSignallingTransport` to the configured
-endpoint — typically the same server's own `/api/ss/ws` — with the
-configured session token as their credential, reconnecting when the
-connection drops. The token doubles as the bot's whole identity: the
-endpoint stamps its subject/session onto the bot's events, and its
+The `bot echo` and `bot music` subcommands host the bots independently of
+`serve`. Each bot process reads its own configuration document carrying only
+its `<echoBot/>` or `<musicBot/>` element (see `serverConfig.xsd`) and owns its
+own lifecycle and UDPMux. `cmd/server` drives the bot over a
+`WebSocketSignallingTransport` to the configured endpoint — typically the main
+server's `/api/ss/ws` — with the configured session token as its credential,
+reconnecting when the connection drops. The token doubles as the bot's whole
+identity: the endpoint stamps its subject/session onto the bot's events, and its
 username claim is the registration's display name, like every client's.
 To the signalling server the bot is an ordinary authenticated client and
 needs no special casing anywhere; the element's attributes (channel,
-subscriber id, ICE servers, the periodic knobs) map onto
+subscriber id and periodic knobs) map onto
 `RTCClientConfiguration`.
 
 - **One peer connection, two data channels per pair.** A consumer

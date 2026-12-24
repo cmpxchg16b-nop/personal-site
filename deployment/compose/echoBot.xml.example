@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<serverConfig
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xsi:noNamespaceSchemaLocation="serverConfig.xsd"
+>
+  <echoBot
+    url="ws://personal-site:18972/api/ss/ws"
+    jwt="REPLACE_WITH_ECHO_BOT_JWT"
+  />
+</serverConfig>
