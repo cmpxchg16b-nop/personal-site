@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	pkgauth "personal-site/pkg/auth"
 	"personal-site/pkg/session"
 	pkgutils "personal-site/pkg/utils"
 )
@@ -92,6 +93,7 @@ func TestWithSessionIdCopiesAllContextValues(t *testing.T) {
 	ctx = context.WithValue(ctx, pkgutils.CtxKeySubjectId, "subject-1")
 	ctx = context.WithValue(ctx, pkgutils.CtxKeyUsername, "alice")
 	ctx = context.WithValue(ctx, pkgutils.CtxKeyEmail, "alice@example.com")
+	ctx = context.WithValue(ctx, pkgutils.CtxKeyRole, pkgauth.RoleAdmin)
 	ctx = context.WithValue(ctx, pkgutils.CtxKeySessionTTLSecs, int64(1700000000))
 	h.ServeHTTP(httptest.NewRecorder(), r.WithContext(ctx))
 
@@ -109,6 +111,9 @@ func TestWithSessionIdCopiesAllContextValues(t *testing.T) {
 	}
 	if got.Email() != "alice@example.com" {
 		t.Errorf("Email() = %q, want alice@example.com", got.Email())
+	}
+	if got.Role() != pkgauth.RoleAdmin {
+		t.Errorf("Role() = %q, want %q", got.Role(), pkgauth.RoleAdmin)
 	}
 	if want := time.Unix(1700000000, 0); !got.Expiry().Equal(want) {
 		t.Errorf("Expiry() = %v, want %v", got.Expiry(), want)
@@ -129,9 +134,9 @@ func TestWithSessionIdAttachesASessionEvenWithoutContextValues(t *testing.T) {
 	if !ok {
 		t.Fatal("downstream handler found no session; the middleware should attach a zero-value one")
 	}
-	if got.Id() != "" || got.SubjectId() != "" || got.Username() != "" || got.Email() != "" {
-		t.Errorf("session = {id:%q subject:%q username:%q email:%q}, want all empty",
-			got.Id(), got.SubjectId(), got.Username(), got.Email())
+	if got.Id() != "" || got.SubjectId() != "" || got.Username() != "" || got.Email() != "" || got.Role() != "" {
+		t.Errorf("session = {id:%q subject:%q username:%q email:%q role:%q}, want all empty",
+			got.Id(), got.SubjectId(), got.Username(), got.Email(), got.Role())
 	}
 	if want := time.Unix(0, 0); !got.Expiry().Equal(want) {
 		t.Errorf("Expiry() = %v, want the zero Unix time %v", got.Expiry(), want)
@@ -155,9 +160,9 @@ func TestWithSessionIdCopiesOnlyPresentValues(t *testing.T) {
 	if got.SubjectId() != "subject-only" {
 		t.Errorf("SubjectId() = %q, want subject-only", got.SubjectId())
 	}
-	if got.Id() != "" || got.Username() != "" || got.Email() != "" {
-		t.Errorf("unseeded fields = {id:%q username:%q email:%q}, want empty",
-			got.Id(), got.Username(), got.Email())
+	if got.Id() != "" || got.Username() != "" || got.Email() != "" || got.Role() != "" {
+		t.Errorf("unseeded fields = {id:%q username:%q email:%q role:%q}, want empty",
+			got.Id(), got.Username(), got.Email(), got.Role())
 	}
 	if want := time.Unix(0, 0); !got.Expiry().Equal(want) {
 		t.Errorf("Expiry() = %v, want the zero Unix time %v", got.Expiry(), want)
@@ -179,6 +184,7 @@ func TestWithSessionIdRejectsMistypedContextValues(t *testing.T) {
 		{name: "subject id", key: pkgutils.CtxKeySubjectId, value: 42, wantMsg: `"subject_id" has unexpected type int`},
 		{name: "username", key: pkgutils.CtxKeyUsername, value: 42, wantMsg: `"username" has unexpected type int`},
 		{name: "email", key: pkgutils.CtxKeyEmail, value: 42, wantMsg: `"email" has unexpected type int`},
+		{name: "role must retain its named type", key: pkgutils.CtxKeyRole, value: string(pkgauth.RoleUser), wantMsg: `"role" has unexpected type string`},
 		{name: "ttl secs", key: pkgutils.CtxKeySessionTTLSecs, value: "tomorrow", wantMsg: `"session_ttl_secs" has unexpected type string`},
 	}
 

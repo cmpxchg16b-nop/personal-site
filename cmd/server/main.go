@@ -95,6 +95,8 @@ type ServeCmd struct {
 	VisitorSessionValidity      time.Duration `name:"validity-of-visitor-session" help:"Validity of visitor session" default:"168h"`
 	VisitorSessionTicketGenIntv time.Duration `name:"visitor-jwt-ticket-gen-intv" help:"We issue visitor token based on some ticket generator, this is the interval of how fast it generate tickets" default:"1s"`
 	NonceLifespan               time.Duration `name:"nonce-lifespan" help:"Lifespan of the OAuth nonce." default:"10m"`
+	MongoDBURI                  string        `name:"mongodb-uri" help:"MongoDB URI for persistent comments; empty uses process memory." env:"MONGODB_URI"`
+	MongoDBDatabase             string        `name:"mongodb-database" help:"MongoDB database used for comments." env:"MONGODB_DATABASE" default:"personal-site"`
 }
 
 // Run serves. cli carries the root flags shared with the other subcommands.
@@ -176,6 +178,25 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 	// values the JWT auth middleware injects into the request context.
 	sm := pkgsession.NewOnMemorySessionManager()
 
+	var commentProvider pkgmodelscomment.CommentServiceProvider
+	if cmd.MongoDBURI != "" {
+		mongoProvider, err := pkgmodelscomment.NewMongoCommentProvider(serveCtx, cmd.MongoDBURI, cmd.MongoDBDatabase)
+		if err != nil {
+			return err
+		}
+		commentProvider = mongoProvider
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := mongoProvider.Close(closeCtx); err != nil {
+				logger.Error("close MongoDB comment provider", "error", err)
+			}
+		}()
+	} else {
+		logger.Warn("comments are using non-persistent process memory; set MONGODB_URI to enable MongoDB")
+		commentProvider = pkgmodelscomment.NewOnMemoryCommentProvider()
+	}
+
 	// API routes. The site is a purely client-rendered static export today;
 	// these endpoints are the seed of the dynamic features served by this Go
 	// backend (profile, dynamic blog data, …).
@@ -202,9 +223,9 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 	// The comments endpoints store and serve channel comments. Reading is
 	// open to everyone (the GET routes are on the JWT whitelist below);
 	// appending requires a session — the server takes the author from the
-	// caller's session identity, never from the request body — and comments
-	// live in process memory only, so they are lost on restart.
-	muxHandlerDyn.Handle("/api/comments/", pkgapicomments.NewCommentsHandler(pkgmodelscomment.NewOnMemoryCommentProvider(), sm))
+	// caller's session identity, never from the request body. Only admins may
+	// soft-delete. MongoDB is used when configured; memory is the local fallback.
+	muxHandlerDyn.Handle("/api/comments/", pkgapicomments.NewCommentsHandler(commentProvider, sm))
 
 	// The signalling endpoint upgrades client connections to WebSocket and
 	// bridges them to the signalling service: visitors discover each other

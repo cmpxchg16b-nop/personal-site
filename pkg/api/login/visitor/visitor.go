@@ -53,6 +53,7 @@ func (h *VisitorLoginHandler) GetMapClaims(r *http.Request) (jwt.MapClaims, erro
 	customClaims.NotBefore = jwt.NewNumericDate(now)
 	customClaims.ExpiresAt = jwt.NewNumericDate(now.Add(h.Validity))
 	customClaims.Username = "visitor-" + visitorIdStr
+	customClaims.Role = pkgauth.RoleUser
 
 	return pkgauth.NewMapClaims(customClaims)
 }

@@ -48,7 +48,7 @@ export default function CommentZone({ channelId }: CommentZoneProps) {
     channelId || (pathname ? `pathname:${pathname}` : null);
 
   const {
-    data: comments,
+    data: snapshot,
     isPending,
     isError,
   } = useComments(resolvedChannelId ?? "", resolvedChannelId !== null);
@@ -67,7 +67,7 @@ export default function CommentZone({ channelId }: CommentZoneProps) {
   }
 
   const handleSubmit = async (input: { content: string }) => {
-    const lastCommentId = comments?.[comments.length - 1]?.id ?? "";
+    const lastCommentId = snapshot?.last_comment_id ?? "";
     try {
       await mutateAsync({ ...input, lastCommentId });
       return true;
@@ -88,10 +88,10 @@ export default function CommentZone({ channelId }: CommentZoneProps) {
         <Typography color="error">{t("comments.loadFailed")}</Typography>
       ) : (
         <>
-          {comments.length === 0 ? (
+          {(snapshot?.comments.length ?? 0) === 0 ? (
             <Typography color="textSecondary">{t("comments.empty")}</Typography>
           ) : (
-            <CommentList comments={comments} />
+            <CommentList comments={snapshot?.comments ?? []} />
           )}
           {profilePending ? null : anonymous ? (
             <Typography sx={{ mt: 3 }}>

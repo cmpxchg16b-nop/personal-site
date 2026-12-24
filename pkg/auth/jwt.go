@@ -16,10 +16,34 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
+// Role is an authenticated session's authorization role. Identity and role
+// facts come from the validated session JWT; there is no user database.
+type Role string
+
+const (
+	RoleAdmin Role = "admin"
+	RoleUser  Role = "user"
+)
+
+// NormalizeRole applies the backward-compatible default for tokens issued
+// before roles existed and rejects unknown roles.
+func NormalizeRole(role Role) (Role, error) {
+	if role == "" {
+		return RoleUser, nil
+	}
+	switch role {
+	case RoleAdmin, RoleUser:
+		return role, nil
+	default:
+		return "", fmt.Errorf("invalid session role %q", role)
+	}
+}
+
 type CustomClaimType struct {
 	jwt.RegisteredClaims
 	Username string `json:"username,omitempty"`
 	Email    string `json:"email,omitempty"`
+	Role     Role   `json:"role,omitempty"`
 }
 
 type JWTIssuer interface {
@@ -79,6 +103,11 @@ func (s *StaticKeyJWTValidator) doValidateToken(ctx context.Context, tokenString
 	}
 
 	if claims, ok := token.Claims.(*CustomClaimType); ok && claims != nil {
+		role, err := NormalizeRole(claims.Role)
+		if err != nil {
+			return nil, nil, err.Error(), nil
+		}
+		claims.Role = role
 		if s.checkBL(ctx, claims.Subject) {
 			return nil, nil, fmt.Sprintf("Token is blacklisted, subj=%s", claims.Subject), nil
 		}
@@ -97,7 +126,7 @@ func (s *StaticKeyJWTValidator) doValidateToken(ctx context.Context, tokenString
 			return nil, nil, fmt.Sprintf("Visitor sessions are not allowed, subj=%s", claims.Subject), nil
 		}
 
-		return token, &CustomClaimType{RegisteredClaims: *claims}, "", nil
+		return token, &CustomClaimType{RegisteredClaims: *claims, Role: RoleUser}, "", nil
 	}
 
 	return nil, nil, "Invalid token, can not parse a *jwt.RegisteredClaims", nil
@@ -178,11 +207,6 @@ func NewMapClaims(customClaims *CustomClaimType) (jwt.MapClaims, error) {
 
 	return mapClaims, nil
 }
-
-
-
-
-
 
 func extractJWTFromRequest(r *http.Request) string {
 	tokenFromCtx := r.Context().Value(pkgutils.CtxKeyJustIssuedJWTToken)
@@ -300,7 +324,13 @@ func WithWhiteListJWTAuth(nextHandler http.Handler, jwtValidator JWTValidator, w
 
 		if customClaimsAny != nil {
 			if customClaims, ok := customClaimsAny.(*CustomClaimType); ok && customClaims != nil {
+				role, err := NormalizeRole(customClaims.Role)
+				if err != nil {
+					rejectWithErr(err.Error())
+					return
+				}
 				ctx = context.WithValue(ctx, pkgutils.CtxKeyUsername, customClaims.Username)
+				ctx = context.WithValue(ctx, pkgutils.CtxKeyRole, role)
 				if customClaims.Email != "" {
 					ctx = context.WithValue(ctx, pkgutils.CtxKeyEmail, customClaims.Email)
 				}
@@ -315,7 +345,7 @@ func WithWhiteListJWTAuth(nextHandler http.Handler, jwtValidator JWTValidator, w
 			ctx = context.WithValue(ctx, pkgutils.CtxKeySubjectId, claims.Subject)
 		}
 
-		if exp := claims.ExpiresAt; exp != nil{
+		if exp := claims.ExpiresAt; exp != nil {
 			ctx = context.WithValue(ctx, pkgutils.CtxKeySessionTTLSecs, exp.Time.Unix())
 		}
 

@@ -446,6 +446,7 @@ func (h *GenericOIDCLoginHandler) GetMapClaims(r *http.Request, subjectId string
 	customClaims.ExpiresAt = jwt.NewNumericDate(now.Add(h.SessionLifespan))
 	customClaims.Username = username
 	customClaims.Email = email
+	customClaims.Role = pkgauth.RoleUser
 
 	return pkgauth.NewMapClaims(customClaims)
 }

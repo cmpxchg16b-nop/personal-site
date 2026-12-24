@@ -98,6 +98,9 @@ func assertVisitorClaims(t *testing.T, claims *pkgauth.CustomClaimType) {
 	if len(claims.Audience) != 1 || claims.Audience[0] != pkgauth.AudSession {
 		t.Errorf("aud = %v, want [%q]", claims.Audience, pkgauth.AudSession)
 	}
+	if claims.Role != pkgauth.RoleUser {
+		t.Errorf("role = %q, want %q", claims.Role, pkgauth.RoleUser)
+	}
 	if claims.NotBefore == nil || claims.ExpiresAt == nil {
 		t.Fatalf("nbf/exp must be set, got nbf=%v exp=%v", claims.NotBefore, claims.ExpiresAt)
 	}
@@ -278,6 +281,9 @@ func TestGetMapClaims(t *testing.T) {
 	username1, _ := claims1["username"].(string)
 	if !visitorUsernamePattern.MatchString(username1) {
 		t.Errorf("username = %q, want it to match %q", username1, visitorUsernamePattern)
+	}
+	if role := claims1["role"]; role != string(pkgauth.RoleUser) {
+		t.Errorf("role = %v (%T), want %q as a JSON string", role, role, pkgauth.RoleUser)
 	}
 	jti1, _ := claims1["jti"].(string)
 	if jti1 == "" {

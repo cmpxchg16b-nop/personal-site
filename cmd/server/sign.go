@@ -24,12 +24,17 @@ type SignCmd struct {
 	Subject   string        `name:"sub" required:"" help:"Subject claim: the identity the token represents (e.g. \"bot:echo\")."`
 	SessionId string        `name:"jti" help:"Session id claim; a fresh random one is generated when empty."`
 	Username  string        `name:"username" help:"Username claim: the display name other clients show for this identity."`
+	Role      pkgauth.Role  `name:"role" help:"Authorization role: user or admin; empty defaults to user."`
 	Validity  time.Duration `name:"validity" default:"720h" help:"How long the token stays valid; 0 issues a token without an expiry claim."`
 }
 
 func (cmd *SignCmd) Run(cli *CLI) error {
 	if cmd.Validity < 0 {
 		return fmt.Errorf("validity must not be negative (%s)", cmd.Validity)
+	}
+	role, err := pkgauth.NormalizeRole(cmd.Role)
+	if err != nil {
+		return err
 	}
 	jwtSec, err := cli.getJWTSecret()
 	if err != nil {
@@ -52,6 +57,7 @@ func (cmd *SignCmd) Run(cli *CLI) error {
 		customClaims.ExpiresAt = jwt.NewNumericDate(now.Add(cmd.Validity))
 	}
 	customClaims.Username = cmd.Username
+	customClaims.Role = role
 
 	mapClaims, err := pkgauth.NewMapClaims(customClaims)
 	if err != nil {
@@ -69,7 +75,7 @@ func (cmd *SignCmd) Run(cli *CLI) error {
 		expiry = customClaims.ExpiresAt.Time.Format(time.RFC3339)
 	}
 	logger.Info("signed a session token",
-		"sub", cmd.Subject, "jti", sessionId, "username", cmd.Username, "expires", expiry)
+		"sub", cmd.Subject, "jti", sessionId, "username", cmd.Username, "role", role, "expires", expiry)
 	fmt.Println(token)
 	return nil
 }

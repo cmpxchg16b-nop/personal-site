@@ -21,6 +21,9 @@ My personal site and blog, built with simplicity and brevity in mind.
 /api/healthz`, the dynamic blog data under `/api/dyn/` (see below), and
   short-link redirects under `/links/` (see below), and the live stream's
   WHEP endpoint at `GET /api/homeLiveWHEPURL` (see below).
+- **Persistent channel comments.** Anonymous reads, authenticated appends,
+  admin-only soft deletes, private creation/deletion audits, and MongoDB
+  persistence. See [the comments design](docs/comments-system.md).
 
 ## Sign-in and sessions
 
@@ -29,7 +32,7 @@ signed session token into an HttpOnly cookie, and a whitelist middleware
 (`pkg/auth`) requires a valid token for every `/api/` path except the
 public ones (`/api/login/...`, `/api/logout`, `/api/healthz`, `/api/dyn/`,
 `GET /api/homeLiveWHEPURL`, and `GET /api/comments/` — reads are open,
-appends need a session).
+appends need a session, and deletes need the `admin` role).
 
 - **Visitor login.** `GET /api/login/visitor` (`pkg/api/login/visitor`)
   signs an anonymous `visitor:`-prefixed session, paced by a shared ticket
@@ -67,7 +70,9 @@ go run ./cmd/server sign --sub bot:echo --username "Echo Bot" --validity 720h
 
 The token alone is printed on stdout, so the command composes in a shell.
 `--jti` defaults to a fresh random session id; `--validity 0` issues a token
-without an expiry claim.
+without an expiry claim. `--role` accepts `user` (the default) or `admin`;
+interactive logins always issue `user`, while an admin token can soft-delete
+comments.
 
 ## Dynamic blog data
 
@@ -380,6 +385,14 @@ key can be owned by `root:65532` with mode 0640 rather than made world-readable.
 mappings must stay together so the site's default same-origin WebTransport URL
 remains valid.
 
+The stack also runs MongoDB for persistent comments. The main process connects
+to `mongodb://mongodb:27017` and uses the `personal-site` database by default;
+`MONGODB_URI` and `MONGODB_DATABASE` override both values. MongoDB has no host
+port and stores data in the `mongodb-data` named volume, so restarting or
+recreating the application does not discard comments. Starting the main process
+outside Compose without `MONGODB_URI` retains the non-persistent memory backend
+for local development and tests.
+
 If obtaining a publicly trusted certificate is impractical for a self-hosted
 deployment, a self-signed certificate or private CA is also supported; clients
 must trust that certificate or CA.
@@ -403,6 +416,8 @@ docker run --rm --env-file .env personal-site:local sign --sub bot:echo --userna
 docker run --rm --env-file .env personal-site:local sign --sub bot:music --username "Music Bot"
 docker run --rm --env-file .env personal-site:local sign --sub bot:sip --username "SIP Bot"
 docker run --rm --env-file .env personal-site:local sign --sub 72a47f35-462e-4dc9-9096-3014a89ec54b --username sip --validity=0
+# Optional: issue an administrator token for comment soft deletion.
+docker run --rm --env-file .env personal-site:local sign --sub admin:operations --username "Comment Admin" --role admin
 ```
 
 Paste each output into the `jwt` attribute of its corresponding XML file. The

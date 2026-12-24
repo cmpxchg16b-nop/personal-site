@@ -7,16 +7,17 @@ import (
 	"net/http"
 	"time"
 
+	pkgauth "personal-site/pkg/auth"
 	pkgutils "personal-site/pkg/utils"
 )
-
 
 type Session struct {
 	id           string
 	subjectId    string
 	username     string
 	email        string
-	expiresAtSec    int64
+	role         pkgauth.Role
+	expiresAtSec int64
 }
 
 func (s *Session) Id() string { return s.id }
@@ -26,6 +27,8 @@ func (s *Session) SubjectId() string { return s.subjectId }
 func (s *Session) Username() string { return s.username }
 
 func (s *Session) Email() string { return s.email }
+
+func (s *Session) Role() pkgauth.Role { return s.role }
 
 func (s *Session) Expiry() time.Time { return time.Unix(s.expiresAtSec, 0) }
 
@@ -39,7 +42,7 @@ type SessionManager interface {
 }
 
 // A completely stateless session manager that out-sourced everything to context
-type OnMemorySessionManager struct { }
+type OnMemorySessionManager struct{}
 
 func NewOnMemorySessionManager() *OnMemorySessionManager {
 	return &OnMemorySessionManager{}
@@ -93,6 +96,9 @@ func sessionFromContext(ctx context.Context) (*Session, error) {
 		return nil, err
 	}
 	if sess.email, err = typedContextValue[string](ctx, pkgutils.CtxKeyEmail); err != nil {
+		return nil, err
+	}
+	if sess.role, err = typedContextValue[pkgauth.Role](ctx, pkgutils.CtxKeyRole); err != nil {
 		return nil, err
 	}
 	if sess.expiresAtSec, err = typedContextValue[int64](ctx, pkgutils.CtxKeySessionTTLSecs); err != nil {

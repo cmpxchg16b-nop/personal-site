@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	pkgauth "personal-site/pkg/auth"
 	pkgsession "personal-site/pkg/session"
 	pkgutils "personal-site/pkg/utils"
 )
@@ -24,7 +25,7 @@ func TestTicketActorIssuesBoundSingleUseTicket(t *testing.T) {
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	actor := newTicketActor(ctx, func() time.Time { return now }, cryptorand.Reader)
 	t.Cleanup(cancel)
-	identity := TicketIdentity{SubjectId: "user", SessionId: "session", Username: "display", Email: " User@Example.test "}
+	identity := TicketIdentity{SubjectId: "user", SessionId: "session", Username: "display", Email: " User@Example.test ", Role: pkgauth.RoleAdmin}
 
 	issued, err := actor.Issue(ctx, identity)
 	if err != nil {
@@ -153,6 +154,7 @@ func TestWebTransportTicketHandler(t *testing.T) {
 		requestCtx = context.WithValue(requestCtx, pkgutils.CtxKeySessionId, "session")
 		requestCtx = context.WithValue(requestCtx, pkgutils.CtxKeyUsername, "display")
 		requestCtx = context.WithValue(requestCtx, pkgutils.CtxKeyEmail, "user@example.test")
+		requestCtx = context.WithValue(requestCtx, pkgutils.CtxKeyRole, pkgauth.RoleAdmin)
 		handler.ServeHTTP(w, r.WithContext(requestCtx))
 	})
 
@@ -167,7 +169,7 @@ func TestWebTransportTicketHandler(t *testing.T) {
 		t.Fatalf("ticket body = %q, decode error %v", response.Body.String(), err)
 	}
 	identity, err := actor.Redeem(ctx, issued.Ticket)
-	if err != nil || identity.SubjectId != "user" || identity.SessionId != "session" || identity.Username != "display" || identity.Email != "user@example.test" {
+	if err != nil || identity.SubjectId != "user" || identity.SessionId != "session" || identity.Username != "display" || identity.Email != "user@example.test" || identity.Role != pkgauth.RoleAdmin {
 		t.Fatalf("bound identity = %+v, error %v", identity, err)
 	}
 

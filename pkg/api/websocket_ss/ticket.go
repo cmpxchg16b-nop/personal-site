@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"time"
 
+	pkgauth "personal-site/pkg/auth"
 	pkgsession "personal-site/pkg/session"
 )
 
@@ -41,6 +42,7 @@ type TicketIdentity struct {
 	SessionId string
 	Username  string
 	Email     string
+	Role      pkgauth.Role
 }
 
 // IssuedTicket is returned by the protected ticket endpoint. Ticket values are
@@ -267,6 +269,7 @@ func ticketIdentityFromRequest(r *http.Request, sm pkgsession.SessionManager) (T
 			SessionId: sess.Id(),
 			Username:  sess.Username(),
 			Email:     sess.Email(),
+			Role:      sess.Role(),
 		}
 		return identity, identity.SubjectId != "" && identity.SessionId != ""
 	}

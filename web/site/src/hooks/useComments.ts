@@ -18,6 +18,13 @@ export type Comment = {
   last_modified: number;
 };
 
+export type CommentsSnapshot = {
+  comments: Comment[];
+  // Actual chain tail, including a soft-deleted tail. Always use this value
+  // for the next append rather than deriving it from the visible list.
+  last_comment_id: string;
+};
+
 // ApiError is a non-2xx response from the comments API. It carries the HTTP
 // status so callers can special-case it — notably 409, which means the
 // channel moved past the last_comment_id the comment was submitted with.
@@ -49,14 +56,13 @@ function channelPath(channelId: string): string {
 export function useComments(channelId: string, enabled = true) {
   return useQuery({
     queryKey: commentsKey(channelId),
-    queryFn: async (): Promise<Comment[]> => {
+    queryFn: async (): Promise<CommentsSnapshot> => {
       const path = channelPath(channelId);
       const res = await fetch(path);
       if (!res.ok) {
         throw new ApiError(res.status, `GET ${path} failed: ${res.status}`);
       }
-      const body = (await res.json()) as { comments: Comment[] };
-      return body.comments;
+      return (await res.json()) as CommentsSnapshot;
     },
     enabled,
   });

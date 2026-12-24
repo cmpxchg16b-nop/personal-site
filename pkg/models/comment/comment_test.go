@@ -8,23 +8,25 @@ import (
 	"testing"
 )
 
-// lastCommentId returns the id of the last comment of channelId, or "" when
-// the channel has no comments.
-func lastCommentId(t *testing.T, p *OnMemoryCommentProvider, channelId string) string {
+// putComment uses empty request metadata for legacy behavior tests. Dedicated
+// audit tests call the provider with explicit metadata.
+func putComment(p CommentServiceProvider, c *Comment, lastId, userId, channelId string) error {
+	return p.PutComment(context.Background(), c, lastId, userId, channelId, RequestMetadata{})
+}
+
+// lastCommentId returns the actual chain tail, including soft-deleted nodes.
+func lastCommentId(t *testing.T, p CommentServiceProvider, channelId string) string {
 	t.Helper()
-	var last string
-	for ev := range p.GetCommentsByChannelId(context.Background(), "reader", channelId) {
-		if ev.Err != nil {
-			t.Fatalf("GetCommentsByChannelId(%q): unexpected event error: %v", channelId, ev.Err)
-		}
-		last = ev.Comment.Id
+	last, err := p.GetLastCommentId(context.Background(), channelId)
+	if err != nil {
+		t.Fatalf("GetLastCommentId(%q): %v", channelId, err)
 	}
 	return last
 }
 
 // collectComments drains the comment stream of channelId into a slice, in
 // the order the stream delivered it.
-func collectComments(t *testing.T, p *OnMemoryCommentProvider, channelId string) []*Comment {
+func collectComments(t *testing.T, p CommentServiceProvider, channelId string) []*Comment {
 	t.Helper()
 	var comments []*Comment
 	for ev := range p.GetCommentsByChannelId(context.Background(), "reader", channelId) {
@@ -40,7 +42,7 @@ func TestOnMemoryCommentProvider_FirstComment(t *testing.T) {
 	p := NewOnMemoryCommentProvider()
 	c := &Comment{Content: "hello, world", MIMEType: MIMETypeTextPlain}
 
-	if err := p.PutComment(context.Background(), c, "", "user-1", "post-1"); err != nil {
+	if err := putComment(p, c, "", "user-1", "post-1"); err != nil {
 		t.Fatalf("PutComment: %v", err)
 	}
 
@@ -79,7 +81,7 @@ func TestOnMemoryCommentProvider_Chain(t *testing.T) {
 	lastId := ""
 	for i := range 3 {
 		c := &Comment{Content: fmt.Sprintf("comment %d", i)}
-		if err := p.PutComment(context.Background(), c, lastId, "user-1", "post-1"); err != nil {
+		if err := putComment(p, c, lastId, "user-1", "post-1"); err != nil {
 			t.Fatalf("PutComment %d: %v", i, err)
 		}
 		if c.SerialNumber != uint64(i) {
@@ -96,7 +98,7 @@ func TestOnMemoryCommentProvider_EmptyMIMETypeDefaultsToTextPlain(t *testing.T) 
 	p := NewOnMemoryCommentProvider()
 	c := &Comment{Content: "no type given"}
 
-	if err := p.PutComment(context.Background(), c, "", "user-1", "post-1"); err != nil {
+	if err := putComment(p, c, "", "user-1", "post-1"); err != nil {
 		t.Fatalf("PutComment: %v", err)
 	}
 	if c.MIMEType != MIMETypeTextPlain {
@@ -108,7 +110,7 @@ func TestOnMemoryCommentProvider_UnsupportedMIMEType(t *testing.T) {
 	p := NewOnMemoryCommentProvider()
 	c := &Comment{Content: "<b>hi</b>", MIMEType: "text/html"}
 
-	err := p.PutComment(context.Background(), c, "", "user-1", "post-1")
+	err := putComment(p, c, "", "user-1", "post-1")
 	if !errors.Is(err, ErrUnsupportedMIMEType) {
 		t.Fatalf("PutComment: got %v, want ErrUnsupportedMIMEType", err)
 	}
@@ -120,14 +122,14 @@ func TestOnMemoryCommentProvider_UnsupportedMIMEType(t *testing.T) {
 
 func TestOnMemoryCommentProvider_NilNewComment(t *testing.T) {
 	p := NewOnMemoryCommentProvider()
-	if err := p.PutComment(context.Background(), nil, "", "user-1", "post-1"); err == nil {
+	if err := putComment(p, nil, "", "user-1", "post-1"); err == nil {
 		t.Fatal("PutComment with nil newComment: got nil error")
 	}
 }
 
 func TestOnMemoryCommentProvider_UnknownLastComment(t *testing.T) {
 	p := NewOnMemoryCommentProvider()
-	err := p.PutComment(context.Background(), &Comment{Content: "orphan"}, "no-such-comment", "user-1", "post-1")
+	err := putComment(p, &Comment{Content: "orphan"}, "no-such-comment", "user-1", "post-1")
 	if !errors.Is(err, ErrCommentNotFound) {
 		t.Fatalf("PutComment with unknown last comment id: got %v, want ErrCommentNotFound", err)
 	}
@@ -136,21 +138,21 @@ func TestOnMemoryCommentProvider_UnknownLastComment(t *testing.T) {
 func TestOnMemoryCommentProvider_StaleLastComment(t *testing.T) {
 	p := NewOnMemoryCommentProvider()
 	first := &Comment{Content: "first"}
-	if err := p.PutComment(context.Background(), first, "", "user-1", "post-1"); err != nil {
+	if err := putComment(p, first, "", "user-1", "post-1"); err != nil {
 		t.Fatalf("PutComment first: %v", err)
 	}
 
 	second := &Comment{Content: "second"}
-	if err := p.PutComment(context.Background(), second, first.Id, "user-1", "post-1"); err != nil {
+	if err := putComment(p, second, first.Id, "user-1", "post-1"); err != nil {
 		t.Fatalf("PutComment second: %v", err)
 	}
 
 	// first is no longer the channel's last comment.
-	if err := p.PutComment(context.Background(), &Comment{Content: "third"}, first.Id, "user-1", "post-1"); !errors.Is(err, ErrStaleLastComment) {
+	if err := putComment(p, &Comment{Content: "third"}, first.Id, "user-1", "post-1"); !errors.Is(err, ErrStaleLastComment) {
 		t.Errorf("PutComment with stale last comment id: got %v, want ErrStaleLastComment", err)
 	}
 	// An empty last comment id on a non-empty channel is stale too.
-	if err := p.PutComment(context.Background(), &Comment{Content: "third"}, "", "user-1", "post-1"); !errors.Is(err, ErrStaleLastComment) {
+	if err := putComment(p, &Comment{Content: "third"}, "", "user-1", "post-1"); !errors.Is(err, ErrStaleLastComment) {
 		t.Errorf("PutComment with empty last comment id on non-empty channel: got %v, want ErrStaleLastComment", err)
 	}
 }
@@ -158,11 +160,11 @@ func TestOnMemoryCommentProvider_StaleLastComment(t *testing.T) {
 func TestOnMemoryCommentProvider_LastCommentFromAnotherChannel(t *testing.T) {
 	p := NewOnMemoryCommentProvider()
 	a := &Comment{Content: "in channel a"}
-	if err := p.PutComment(context.Background(), a, "", "user-1", "channel-a"); err != nil {
+	if err := putComment(p, a, "", "user-1", "channel-a"); err != nil {
 		t.Fatalf("PutComment: %v", err)
 	}
 
-	err := p.PutComment(context.Background(), &Comment{Content: "in channel b"}, a.Id, "user-1", "channel-b")
+	err := putComment(p, &Comment{Content: "in channel b"}, a.Id, "user-1", "channel-b")
 	if !errors.Is(err, ErrCommentChannelMismatch) {
 		t.Fatalf("PutComment with last comment from another channel: got %v, want ErrCommentChannelMismatch", err)
 	}
@@ -184,7 +186,7 @@ func TestOnMemoryCommentProvider_GetCommentsInSerialOrder(t *testing.T) {
 		if len(stored) > 0 {
 			lastId = stored[len(stored)-1].Id
 		}
-		if err := p.PutComment(context.Background(), c, lastId, "user-1", "post-1"); err != nil {
+		if err := putComment(p, c, lastId, "user-1", "post-1"); err != nil {
 			t.Fatalf("PutComment %d: %v", i, err)
 		}
 		stored = append(stored, c)
@@ -216,7 +218,7 @@ func TestOnMemoryCommentProvider_GetCommentsInSerialOrder(t *testing.T) {
 func TestOnMemoryCommentProvider_GetSnapshot(t *testing.T) {
 	p := NewOnMemoryCommentProvider()
 	first := &Comment{Content: "first"}
-	if err := p.PutComment(context.Background(), first, "", "user-1", "post-1"); err != nil {
+	if err := putComment(p, first, "", "user-1", "post-1"); err != nil {
 		t.Fatalf("PutComment first: %v", err)
 	}
 
@@ -224,7 +226,7 @@ func TestOnMemoryCommentProvider_GetSnapshot(t *testing.T) {
 	// part of it, even if they land before the consumer drains the stream.
 	stream := p.GetCommentsByChannelId(context.Background(), "reader", "post-1")
 	second := &Comment{Content: "second"}
-	if err := p.PutComment(context.Background(), second, first.Id, "user-1", "post-1"); err != nil {
+	if err := putComment(p, second, first.Id, "user-1", "post-1"); err != nil {
 		t.Fatalf("PutComment second: %v", err)
 	}
 
@@ -246,7 +248,7 @@ func TestOnMemoryCommentProvider_IdsAreUnique(t *testing.T) {
 	for i := range 100 {
 		channelId := fmt.Sprintf("channel-%d", i%10)
 		c := &Comment{Content: fmt.Sprintf("comment %d", i)}
-		if err := p.PutComment(context.Background(), c, lastCommentId(t, p, channelId), "user-1", channelId); err != nil {
+		if err := putComment(p, c, lastCommentId(t, p, channelId), "user-1", channelId); err != nil {
 			t.Fatalf("PutComment %d: %v", i, err)
 		}
 		if ids[c.Id] {
@@ -283,7 +285,7 @@ func TestOnMemoryCommentProvider_ConcurrentPuts(t *testing.T) {
 			defer wg.Done()
 			c := &Comment{Content: fmt.Sprintf("comment %d", i)}
 			for {
-				err := p.PutComment(context.Background(), c, lastIdOf(), "user-1", "hot")
+				err := putComment(p, c, lastIdOf(), "user-1", "hot")
 				if errors.Is(err, ErrStaleLastComment) {
 					continue
 				}
@@ -322,5 +324,87 @@ func TestOnMemoryCommentProvider_ConcurrentPuts(t *testing.T) {
 		if !seenSerials[s] {
 			t.Errorf("SerialNumber %d missing", s)
 		}
+	}
+}
+
+func TestOnMemoryCommentProvider_SoftDeletePreservesContentChainAndAudit(t *testing.T) {
+	p := NewOnMemoryCommentProvider()
+	creationMetadata := RequestMetadata{OperatorID: "author-subject", RealIP: "192.0.2.10", RemoteAddr: "192.0.2.10:1234", UserAgent: "author-agent"}
+	first := &Comment{Content: "first"}
+	if err := p.PutComment(context.Background(), first, "", "author", "post", creationMetadata); err != nil {
+		t.Fatal(err)
+	}
+	second := &Comment{Content: "second"}
+	if err := putComment(p, second, first.Id, "author", "post"); err != nil {
+		t.Fatal(err)
+	}
+	third := &Comment{Content: "third"}
+	if err := putComment(p, third, second.Id, "author", "post"); err != nil {
+		t.Fatal(err)
+	}
+
+	deleteMetadata := RequestMetadata{OperatorID: "admin-subject", RealIP: "192.0.2.20", RemoteAddr: "192.0.2.20:1234", UserAgent: "admin-agent"}
+	if err := p.DeleteComment(context.Background(), "post", second.Id, deleteMetadata); err != nil {
+		t.Fatalf("delete middle: %v", err)
+	}
+	got := collectComments(t, p, "post")
+	if len(got) != 2 || got[0].Id != first.Id || got[1].Id != third.Id {
+		t.Fatalf("after middle delete, visible comments = %+v", got)
+	}
+	if got[1].LastCommentId != second.Id {
+		t.Fatalf("third parent = %q, want deleted middle %q", got[1].LastCommentId, second.Id)
+	}
+	storedSecond, _ := p.commentsById.Load(second.Id)
+	if storedSecond.(*Comment).Content != "second" {
+		t.Fatalf("soft delete changed content to %q", storedSecond.(*Comment).Content)
+	}
+	deletionValue, _ := p.deletionAuditByID.Load(second.Id)
+	deletion := deletionValue.(auditRecord)
+	if deletion.OperatorID != deleteMetadata.OperatorID || deletion.RealIP != deleteMetadata.RealIP || deletion.RemoteAddr != deleteMetadata.RemoteAddr || deletion.UserAgent != deleteMetadata.UserAgent || deletion.At == 0 {
+		t.Fatalf("deletion audit = %+v, want %+v with timestamp", deletion, deleteMetadata)
+	}
+	creationValue, _ := p.creationAuditByID.Load(first.Id)
+	creation := creationValue.(auditRecord)
+	if creation.OperatorID != creationMetadata.OperatorID || creation.RealIP != creationMetadata.RealIP || creation.RemoteAddr != creationMetadata.RemoteAddr || creation.UserAgent != creationMetadata.UserAgent || creation.At != first.CreationTime {
+		t.Fatalf("creation audit = %+v, want %+v at %d", creation, creationMetadata, first.CreationTime)
+	}
+
+	if err := p.DeleteComment(context.Background(), "post", first.Id, deleteMetadata); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.DeleteComment(context.Background(), "post", third.Id, deleteMetadata); err != nil {
+		t.Fatal(err)
+	}
+	if got := collectComments(t, p, "post"); len(got) != 0 {
+		t.Fatalf("all comments deleted, visible = %+v", got)
+	}
+	if tail := lastCommentId(t, p, "post"); tail != third.Id {
+		t.Fatalf("tail = %q, want deleted tail %q", tail, third.Id)
+	}
+
+	// Repeating DELETE does not overwrite the first audit record.
+	if err := p.DeleteComment(context.Background(), "post", second.Id, RequestMetadata{OperatorID: "different-admin"}); err != nil {
+		t.Fatal(err)
+	}
+	deletionValue, _ = p.deletionAuditByID.Load(second.Id)
+	if got := deletionValue.(auditRecord); got != deletion {
+		t.Fatalf("repeat delete changed audit = %+v, want %+v", got, deletion)
+	}
+
+	fourth := &Comment{Content: "fourth"}
+	if err := putComment(p, fourth, third.Id, "author", "post"); err != nil {
+		t.Fatalf("append after all nodes were soft-deleted: %v", err)
+	}
+	if fourth.SerialNumber != 3 || fourth.LastCommentId != third.Id {
+		t.Fatalf("fourth serial/parent = %d/%q, want 3/%q", fourth.SerialNumber, fourth.LastCommentId, third.Id)
+	}
+	if err := putComment(p, &Comment{Content: "new root"}, "", "author", "post"); !errors.Is(err, ErrStaleLastComment) {
+		t.Fatalf("new root after deleting original root: %v, want ErrStaleLastComment", err)
+	}
+	if err := p.DeleteComment(context.Background(), "other", fourth.Id, deleteMetadata); !errors.Is(err, ErrCommentChannelMismatch) {
+		t.Fatalf("cross-channel delete: %v, want ErrCommentChannelMismatch", err)
+	}
+	if err := p.DeleteComment(context.Background(), "post", "missing", deleteMetadata); !errors.Is(err, ErrCommentNotFound) {
+		t.Fatalf("unknown delete: %v, want ErrCommentNotFound", err)
 	}
 }

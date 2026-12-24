@@ -29,6 +29,20 @@ x-answerer-common: &answerer-common
     disable: true
 
 services:
+  mongodb:
+    image: docker.io/library/mongo:8.0
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_DATABASE: "${MONGODB_DATABASE:-personal-site}"
+    volumes:
+      - "mongodb-data:/data/db"
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand({ ping: 1 }).ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
   edge:
     image: docker.io/library/nginx:1.28
     restart: unless-stopped
@@ -44,6 +58,9 @@ services:
   personal-site:
     <<: *app-common
     build: .
+    depends_on:
+      mongodb:
+        condition: service_healthy
     command:
       - serve
       - --addr=:18972
@@ -55,6 +72,8 @@ services:
       <<: *app-environment
       ADDR: ":18972"
       JWT_SECRET: "${JWT_SECRET:?Set JWT_SECRET in .env}"
+      MONGODB_URI: "${MONGODB_URI:-mongodb://mongodb:27017}"
+      MONGODB_DATABASE: "${MONGODB_DATABASE:-personal-site}"
     ports:
       - "${PUBLIC_PORT:-443}:18972/udp"
     volumes:
@@ -122,3 +141,6 @@ services:
     volumes:
       - "./userSip.xml:/config/userSip.xml:ro"
       - "./certs/ca:/ca:ro"
+
+volumes:
+  mongodb-data:

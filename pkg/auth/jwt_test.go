@@ -173,15 +173,16 @@ func TestWhiteListAuth_RejectDelegatesToOnRejectHandler(t *testing.T) {
 func TestWhiteListAuth_ContextIsEnriched(t *testing.T) {
 	v := &fakeValidator{
 		claims:       &jwt.RegisteredClaims{ID: "sess-1", Subject: "subj-1"},
-		customClaims: &CustomClaimType{Username: "alice", Email: "alice@example.com"},
+		customClaims: &CustomClaimType{Username: "alice", Email: "alice@example.com", Role: RoleAdmin},
 	}
-	var gotUsername, gotEmail, gotSession, gotSubject any
+	var gotUsername, gotEmail, gotSession, gotSubject, gotRole any
 	capture := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		gotUsername = ctx.Value(pkgutils.CtxKeyUsername)
 		gotEmail = ctx.Value(pkgutils.CtxKeyEmail)
 		gotSession = ctx.Value(pkgutils.CtxKeySessionId)
 		gotSubject = ctx.Value(pkgutils.CtxKeySubjectId)
+		gotRole = ctx.Value(pkgutils.CtxKeyRole)
 		w.WriteHeader(http.StatusOK)
 	})
 	h := WithWhiteListJWTAuth(capture, v, nil, nil)
@@ -200,6 +201,72 @@ func TestWhiteListAuth_ContextIsEnriched(t *testing.T) {
 	}
 	if gotSubject != "subj-1" {
 		t.Fatalf("subject id in context: got %v, want %q", gotSubject, "subj-1")
+	}
+	if gotRole != RoleAdmin {
+		t.Fatalf("role in context: got %v (%T), want %q", gotRole, gotRole, RoleAdmin)
+	}
+}
+
+func TestNormalizeRole(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		in   Role
+		want Role
+	}{
+		{name: "missing defaults to user", in: "", want: RoleUser},
+		{name: "user", in: RoleUser, want: RoleUser},
+		{name: "admin", in: RoleAdmin, want: RoleAdmin},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := NormalizeRole(test.in)
+			if err != nil || got != test.want {
+				t.Fatalf("NormalizeRole(%q) = %q, %v; want %q", test.in, got, err, test.want)
+			}
+		})
+	}
+	if _, err := NormalizeRole(Role("unsupported")); err == nil {
+		t.Fatal("NormalizeRole accepted an unsupported role")
+	}
+}
+
+func TestStaticKeyJWTValidatorNormalizesAndValidatesRole(t *testing.T) {
+	secret := []byte("role-test-secret")
+	issuer := NewStaticKeyJWTIssuer(NewStaticSecretProvider(secret), "role-test")
+	validator := NewStaticKeyJWTValidator(NewStaticSecretProvider(secret), NewNullBlackListProvider(), false)
+	for _, test := range []struct {
+		name    string
+		role    Role
+		want    Role
+		wantErr bool
+	}{
+		{name: "legacy token defaults to user", want: RoleUser},
+		{name: "admin", role: RoleAdmin, want: RoleAdmin},
+		{name: "unknown", role: Role("unsupported"), wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mapClaims, err := NewMapClaims(&CustomClaimType{Role: test.role})
+			if err != nil {
+				t.Fatal(err)
+			}
+			token, err := issuer.IssueToken(context.Background(), mapClaims)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, customAny, err := validator.ParseToken(context.Background(), token)
+			if test.wantErr {
+				if err == nil {
+					t.Fatal("ParseToken accepted an unsupported role")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseToken: %v", err)
+			}
+			custom := customAny.(*CustomClaimType)
+			if custom.Role != test.want {
+				t.Fatalf("role = %q, want %q", custom.Role, test.want)
+			}
+		})
 	}
 }
 

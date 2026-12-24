@@ -68,6 +68,9 @@ func TestSignClaims(t *testing.T) {
 	if custom.Username != "e2e-signed" {
 		t.Errorf("username = %q, want %q", custom.Username, "e2e-signed")
 	}
+	if custom.Role != pkgauth.RoleUser {
+		t.Errorf("role = %q, want default %q", custom.Role, pkgauth.RoleUser)
+	}
 	if registered.ExpiresAt == nil {
 		t.Fatal("exp is missing, want the default validity of 720h")
 	}
@@ -80,6 +83,24 @@ func TestSignClaims(t *testing.T) {
 	b, _ := parseSignedToken(t, runSign(t, "--sub", "bot:e2e-sign"))
 	if a.ID == "" || a.ID == b.ID {
 		t.Errorf("default jti = %q then %q, want two fresh distinct ids", a.ID, b.ID)
+	}
+}
+
+func TestSignAdminRole(t *testing.T) {
+	_, custom := parseSignedToken(t, runSign(t,
+		"--sub", "admin:e2e-sign",
+		"--role", string(pkgauth.RoleAdmin),
+	))
+	if custom.Role != pkgauth.RoleAdmin {
+		t.Fatalf("role = %q, want %q", custom.Role, pkgauth.RoleAdmin)
+	}
+}
+
+func TestSignRejectsUnsupportedRole(t *testing.T) {
+	cmd := exec.Command(serverBin, "sign", "--sub", "bot:e2e-sign", "--role", "unsupported")
+	cmd.Env = append(os.Environ(), "JWT_SECRET=personal-site-e2e-secret")
+	if err := cmd.Run(); err == nil {
+		t.Fatal("sign accepted an unsupported role")
 	}
 }
 
@@ -124,9 +145,10 @@ func TestSignTokenAcceptedByServer(t *testing.T) {
 		t.Fatalf("GET /api/profile = %s, want 200 OK", resp.Status)
 	}
 	var profile struct {
-		SessionID string `json:"session_id"`
-		SubjectID string `json:"subject_id"`
-		Username  string `json:"username"`
+		SessionID string       `json:"session_id"`
+		SubjectID string       `json:"subject_id"`
+		Username  string       `json:"username"`
+		Role      pkgauth.Role `json:"role"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&profile); err != nil {
 		t.Fatalf("decode the profile: %v", err)
@@ -139,5 +161,8 @@ func TestSignTokenAcceptedByServer(t *testing.T) {
 	}
 	if profile.Username != "e2e-signed" {
 		t.Errorf("username = %q, want %q", profile.Username, "e2e-signed")
+	}
+	if profile.Role != pkgauth.RoleUser {
+		t.Errorf("role = %q, want %q", profile.Role, pkgauth.RoleUser)
 	}
 }

@@ -509,6 +509,9 @@ func TestHandleAuthorizationCode_HappyPath(t *testing.T) {
 	if got, want := claims.Email, "octo@gmail.com"; got != want {
 		t.Errorf("email = %q, want %q", got, want)
 	}
+	if claims.Role != pkgauth.RoleUser {
+		t.Errorf("role = %q, want %q", claims.Role, pkgauth.RoleUser)
+	}
 
 	// The handler defers revocation of the google access token once the
 	// session JWT is issued.
@@ -613,6 +616,7 @@ func TestGetMapClaims(t *testing.T) {
 		"sub":      "google:42",
 		"username": "octo@gmail.com",
 		"email":    "octo@gmail.com",
+		"role":     string(pkgauth.RoleUser),
 	} {
 		if got := claims[k]; got != want {
 			t.Errorf("claims[%q] = %v, want %v", k, got, want)

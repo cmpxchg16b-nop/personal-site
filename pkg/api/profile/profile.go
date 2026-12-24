@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	pkgauth "personal-site/pkg/auth"
 	pkgsession "personal-site/pkg/session"
 )
 
@@ -21,10 +22,11 @@ func NewProfileHandler(sm pkgsession.SessionManager) *ProfileHandler {
 }
 
 type ProfileResponse struct {
-	SessionID string `json:"session_id"`
-	SubjectID string `json:"subject_id"`
-	Username  string `json:"username"`
-	Email     string `json:"email"`
+	SessionID string       `json:"session_id"`
+	SubjectID string       `json:"subject_id"`
+	Username  string       `json:"username"`
+	Email     string       `json:"email"`
+	Role      pkgauth.Role `json:"role"`
 }
 
 func (h *ProfileHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -48,6 +50,7 @@ func (h *ProfileHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		SubjectID: sess.SubjectId(),
 		Username:  sess.Username(),
 		Email:     sess.Email(),
+		Role:      sess.Role(),
 	}
 	json.NewEncoder(w).Encode(resp)
 }

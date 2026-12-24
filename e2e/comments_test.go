@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	pkgauth "personal-site/pkg/auth"
 )
 
 // serverBin is the server binary built once for the whole suite by
@@ -138,6 +140,17 @@ type commentView struct {
 // anonymous read — GETs are open).
 func getComments(t *testing.T, baseURL, channelId, jwtCookie string) (int, []commentView) {
 	t.Helper()
+	status, snapshot := getCommentsSnapshot(t, baseURL, channelId, jwtCookie)
+	return status, snapshot.Comments
+}
+
+type commentsSnapshotView struct {
+	Comments      []commentView `json:"comments"`
+	LastCommentID string        `json:"last_comment_id"`
+}
+
+func getCommentsSnapshot(t *testing.T, baseURL, channelId, jwtCookie string) (int, commentsSnapshotView) {
+	t.Helper()
 	req, err := http.NewRequest(http.MethodGet, baseURL+"/api/comments/channel/"+channelId, nil)
 	if err != nil {
 		t.Fatalf("GET channel %q: %v", channelId, err)
@@ -150,13 +163,33 @@ func getComments(t *testing.T, baseURL, channelId, jwtCookie string) (int, []com
 		t.Fatalf("GET channel %q: %v", channelId, err)
 	}
 	defer resp.Body.Close()
-	var body struct {
-		Comments []commentView `json:"comments"`
-	}
+	var body commentsSnapshotView
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		t.Fatalf("GET channel %q: decode response: %v", channelId, err)
 	}
-	return resp.StatusCode, body.Comments
+	return resp.StatusCode, body
+}
+
+func deleteComment(t *testing.T, baseURL, channelId, commentId, jwtCookie string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodDelete,
+		baseURL+"/api/comments/channel/"+channelId+"/"+commentId, nil)
+	if err != nil {
+		t.Fatalf("build DELETE comment: %v", err)
+	}
+	if jwtCookie != "" {
+		req.AddCookie(&http.Cookie{Name: "jwt", Value: jwtCookie})
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("DELETE comment %q: %v", commentId, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read DELETE response: %v", err)
+	}
+	return resp.StatusCode, body
 }
 
 // putComment PUTs payload (any JSON-marshalable value) to channelId,
@@ -386,5 +419,56 @@ func TestCommentsAPI(t *testing.T) {
 	_, comments = getComments(t, baseURL, "e2e-other", "")
 	if len(comments) != 1 {
 		t.Errorf("GET other channel: got %d comments, want 1", len(comments))
+	}
+
+	// DELETE is protected independently of GET: anonymous callers get 401 and
+	// an ordinary visitor role gets 403 without any storage side effect.
+	status, _ = deleteComment(t, baseURL, channel, second.ID, "")
+	if status != http.StatusUnauthorized {
+		t.Errorf("anonymous DELETE: status = %d, want 401", status)
+	}
+	status, _ = deleteComment(t, baseURL, channel, second.ID, jwtCookie)
+	if status != http.StatusForbidden {
+		t.Errorf("user DELETE: status = %d, want 403", status)
+	}
+	_, comments = getComments(t, baseURL, channel, "")
+	if len(comments) != 2 {
+		t.Fatalf("forbidden DELETE changed the channel: got %d comments, want 2", len(comments))
+	}
+
+	adminToken := runSign(t,
+		"--sub", "admin:e2e-comments",
+		"--username", "comment-admin",
+		"--role", string(pkgauth.RoleAdmin),
+	)
+	status, _ = deleteComment(t, baseURL, channel, second.ID, adminToken)
+	if status != http.StatusNoContent {
+		t.Fatalf("admin DELETE: status = %d, want 204", status)
+	}
+	status, snapshot := getCommentsSnapshot(t, baseURL, channel, "")
+	if status != http.StatusOK || len(snapshot.Comments) != 1 || snapshot.Comments[0].ID != first.ID {
+		t.Fatalf("GET after soft delete = status %d, comments %+v", status, snapshot.Comments)
+	}
+	if snapshot.LastCommentID != second.ID {
+		t.Fatalf("actual tail after soft delete = %q, want deleted second %q", snapshot.LastCommentID, second.ID)
+	}
+	status, _ = deleteComment(t, baseURL, channel, second.ID, adminToken)
+	if status != http.StatusNoContent {
+		t.Errorf("repeat admin DELETE: status = %d, want idempotent 204", status)
+	}
+	status, _ = deleteComment(t, baseURL, channel, "missing", adminToken)
+	if status != http.StatusNotFound {
+		t.Errorf("unknown admin DELETE: status = %d, want 404", status)
+	}
+
+	// The deleted tail remains the append parent. Its content stays private to
+	// the store while the visible chain keeps its original links and serials.
+	third := mustPutComment(t, baseURL, channel, jwtCookie, "after deletion", snapshot.LastCommentID)
+	if third.SerialNumber != 2 || third.LastCommentID != second.ID {
+		t.Fatalf("third serial/parent = %d/%q, want 2/%q", third.SerialNumber, third.LastCommentID, second.ID)
+	}
+	_, snapshot = getCommentsSnapshot(t, baseURL, channel, "")
+	if len(snapshot.Comments) != 2 || snapshot.Comments[0].ID != first.ID || snapshot.Comments[1].ID != third.ID || snapshot.LastCommentID != third.ID {
+		t.Fatalf("final channel snapshot = %+v, want first and third with third tail", snapshot)
 	}
 }

@@ -70,7 +70,7 @@ func TestCtxKeysAreDistinct(t *testing.T) {
 	keys := []CtxKey{
 		CtxKeySessionId, CtxKeySessionTTLSecs, CtxKeySessionObject,
 		CtxKeySubjectId, CtxLogTraceId, CtxKeyJustIssuedJWTToken,
-		CtxKeyJWTSecret, CtxKeyUsername, CtxKeyEmail,
+		CtxKeyJWTSecret, CtxKeyUsername, CtxKeyEmail, CtxKeyRole,
 	}
 	seen := make(map[CtxKey]struct{}, len(keys))
 	for _, k := range keys {

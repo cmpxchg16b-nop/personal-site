@@ -63,11 +63,11 @@ type fakeIdP struct {
 	kid string
 
 	// Behavior knobs (set before the request that triggers them).
-	tokenStatus   int           // non-200 forces an exchange error with tokenErrBody
+	tokenStatus   int // non-200 forces an exchange error with tokenErrBody
 	tokenErrBody  string
-	omitIDToken   bool          // token response carries no id_token
+	omitIDToken   bool            // token response carries no id_token
 	signingKey    *rsa.PrivateKey // defaults to key; swap to simulate an unknown signer
-	idTokenClaims jwt.MapClaims // defaults to defaultIDTokenClaims()
+	idTokenClaims jwt.MapClaims   // defaults to defaultIDTokenClaims()
 	userinfoJSON  string
 	noUserinfo    bool // discovery document omits the userinfo endpoint
 
@@ -373,12 +373,12 @@ func TestHandleStart(t *testing.T) {
 			t.Fatalf("status = %d, want %d (body %q)", rr.Code, http.StatusTemporaryRedirect, rr.Body.String())
 		}
 		c := findCookie(rr, pkgapicommon.DefaultRedirectIfSucceedCookieKey)
-			if c == nil {
-				t.Fatal("redirect_if_succeed cookie is not set")
-			}
-			if c.Value != "/posts/x" {
-				t.Errorf("redirect_if_succeed cookie = %q, want %q", c.Value, "/posts/x")
-			}
+		if c == nil {
+			t.Fatal("redirect_if_succeed cookie is not set")
+		}
+		if c.Value != "/posts/x" {
+			t.Errorf("redirect_if_succeed cookie = %q, want %q", c.Value, "/posts/x")
+		}
 	})
 
 	t.Run("redirect_if_succeed outside the allowed origins is rejected", func(t *testing.T) {
@@ -582,12 +582,12 @@ func TestHandleAuthorizationCode_TokenFailures(t *testing.T) {
 // userinfo call, and the access token revocation.
 func TestHandleAuthorizationCode_HappyPath(t *testing.T) {
 	tests := []struct {
-		name          string
-		providerName  string
-		configure     func(idp *fakeIdP)
-		wantSubject   string
-		wantUsername  string
-		wantEmail     string
+		name         string
+		providerName string
+		configure    func(idp *fakeIdP)
+		wantSubject  string
+		wantUsername string
+		wantEmail    string
 	}{
 		{
 			name:         "full identity from id token",
@@ -707,6 +707,9 @@ func TestHandleAuthorizationCode_HappyPath(t *testing.T) {
 			if got := claims.Email; got != tc.wantEmail {
 				t.Errorf("email = %q, want %q", got, tc.wantEmail)
 			}
+			if claims.Role != pkgauth.RoleUser {
+				t.Errorf("role = %q, want %q", claims.Role, pkgauth.RoleUser)
+			}
 
 			// The fake IdP advertises a revocation endpoint, so the handler
 			// must have revoked the access token on its way out.
@@ -739,6 +742,7 @@ func TestGetMapClaims(t *testing.T) {
 		"sub":      "oidc-testprov:42",
 		"username": "octo",
 		"email":    "octo@example.com",
+		"role":     string(pkgauth.RoleUser),
 	} {
 		if got := claims[k]; got != want {
 			t.Errorf("claims[%q] = %v, want %v", k, got, want)

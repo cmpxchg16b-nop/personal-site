@@ -3,15 +3,15 @@
 // ones. The comments come from a pkg/models/comment CommentServiceProvider.
 //
 // The handler stays thin: it does not participate in the commenting logic
-// itself. Finding the channel's last comment is the client's job (GET the
-// channel, take the last comment's id); the client-supplied last_comment_id
-// is passed to the provider unchanged.
+// itself. GET returns the actual chain tail (including soft-deleted nodes) as
+// its top-level last_comment_id; the client sends that value back on the next
+// PUT. Deleted content and request audits remain private to the store.
 //
 // Reading is open to everyone (the GET routes are on the server's JWT
 // whitelist); appending requires a session: the author of every PUT is the
 // caller's session identity (its username, falling back to the subject id),
 // never the request body, so no client can comment in the name of anyone
-// else.
+// else. Soft deletion requires the session's admin role.
 package comments
 
 import (
@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"strings"
 
+	pkgauth "personal-site/pkg/auth"
 	pkgmodelscomment "personal-site/pkg/models/comment"
 	pkgsession "personal-site/pkg/session"
 	pkgutils "personal-site/pkg/utils"
@@ -35,6 +36,7 @@ const maxPutCommentBody = 1 << 20
 //
 //	GET /api/comments/channel/{channelId}  the channel's comments, oldest first
 //	PUT /api/comments/channel/{channelId}  append a comment to the channel
+//	DELETE /api/comments/channel/{channelId}/{commentId}  admin soft-delete
 //
 // It is stateless and safe for concurrent use.
 type CommentsHandler struct {
@@ -52,6 +54,7 @@ func NewCommentsHandler(provider pkgmodelscomment.CommentServiceProvider, sm pkg
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/comments/channel/{channelId}", h.handleGetComments)
 	mux.HandleFunc("PUT /api/comments/channel/{channelId}", h.handlePutComment)
+	mux.HandleFunc("DELETE /api/comments/channel/{channelId}/{commentId}", h.handleDeleteComment)
 	h.mux = mux
 	return h
 }
@@ -92,7 +95,8 @@ func toCommentJSON(c *pkgmodelscomment.Comment) commentJSON {
 // getCommentsResponse is the response body of
 // GET /api/comments/channel/{channelId}.
 type getCommentsResponse struct {
-	Comments []commentJSON `json:"comments"`
+	Comments      []commentJSON `json:"comments"`
+	LastCommentID string        `json:"last_comment_id"`
 }
 
 // putCommentRequest is the request body of
@@ -121,6 +125,12 @@ func (h *CommentsHandler) handleGetComments(w http.ResponseWriter, r *http.Reque
 		}
 		resp.Comments = append(resp.Comments, toCommentJSON(ev.Comment))
 	}
+	lastCommentId, err := h.provider.GetLastCommentId(r.Context(), channelId)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	resp.LastCommentID = lastCommentId
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -157,7 +167,8 @@ func (h *CommentsHandler) handlePutComment(w http.ResponseWriter, r *http.Reques
 	}
 
 	c := &pkgmodelscomment.Comment{Content: req.Content, MIMEType: req.MIMEType}
-	if err := h.provider.PutComment(r.Context(), c, req.LastCommentID, userId, channelId); err != nil {
+	metadata := requestMetadata(r, sess, userId)
+	if err := h.provider.PutComment(r.Context(), c, req.LastCommentID, userId, channelId, metadata); err != nil {
 		switch {
 		case errors.Is(err, pkgmodelscomment.ErrUnsupportedMIMEType):
 			writeError(w, http.StatusUnsupportedMediaType, err)
@@ -172,6 +183,54 @@ func (h *CommentsHandler) handlePutComment(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusCreated, toCommentJSON(c))
+}
+
+func (h *CommentsHandler) handleDeleteComment(w http.ResponseWriter, r *http.Request) {
+	sess, ok := h.sm.GetSessionFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, errors.New("no session on the request"))
+		return
+	}
+	userId := strings.TrimSpace(sess.Username())
+	if userId == "" {
+		userId = sess.SubjectId()
+	}
+	if userId == "" {
+		writeError(w, http.StatusUnauthorized, errors.New("session carries no identity"))
+		return
+	}
+	if sess.Role() != pkgauth.RoleAdmin {
+		writeError(w, http.StatusForbidden, errors.New("admin role required"))
+		return
+	}
+
+	channelId := r.PathValue("channelId")
+	commentId := r.PathValue("commentId")
+	if err := h.provider.DeleteComment(r.Context(), channelId, commentId, requestMetadata(r, sess, userId)); err != nil {
+		switch {
+		case errors.Is(err, pkgmodelscomment.ErrCommentNotFound):
+			writeError(w, http.StatusNotFound, err)
+		case errors.Is(err, pkgmodelscomment.ErrCommentChannelMismatch):
+			writeError(w, http.StatusBadRequest, err)
+		default:
+			writeError(w, http.StatusInternalServerError, err)
+		}
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func requestMetadata(r *http.Request, sess *pkgsession.Session, userId string) pkgmodelscomment.RequestMetadata {
+	operatorId := strings.TrimSpace(sess.SubjectId())
+	if operatorId == "" {
+		operatorId = userId
+	}
+	return pkgmodelscomment.RequestMetadata{
+		OperatorID: operatorId,
+		RealIP:     pkgutils.GetRemoteAddr(r),
+		RemoteAddr: r.RemoteAddr,
+		UserAgent:  r.UserAgent(),
+	}
 }
 
 // writeJSON encodes v as the response body with the given status.

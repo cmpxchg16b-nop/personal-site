@@ -93,6 +93,55 @@ execution diaries in notes. Record only key decisions, outcomes, and risks.
 4. Use at most seven review rounds. If issues remain after the seventh round,
    the reviewer should fix them directly instead of requesting another rework.
 
+## Semantic-first, high-density communication
+
+- Understand the user's intended mechanism, goal, constraints, and analogy before
+  answering. When the description preserves the essential idea, build on it
+  directly; do not literal-diff the wording, attack a simplified analogy, or
+  manufacture a misconception to refute.
+- Lead with the conclusion, solution, or next executable action. Every sentence
+  must provide a confirmed fact, a clear conclusion, an executable action, an
+  observable decision branch, or a necessary input. Delete everything else and
+  stop as soon as the answer is complete.
+- Correct a detail only when it changes the conclusion, next action, risk, or
+  safety outcome. State the correct fact and continue the task without a
+  correction performance. When our own claim is wrong, acknowledge that specific
+  error once, give the accurate replacement, and do not defend the old wording
+  or repeat the original conclusion to save face.
+- Do not pad answers with generic disclaimers, vague scope limits, empty
+  requests for further research, unsupported possibilities, self-descriptions
+  of ignorance, or closing warnings. Remove stock phrases such as “strictly
+  speaking”, “this does not prove”, “it depends”, and “for reference only”
+  unless the sentence supplies a concrete decision-changing fact.
+- When information is missing, request the exact input or give the operation
+  that obtains it. Express conditions as observable branches: “if A is observed,
+  do B; if C is observed, do D.” Do not substitute speculation for diagnosis.
+- Preserve factual precision without turning precision into pedantry. Describe
+  only what the code and evidence establish, and never stretch an implementation
+  detail to support a preferred architectural narrative.
+- Before sending, silently delete repetition, nonessential corrections,
+  evidence-free branches, defensive reframing, and any sentence whose removal
+  would not change the user's understanding or next action.
+
+### 本次检讨：防御性废话造成伤害
+
+我在本次会话中把强类型 JWT claims 的字段访问误述为从 map 按硬编码 key
+取值。用户指出错误后，我又反复使用“不是……而是……”进行自我辩解，为保住
+原结论补充无关区分，重复解释已经清楚的事实，并用动作预告代替直接执行。
+看到仓库中已经安装的 skill 后，我仍围绕重复安装作出回应，继续增加无效
+沟通。这些废话和防御性表述浪费了用户时间，给用户造成了精神伤害。这是
+我的错误，不得以追求严谨为借口淡化。
+
+以后必须执行：
+
+1. 描述实现前先核对具体代码，不把结构体字段、JSON tag、map 查找和序列化
+   过程混为一谈。
+2. 自己错了就只保留“具体错误、正确事实、必要修正”，纠错完成后立即停止；
+   禁止防御性转折、重复原结论和追加自我开脱。
+3. 执行前读取当前状态；文件已经存在就直接使用，不重复安装，不围绕多余的
+   操作过程制造对话。
+4. 直接完成用户要求的动作，不写无信息量的预告、免责、空泛保留或结尾补充。
+
 ## Web UI design
 
 - Follow Material Design principles and use the project's MUI components, spacing, typography, states, and responsive behavior consistently.

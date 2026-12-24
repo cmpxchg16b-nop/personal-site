@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"personal-site/pkg/api/profile"
+	pkgauth "personal-site/pkg/auth"
 	"personal-site/pkg/session"
 	pkgutils "personal-site/pkg/utils"
 )
@@ -16,10 +17,11 @@ import (
 // profileResponse mirrors the handler's on-the-wire ProfileResponse so tests can
 // decode the body for assertion targets.
 type profileResponse struct {
-	SessionID string `json:"session_id"`
-	SubjectID string `json:"subject_id"`
-	Username  string `json:"username"`
-	Email     string `json:"email"`
+	SessionID string       `json:"session_id"`
+	SubjectID string       `json:"subject_id"`
+	Username  string       `json:"username"`
+	Email     string       `json:"email"`
+	Role      pkgauth.Role `json:"role"`
 }
 
 // decodeJSON unmarshals body into v, failing the test on error.
@@ -33,7 +35,7 @@ func decodeJSON(t *testing.T, body string, v any) {
 // newRequest seeds the request context with session/subject ids, username and
 // email the way the JWT middleware does in production. An empty value leaves
 // that context key unset.
-func newRequest(method, target, sessionID, subjectID, username, email string) *http.Request {
+func newRequest(method, target, sessionID, subjectID, username, email string, role pkgauth.Role) *http.Request {
 	r := httptest.NewRequest(method, target, nil)
 	ctx := r.Context()
 	if sessionID != "" {
@@ -48,6 +50,9 @@ func newRequest(method, target, sessionID, subjectID, username, email string) *h
 	if email != "" {
 		ctx = context.WithValue(ctx, pkgutils.CtxKeyEmail, email)
 	}
+	if role != "" {
+		ctx = context.WithValue(ctx, pkgutils.CtxKeyRole, role)
+	}
 	return r.WithContext(ctx)
 }
 
@@ -59,6 +64,7 @@ func TestProfileHandler(t *testing.T) {
 		subjectID  string
 		username   string
 		email      string
+		role       pkgauth.Role
 		noSession  bool
 		wantStatus int
 		wantAllow  string
@@ -73,9 +79,10 @@ func TestProfileHandler(t *testing.T) {
 			subjectID:  "subj-456",
 			username:   "alice",
 			email:      "alice@example.com",
+			role:       pkgauth.RoleAdmin,
 			wantStatus: http.StatusOK,
 			wantCT:     "application/json",
-			want:       profileResponse{SessionID: "sess-123", SubjectID: "subj-456", Username: "alice", Email: "alice@example.com"},
+			want:       profileResponse{SessionID: "sess-123", SubjectID: "subj-456", Username: "alice", Email: "alice@example.com", Role: pkgauth.RoleAdmin},
 		},
 		{
 			name:       "GET with only a session id omits the other fields",
@@ -159,7 +166,7 @@ func TestProfileHandler(t *testing.T) {
 			}
 
 			rr := httptest.NewRecorder()
-			handler.ServeHTTP(rr, newRequest(tc.method, "/api/profile", tc.sessionID, tc.subjectID, tc.username, tc.email))
+			handler.ServeHTTP(rr, newRequest(tc.method, "/api/profile", tc.sessionID, tc.subjectID, tc.username, tc.email, tc.role))
 
 			if rr.Code != tc.wantStatus {
 				t.Fatalf("status = %d, want %d (body %q)", rr.Code, tc.wantStatus, rr.Body.String())
@@ -200,7 +207,7 @@ func TestProfileHandler_RouteMounted(t *testing.T) {
 	var h http.Handler = mux
 	h = session.WithSessionId(h, sm)
 
-	r := newRequest(http.MethodGet, "/api/profile", "sess-route", "subj-route", "routey", "route@example.com")
+	r := newRequest(http.MethodGet, "/api/profile", "sess-route", "subj-route", "routey", "route@example.com", pkgauth.RoleUser)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, r)
 
@@ -209,7 +216,7 @@ func TestProfileHandler_RouteMounted(t *testing.T) {
 	}
 	var got profileResponse
 	decodeJSON(t, rr.Body.String(), &got)
-	if got.SessionID != "sess-route" || got.SubjectID != "subj-route" || got.Username != "routey" || got.Email != "route@example.com" {
-		t.Errorf("response = %+v, want sess-route/subj-route/routey/route@example.com", got)
+	if got.SessionID != "sess-route" || got.SubjectID != "subj-route" || got.Username != "routey" || got.Email != "route@example.com" || got.Role != pkgauth.RoleUser {
+		t.Errorf("response = %+v, want sess-route/subj-route/routey/route@example.com/%s", got, pkgauth.RoleUser)
 	}
 }

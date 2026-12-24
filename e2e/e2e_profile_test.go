@@ -65,10 +65,11 @@ func TestE2E_VisitorProfile(t *testing.T) {
 		body := cookieReq(t, client, ts.URL, http.MethodGet, "/api/profile", "", jwtCookieValue)
 
 		var resp struct {
-			SessionID string `json:"session_id"`
-			SubjectID string `json:"subject_id"`
-			Username  string `json:"username"`
-			Email     string `json:"email"`
+			SessionID string       `json:"session_id"`
+			SubjectID string       `json:"subject_id"`
+			Username  string       `json:"username"`
+			Email     string       `json:"email"`
+			Role      pkgauth.Role `json:"role"`
 		}
 		decodeOrFail(t, body, &resp)
 		t.Logf("profile: session_id=%q subject_id=%q username=%q email=%q", resp.SessionID, resp.SubjectID, resp.Username, resp.Email)
@@ -84,6 +85,9 @@ func TestE2E_VisitorProfile(t *testing.T) {
 		}
 		if resp.Email != "" {
 			t.Errorf("email = %q, want empty for a visitor session (no email claim)", resp.Email)
+		}
+		if resp.Role != pkgauth.RoleUser {
+			t.Errorf("role = %q, want %q", resp.Role, pkgauth.RoleUser)
 		}
 	})
 

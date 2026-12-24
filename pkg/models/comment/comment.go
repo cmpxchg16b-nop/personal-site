@@ -23,6 +23,36 @@ import (
 // MIMETypeTextPlain is the only comment content type supported for now.
 const MIMETypeTextPlain = "text/plain"
 
+// RequestMetadata is best-effort audit evidence captured at the HTTP boundary.
+// It is persisted with creation/deletion records but never exposed by the
+// public comments API. OperatorID is the authenticated subject when available.
+type RequestMetadata struct {
+	OperatorID string
+	RealIP     string
+	RemoteAddr string
+	UserAgent  string
+}
+
+// auditRecord is deliberately separate from Comment: stored comments remain
+// immutable, and soft-deletion/audit state is private to providers.
+type auditRecord struct {
+	At         uint64 `bson:"at"`
+	OperatorID string `bson:"operator_id"`
+	RealIP     string `bson:"real_ip"`
+	RemoteAddr string `bson:"remote_addr"`
+	UserAgent  string `bson:"user_agent"`
+}
+
+func newAuditRecord(metadata RequestMetadata, now uint64) auditRecord {
+	return auditRecord{
+		At:         now,
+		OperatorID: metadata.OperatorID,
+		RealIP:     metadata.RealIP,
+		RemoteAddr: metadata.RemoteAddr,
+		UserAgent:  metadata.UserAgent,
+	}
+}
+
 var (
 	// ErrUnsupportedMIMEType is returned (wrapped) by
 	// CommentServiceProvider.PutComment when the comment's MIME type is not
@@ -37,15 +67,12 @@ var (
 	// retry with the new last comment's id. Callers match it with errors.Is.
 	ErrStaleLastComment = errors.New("last comment id is not the channel's last comment")
 
-	// ErrCommentNotFound is returned (wrapped) by
-	// CommentServiceProvider.PutComment when no comment with the id given as
-	// lastCommentId exists. Callers match it with errors.Is.
+	// ErrCommentNotFound is returned (wrapped) when a requested parent or delete
+	// target does not exist. Callers match it with errors.Is.
 	ErrCommentNotFound = errors.New("comment not found")
 
-	// ErrCommentChannelMismatch is returned (wrapped) by
-	// CommentServiceProvider.PutComment when the comment with the id given
-	// as lastCommentId belongs to a different channel than the one being
-	// commented on. Callers match it with errors.Is.
+	// ErrCommentChannelMismatch is returned (wrapped) when a parent or delete
+	// target belongs to a different channel. Callers match it with errors.Is.
 	ErrCommentChannelMismatch = errors.New("comment belongs to another channel")
 )
 
@@ -59,45 +86,45 @@ type Comment struct {
 	// Id is the comment's globally unique identifier, generated statelessly
 	// and independently (a random RFC 4122 version 4 UUID) when the comment
 	// is stored.
-	Id string
+	Id string `bson:"_id"`
 
 	// CreationTime is when the comment was stored, in seconds since the
 	// Unix epoch (UTC).
-	CreationTime uint64
+	CreationTime uint64 `bson:"creation_time"`
 
 	// LastModified is when the comment was last edited, in seconds since
 	// the Unix epoch (UTC). Comment edition is not designed yet, so this
-	// always equals CreationTime.
-	LastModified uint64
+	// always equals CreationTime. Soft deletion has its own private audit time.
+	LastModified uint64 `bson:"last_modified"`
 
 	// Content is the comment's text. For text/plain (the only supported
 	// type) it is the comment body itself.
-	Content string
+	Content string `bson:"content"`
 
 	// MIMEType is the media type of Content. Only MIMETypeTextPlain is
 	// supported for now.
-	MIMEType string
+	MIMEType string `bson:"mime_type"`
 
 	// RichContent is the rendered form of Content. Plain text has no
 	// rendering step, so for now it is simply Content encoded as UTF-8.
-	RichContent []byte
+	RichContent []byte `bson:"rich_content"`
 
 	// ChannelId identifies the channel (a blog post, a page, a chat
 	// thread, …) the comment belongs to. It is opaque to this package.
-	ChannelId string
+	ChannelId string `bson:"channel_id"`
 
 	// UserId identifies the user who created the comment. It is opaque to
 	// this package.
-	UserId string
+	UserId string `bson:"user_id"`
 
 	// SerialNumber numbers the comment within its channel: 0 for the
 	// channel's first comment, then 1, 2, … in creation order.
-	SerialNumber uint64
+	SerialNumber uint64 `bson:"serial_number"`
 
 	// LastCommentId is the id of the comment that was the channel's last
 	// when this comment was made — the previous link of the channel's
 	// chain. It is empty for the channel's first comment (serial number 0).
-	LastCommentId string
+	LastCommentId string `bson:"last_comment_id"`
 }
 
 // CommentDataEvent is one event of the stream returned by
@@ -116,13 +143,18 @@ type CommentDataEvent struct {
 
 // CommentServiceProvider stores and serves comments.
 type CommentServiceProvider interface {
-	// GetCommentsByChannelId streams the comments of channelId in
+	// GetCommentsByChannelId streams the non-deleted comments of channelId in
 	// serial-number order and closes the stream when done. requestingUser
 	// is the opaque id of the user the stream is served to; providers
 	// without per-user visibility rules ignore it. The context is available
 	// for implementations backed by a remote store; in-memory
 	// implementations may ignore it.
 	GetCommentsByChannelId(ctx context.Context, requestingUser string, channelId string) <-chan CommentDataEvent
+
+	// GetLastCommentId returns the actual chain tail, including a soft-deleted
+	// tail. Clients must use this id for the next PutComment. An unknown channel
+	// returns an empty id and nil error.
+	GetLastCommentId(ctx context.Context, channelId string) (string, error)
 
 	// PutComment stores newComment as the next comment of channelId, on
 	// behalf of requestingUser.
@@ -136,25 +168,29 @@ type CommentServiceProvider interface {
 	//
 	// lastCommentId is the id of the channel's last comment as the caller
 	// knows it: empty when the caller believes the channel has no comments
-	// yet. Finding the last comment is the caller's job — read the channel
-	// first and take the last comment's id. PutComment fails with an error
+	// yet. Finding the tail is the caller's job — read the channel first and use
+	// its top-level last_comment_id, which may name a soft-deleted node. PutComment fails with an error
 	// wrapping ErrStaleLastComment when the channel has moved past
 	// lastCommentId, ErrCommentNotFound when no comment has that id,
 	// ErrCommentChannelMismatch when that comment belongs to another
 	// channel, or ErrUnsupportedMIMEType when the comment's MIME type is not
 	// supported.
-	PutComment(ctx context.Context, newComment *Comment, lastCommentId string, requestingUser string, channelId string) error
+	PutComment(ctx context.Context, newComment *Comment, lastCommentId string, requestingUser string, channelId string, metadata RequestMetadata) error
+
+	// DeleteComment soft-deletes commentId without changing its content or chain
+	// links. It is idempotent and preserves the first deletion audit record.
+	// Authorization is the API layer's responsibility.
+	DeleteComment(ctx context.Context, channelId string, commentId string, metadata RequestMetadata) error
 }
 
 // OnMemoryCommentProvider is a CommentServiceProvider keeping all comments
 // in process memory; everything is lost on restart.
 //
-// Two maps hold the state: lastCommentByChannel maps each channel id to the
-// id of the channel's last comment, and commentsById maps each globally
-// unique comment id to the comment itself. Appending is a compare-and-swap
+// The public chain uses lastCommentByChannel and commentsById. Appending is a compare-and-swap
 // by value on the channel's last comment id; readers walk the chain of
 // Comment.LastCommentId links, every comment immutable once stored, so no
-// locks are taken beyond sync.Map's own bookkeeping.
+// locks are taken beyond sync.Map's own bookkeeping. Creation and soft-deletion
+// audits live in separate private maps.
 type OnMemoryCommentProvider struct {
 	// lastCommentByChannel maps a channel id to the id of the channel's
 	// last comment. A channel is registered with an empty id on first
@@ -165,6 +201,9 @@ type OnMemoryCommentProvider struct {
 	// commentsById maps a comment's globally unique id to the comment
 	// (*Comment). Comments are immutable once stored.
 	commentsById sync.Map
+
+	creationAuditByID sync.Map // comment id → auditRecord
+	deletionAuditByID sync.Map // comment id → first auditRecord
 }
 
 var _ CommentServiceProvider = (*OnMemoryCommentProvider)(nil)
@@ -192,8 +231,11 @@ func (p *OnMemoryCommentProvider) GetCommentsByChannelId(_ context.Context, _ st
 				break
 			}
 			c := v.(*Comment)
-			comments = append(comments, c)
 			id = c.LastCommentId
+			if _, deleted := p.deletionAuditByID.Load(c.Id); deleted {
+				continue
+			}
+			comments = append(comments, c)
 		}
 	}
 	// The snapshot is fully materialized, so a channel buffered for exactly
@@ -211,7 +253,14 @@ func (p *OnMemoryCommentProvider) GetCommentsByChannelId(_ context.Context, _ st
 	return out
 }
 
-func (p *OnMemoryCommentProvider) PutComment(_ context.Context, newComment *Comment, lastCommentId string, requestingUser string, channelId string) error {
+func (p *OnMemoryCommentProvider) GetLastCommentId(_ context.Context, channelId string) (string, error) {
+	if value, ok := p.lastCommentByChannel.Load(channelId); ok {
+		return value.(string), nil
+	}
+	return "", nil
+}
+
+func (p *OnMemoryCommentProvider) PutComment(_ context.Context, newComment *Comment, lastCommentId string, requestingUser string, channelId string, metadata RequestMetadata) error {
 	if newComment == nil {
 		return errors.New("comment: PutComment called with a nil newComment")
 	}
@@ -265,12 +314,31 @@ func (p *OnMemoryCommentProvider) PutComment(_ context.Context, newComment *Comm
 	// chain, so store it first, then publish with a compare-and-swap on the
 	// channel's last comment id — a value comparison of the ids.
 	p.commentsById.Store(newComment.Id, newComment)
+	p.creationAuditByID.Store(newComment.Id, newAuditRecord(metadata, now))
 	if !p.lastCommentByChannel.CompareAndSwap(channelId, lastCommentId, newComment.Id) {
 		// A concurrent PutComment appended first; lastCommentId is no longer
 		// the channel's last comment. The stored comment never entered the
 		// chain, so remove it again.
 		p.commentsById.Delete(newComment.Id)
+		p.creationAuditByID.Delete(newComment.Id)
 		return fmt.Errorf("comment: channel %q: %w", channelId, ErrStaleLastComment)
 	}
+	return nil
+}
+
+func (p *OnMemoryCommentProvider) DeleteComment(_ context.Context, channelId string, commentId string, metadata RequestMetadata) error {
+	value, ok := p.commentsById.Load(commentId)
+	if !ok {
+		return fmt.Errorf("comment: id %q: %w", commentId, ErrCommentNotFound)
+	}
+	stored := value.(*Comment)
+	if stored.ChannelId != channelId {
+		return fmt.Errorf("comment: comment %q is in channel %q, not %q: %w",
+			commentId, stored.ChannelId, channelId, ErrCommentChannelMismatch)
+	}
+
+	// LoadOrStore makes concurrent deletes idempotent and keeps the first
+	// audit record. The public Comment and every chain link remain untouched.
+	_, _ = p.deletionAuditByID.LoadOrStore(commentId, newAuditRecord(metadata, uint64(time.Now().Unix())))
 	return nil
 }
