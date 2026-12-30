@@ -1,4 +1,4 @@
-import * as THREE from "three";
+import * as THREE from "three/webgpu";
 import { LAND_RINGS } from "./landRings";
 
 // ---------------------------------------------------------------------------
@@ -17,7 +17,8 @@ import { LAND_RINGS } from "./landRings";
 //
 // createEarthSurfaceJob() streams the work: a coarse preview set is built
 // synchronously (a few ms) and delivered immediately, then full-resolution
-// bands are processed between frames so the main thread stays responsive.
+// bands are processed between frames. It all runs in the satellite worker
+// (see engine.ts), on an OffscreenCanvas.
 // ---------------------------------------------------------------------------
 
 export interface EarthSurfaceSet {
@@ -27,7 +28,7 @@ export interface EarthSurfaceSet {
   land: Float32Array | null;
   /** Non-indexed triangle positions for the ice-cap polygons. */
   ice: Float32Array | null;
-  clouds: THREE.CanvasTexture | null;
+  clouds: THREE.CanvasTexture<OffscreenCanvas> | null;
   dispose: () => void;
 }
 
@@ -662,21 +663,20 @@ interface SurfacePlanes {
   landTris: number[];
   iceTris: number[];
 
-  cloudCanvas: HTMLCanvasElement | null;
-  cloudCtx: CanvasRenderingContext2D | null;
+  cloudCanvas: OffscreenCanvas | null;
+  cloudCtx: OffscreenCanvasRenderingContext2D | null;
   cloudData: ImageData | null;
 
   result: EarthSurfaceSet | null;
 }
 
-function makeCanvas(width: number, height: number): HTMLCanvasElement {
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  return canvas;
+function makeCanvas(width: number, height: number): OffscreenCanvas {
+  return new OffscreenCanvas(width, height);
 }
 
-function makeContext(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
+function makeContext(
+  canvas: OffscreenCanvas,
+): OffscreenCanvasRenderingContext2D {
   const ctx = canvas.getContext("2d");
   if (!ctx)
     throw new Error("satellite background: 2D canvas context unavailable");
@@ -684,9 +684,9 @@ function makeContext(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
 }
 
 function makeTexture(
-  canvas: HTMLCanvasElement,
+  canvas: OffscreenCanvas,
   maxAnisotropy: number,
-): THREE.CanvasTexture {
+): THREE.CanvasTexture<OffscreenCanvas> {
   const texture = new THREE.CanvasTexture(canvas);
   texture.wrapS = THREE.RepeatWrapping;
   texture.wrapT = THREE.ClampToEdgeWrapping;
@@ -930,7 +930,7 @@ function assembleSurface(
 // --- Public API ----------------------------------------------------------------
 
 /**
- * Generate a complete surface set in one synchronous pass. Blocks the main
+ * Generate a complete surface set in one synchronous pass. Blocks the calling
  * thread proportionally to width^2 — used for the small coarse preview; for
  * full-resolution sets prefer createEarthSurfaceJob().
  */
