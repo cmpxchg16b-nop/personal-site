@@ -2,9 +2,12 @@
 
 ## Session-note workflow for substantial work
 
-Every substantial task must be completed end to end: start with a session note
-and finish by writing the outcome back to that note. Simple tasks do not require
-a session note; do not create one for a trivial or tightly scoped change.
+Every substantial design or implementation task must be completed end to end:
+start with a session note and finish by writing the outcome back to that note.
+Do not create notes for routine operational work such as image builds and pushes,
+even when they need troubleshooting. Never create a separate note for every small
+task or subtask; closely related work belongs in one note, and only when the work
+is genuinely substantial. Simple, trivial, or tightly scoped changes need no note.
 Stopping a review loop or any other subtask does not stop the task. For
 substantial work, use one or more session notes as concise records:
 
