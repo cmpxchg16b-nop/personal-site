@@ -9,7 +9,7 @@
 - 正确的主体是**源图像自身的像素**。切片内仍保留文字、地球轮廓和颜色，只是位置发生变化。
 - 半透明色块和扫描线只能作为辅助纹理，不能代替切片。否则效果会变成“在页面上盖条纹”，而不是“页面本身发生故障”。
 
-实现位于 `web/site/src/components/HomeScrollScene.tsx`，时间到视觉状态的映射位于 `web/site/src/components/homeTransition.ts`。
+实现分布在三个文件：翻页状态机与布局位于 `web/site/src/components/HomeScrollScene.tsx`，glitch 特效（位移贴图、SVG filter、keyframes）位于 `web/site/src/components/homeGlitch.tsx`；时间到视觉状态的映射位于 `web/site/src/components/homeTransition.ts`。调参和当前转场状态由 `web/site/src/components/homeTransitionProvider.tsx` 持有，scene 发布状态、glitch 订阅状态，两者互不引用；目标类名常量位于 `web/site/src/components/homeGlitchTarget.ts`。
 
 ## 2. 横向位移贴图
 
@@ -56,9 +56,13 @@ dy = scale × (0.5 − 0.5) = 0
 ```text
 feImage（矩形贴图）
   ├─→ displacementSlices → feDisplacementMap → displaced ─┐
-  │                                                       ├─→ feBlend(screen)
-  └─→ grainColor → feComponentTransfer → grain ───────────┘
+  │                                                       ├─→ feBlend(screen) → glitched ─┐
+  └─→ grainColor → feComponentTransfer → grain ───────────┘                               ├─→ feMerge
+  SourceGraphic（未位移的源图像）──────────────────────────────────────────────────────────┘
 ```
+
+位移采样点落到元素边界之外时，`displaced` 在那里是透明的；`feMerge` 把未位移的源图像垫在下面，
+这些位置显示的是元素自身未位移的画面，而不是元素后面的页面。
 
 ### 4.1 准备位移通道
 
@@ -83,7 +87,7 @@ feImage（矩形贴图）
 />
 ```
 
-`in="SourceGraphic"` 表示被处理的是滤镜目标本身的像素。当前目标是卫星背景和 Hero 容器，所以条带内部仍然是真实页面内容。
+`in="SourceGraphic"` 表示被处理的是滤镜目标本身的像素。当前目标是卫星背景和 Hero 容器，所以条带内部仍然是真实页面内容。目标规则是全局的：任何带 `home-glitch-target` 类的元素都是滤镜目标，与它在文档里的位置无关，所以背景只需在页面顶层渲染一次。
 
 ### 4.2 补充低对比切片纹理
 
@@ -146,8 +150,8 @@ hero ──轻滚 ≥ 8px──▶ forward ──停留时间到──▶ conten
 ```
 
 - `pageDistance` 是正文页“就位”的滚动位置：正文容器的文档顶部减去 Hero 的 sticky 偏移。
-- 正向触发时正文仍然透明，所以立即把滚动位置放到 `pageDistance`，Hero 保持 sticky 固定在原处，画面上没有跳动。
-- 反向触发时正文留在用户离开时的位置，结束后再回到顶部。
+- 触发时滚动位置留在用户离开的地方；两页交叉淡入淡出的那 576ms 里，滚动位置滑到另一页的位置：正向从触发位置滑到 `pageDistance`，反向滑回顶部。Hero 保持 sticky 固定在原处。
+- 滑动进度 `slide` 是转场状态的一个字段（0 = 当前页，1 = 下一页就位），与淡入淡出共用同一个时间窗；曲线是 `easeInOutCubic`，位移集中在半透明的时刻，起止没有顿挫。
 - 跳过边界的跳转不播放转场：滚到 `pageDistance − 8px` 之后直接显示正文（锚点、拖动滚动条、恢复的滚动位置）；滚回顶部 8px 以内直接显示 Hero。翻转过程中 hash 变化（锚点跳转）直接显示正文。
 
 ### 7.2 翻转期间的滚动锁定
@@ -167,12 +171,13 @@ hero ──轻滚 ≥ 8px──▶ forward ──停留时间到──▶ conten
 | 条纹淡入 | 前 12%（96ms） | 96ms |
 | 条纹衰减 | 后 28%（224ms） | 最后 224ms |
 | 下一页显现 | 后 72%（576ms） | 最后 576ms |
+| 页面滑动 | — | 与下一页显现同一段 576ms，`easeInOutCubic` |
 
 三个长度保持参考实现的绝对时长，更长的停留时间只延长中间的保持段。默认停留 1.5 秒时，条纹在 0.1 秒内到满，Hero 完整显示并保持故障效果到 0.9 秒左右，最后 0.6 秒翻到下一页。
 
 ## 8. 可调参数
 
-参数集中在 `homeTransition.ts` 的 `DEFAULT_HOME_GLITCH`，通过 `HomeScrollScene` 的 `glitch` prop 覆盖；逻辑代码只读取配置。
+参数集中在 `homeTransition.ts` 的 `DEFAULT_HOME_GLITCH`，通过 `HomeTransitionProvider` 的 `glitch` prop 覆盖；scene 和 glitch 都只读取配置。
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |

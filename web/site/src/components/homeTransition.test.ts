@@ -19,6 +19,7 @@ describe("getHomeTransitionState", () => {
       heroOpacity: 1,
       contentOpacity: 0,
       glitchStrength: 0,
+      slide: 0,
     });
   });
 
@@ -28,6 +29,7 @@ describe("getHomeTransitionState", () => {
       heroOpacity: 0,
       contentOpacity: 1,
       glitchStrength: 0,
+      slide: 1,
     });
   });
 
@@ -87,6 +89,35 @@ describe("getHomeTransitionState", () => {
       expect(state.contentOpacity).toBeGreaterThanOrEqual(revealed);
       revealed = state.contentOpacity;
     }
+  });
+});
+
+describe("getHomeTransitionState slide", () => {
+  const timeline = () =>
+    Array.from({ length: 1001 }, (_, step) => at(step / 1000));
+
+  it("keeps the page where it is at both ends", () => {
+    expect(at(0).slide).toBe(0);
+    expect(at(1).slide).toBe(1);
+  });
+
+  it("holds the page still until the next page starts to show", () => {
+    for (const state of timeline()) {
+      if (state.contentOpacity === 0) expect(state.slide).toBe(0);
+      if (state.contentOpacity === 1) expect(state.slide).toBe(1);
+    }
+  });
+
+  it("only ever slides forward", () => {
+    const states = timeline();
+    for (let step = 1; step < states.length; step += 1) {
+      expect(states[step].slide).toBeGreaterThanOrEqual(states[step - 1].slide);
+    }
+  });
+
+  it("is halfway along when the next page is half faded in", () => {
+    const half = timeline().find((state) => state.contentOpacity >= 0.5);
+    expect(half?.slide).toBeCloseTo(0.5, 1);
   });
 });
 

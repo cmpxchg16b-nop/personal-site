@@ -1,5 +1,6 @@
 // The numbers worth tuning for the home glitch transition. Override them
-// through HomeScrollScene's `glitch` prop; the logic only reads this config.
+// through HomeTransitionProvider's `glitch` prop; the logic only reads this
+// config.
 export type HomeGlitchConfig = {
   /** How long the transition stays on screen before the next page is shown. */
   durationMs: number;
@@ -82,6 +83,11 @@ export type HomeTransitionState = {
   heroOpacity: number;
   contentOpacity: number;
   glitchStrength: number;
+  /**
+   * How far the scroll position has slid to the other page: 0 while the
+   * current page still fills the view, 1 once the next page is in place.
+   */
+  slide: number;
 };
 
 const clamp01 = (value: number) => Math.min(1, Math.max(0, value));
@@ -90,6 +96,14 @@ const smoothstep = (from: number, to: number, value: number) => {
   const t = clamp01((value - from) / (to - from));
   return t * t * (3 - 2 * t);
 };
+
+// The page slides into place while it fades in. The travel is centred on the
+// half-faded moment, so most of it happens where the eye can follow it, and it
+// starts and settles without a jolt.
+const easeInOutCubic = (value: number) =>
+  value < 0.5
+    ? 4 * value * value * value
+    : 1 - Math.pow(-2 * value + 2, 3) / 2;
 
 // The transition is a pure function of elapsed time: once started it plays by
 // itself, and the reverse transition is the same timeline run backwards.
@@ -104,6 +118,13 @@ export function getHomeTransitionState(
   const decayStart = 1 - DECAY_MS / config.durationMs;
   const reveal = smoothstep(revealStart, 1, progress);
 
+  // The slide spans the reveal, and never starts before the transition itself:
+  // a dwell shorter than the reveal would otherwise start mid-way.
+  const slideStart = Math.max(0, revealStart);
+  const slide = easeInOutCubic(
+    clamp01((progress - slideStart) / (1 - slideStart)),
+  );
+
   return {
     progress,
     heroOpacity: 1 - reveal,
@@ -113,6 +134,7 @@ export function getHomeTransitionState(
         ? 0
         : smoothstep(0, RAMP_IN_MS / config.durationMs, progress) *
           (1 - smoothstep(decayStart, 1, progress)),
+    slide,
   };
 }
 

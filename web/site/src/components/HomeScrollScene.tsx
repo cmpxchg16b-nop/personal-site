@@ -1,26 +1,18 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { Box } from "@mui/material";
 import useMediaQuery from "@mui/material/useMediaQuery";
+import { HOME_GLITCH_TARGET_CLASS } from "./homeGlitchTarget";
 import {
+  DEFAULT_HOME_GLITCH,
   getHomeScrollAction,
   getHomeTransitionState,
-  resolveHomeGlitchConfig,
-  type HomeGlitchConfig,
-  type HomeGlitchOverrides,
   type HomeTransitionPhase,
   type HomeTransitionState,
 } from "./homeTransition";
+import { useHomeTransition } from "./homeTransitionProvider";
 
-// White shifts a slice right, black left, and the grays half as far; neutral
-// gray leaves the source where it is.
-const MAP_SHADES = ["#000000", "#ffffff", "#404040", "#c0c0c0"];
-const MAP_NEUTRAL = "#808080";
-const MAP_COUNT = 3;
-// The reference changes its stripe pattern 36 times per transition. The three
-// maps take turns, so one round of the three lasts a twelfth of the dwell.
-const PATTERNS_PER_TRANSITION = 36;
 // The reference refuses exactly these keys while its flip is running.
 const SCROLL_KEYS = new Set([
   "ArrowUp",
@@ -32,182 +24,41 @@ const SCROLL_KEYS = new Set([
   " ",
 ]);
 
-function mapRandom(seed: number) {
-  let value = seed;
-  return () => {
-    value = (value + 0x6d2b79f5) | 0;
-    let next = value;
-    next = Math.imul(next ^ (next >>> 15), next | 1);
-    next ^= next + Math.imul(next ^ (next >>> 7), next | 61);
-    return ((next ^ (next >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-// Three deterministic displacement maps for a viewport of `width` × `height`
-// px. Each rectangle is a real slice of the source image, placed and sized in
-// px. The same size always gives the same maps, and they are built once per
-// size, never in the scroll handler or the animation loop.
-function buildGlitchMaps(
-  width: number,
-  height: number,
-  { sliceDensity, sliceHeight, sliceWidth }: HomeGlitchConfig,
-) {
-  const count = Math.round((sliceDensity * width * height) / 1e6);
-
-  return Array.from({ length: MAP_COUNT }, (_, map) => {
-    const random = mapRandom(map);
-    // One path per shade keeps the SVG small however many slices it holds.
-    const paths = MAP_SHADES.map(() => "");
-    for (let index = 0; index < count; index++) {
-      const x = Math.round(random() * width);
-      const y = Math.round(random() * height);
-      const sliceWidthPx = Math.round(
-        sliceWidth[0] + random() * (sliceWidth[1] - sliceWidth[0]),
-      );
-      const sliceHeightPx = Math.round(
-        sliceHeight[0] + random() * (sliceHeight[1] - sliceHeight[0]),
-      );
-      const shade = Math.floor(random() * MAP_SHADES.length);
-      paths[shade] += `M${x} ${y}h${sliceWidthPx}v${sliceHeightPx}h${-sliceWidthPx}z`;
-    }
-    const slices = paths
-      .map((d, shade) => `<path fill="${MAP_SHADES[shade]}" d="${d}"/>`)
-      .join("");
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect width="${width}" height="${height}" fill="${MAP_NEUTRAL}"/>${slices}</svg>`;
-    return `data:image/svg+xml,${encodeURIComponent(svg)}`;
-  });
-}
-
-function GlitchFilters({
-  maps,
-  grainOpacity,
-}: {
-  maps: string[];
-  grainOpacity: number;
-}) {
-  // The maps only exist in the browser, once the viewport has been measured.
-  if (maps.length === 0) return null;
-
-  return (
-    <svg aria-hidden width="0" height="0" style={{ position: "absolute" }}>
-      {maps.map((href, index) => (
-        <filter
-          id={`home-glitch-${index}`}
-          key={index}
-          // Leave 5% around the element so shifted pixels are not cut off.
-          x="-5%"
-          y="-5%"
-          width="110%"
-          height="110%"
-          colorInterpolationFilters="sRGB"
-        >
-          <feImage
-            href={href}
-            x="0"
-            y="0"
-            width="100%"
-            height="100%"
-            preserveAspectRatio="none"
-            result="slices"
-          />
-          <feColorMatrix
-            in="slices"
-            result="displacementSlices"
-            values="1 0 0 0 0  0 0 0 0 0.5  0 0 0 0 0  0 0 0 0 1"
-          />
-          <feDisplacementMap
-            data-home-displacement
-            in="SourceGraphic"
-            in2="displacementSlices"
-            scale="0"
-            xChannelSelector="R"
-            yChannelSelector="G"
-            result="displaced"
-          />
-          <feColorMatrix
-            in="slices"
-            result="grainColor"
-            values="0 0 0 0 0.5  0 0 0 0 0.5  0 0 0 0 0.5  1 0 0 0 0"
-          />
-          <feComponentTransfer in="grainColor" result="grain">
-            <feFuncA
-              type="linear"
-              slope={2 * grainOpacity}
-              intercept={-grainOpacity}
-            />
-          </feComponentTransfer>
-          <feBlend in="displaced" in2="grain" mode="screen" />
-        </filter>
-      ))}
-    </svg>
-  );
-}
-
 // HomeScrollScene turns the Hero → content boundary into a virtual page flip.
 // A slight scroll starts it; from there it runs on its own timer and lands on
 // the content page, and scrolling back up to the content's start flips back.
 // Jumps that skip the boundary (anchors, scrollbar drags) show the target page
 // at once.
+//
+// The scene only plays the flip: it crossfades its own two pages and publishes
+// the transition state. The glitch that plays along is HomeGlitch's business.
 export default function HomeScrollScene({
-  background,
   hero,
   children,
-  glitch,
 }: {
-  background: React.ReactNode;
   hero: React.ReactNode;
   children: React.ReactNode;
-  /** Tuning of the transition; see DEFAULT_HOME_GLITCH. */
-  glitch?: HomeGlitchOverrides;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const heroRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const reducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
 
-  // The caller may pass an inline object, so key the memo on its value: the
-  // displacement maps are rebuilt only when a parameter really changes.
-  const overridesKey = JSON.stringify(glitch ?? {});
-  const config = useMemo(
-    () => resolveHomeGlitchConfig(JSON.parse(overridesKey) as HomeGlitchOverrides),
-    [overridesKey],
-  );
-  const { durationMs, displacementPx, grainOpacity } = config;
-
-  // The maps are drawn at the viewport's real size, so slice sizes are in px.
-  const [mapSize, setMapSize] = useState<[number, number] | null>(null);
-  useEffect(() => {
-    let frame: number | null = null;
-    const measure = () => {
-      frame = null;
-      const width = window.innerWidth;
-      const height = window.innerHeight;
-      setMapSize((current) =>
-        current && current[0] === width && current[1] === height
-          ? current
-          : [width, height],
-      );
-    };
-    const schedule = () => {
-      if (frame === null) frame = window.requestAnimationFrame(measure);
-    };
-    measure();
-    window.addEventListener("resize", schedule);
-    return () => {
-      window.removeEventListener("resize", schedule);
-      if (frame !== null) window.cancelAnimationFrame(frame);
-    };
-  }, []);
-  const maps = useMemo(
-    () => (mapSize ? buildGlitchMaps(mapSize[0], mapSize[1], config) : []),
-    [mapSize, config],
-  );
+  const { config, store } = useHomeTransition();
+  const { durationMs } = config;
 
   useEffect(() => {
     const root = rootRef.current;
     const heroBox = heroRef.current;
     const contentBox = contentRef.current;
     if (!root || !heroBox || !contentBox) return;
+
+    // Every state lookup below passes this config. Without it
+    // getHomeTransitionState falls back to the default 1500ms dwell, so a
+    // shorter custom durationMs plays on the default timeline and ends on the
+    // glitch hold instead of the content page. Only durationMs is read, so the
+    // defaults plus the resolved dwell are equivalent to the full config.
+    const stateConfig = { ...DEFAULT_HOME_GLITCH, durationMs };
 
     const show = (state: HomeTransitionState) => {
       root.style.setProperty(
@@ -222,22 +73,17 @@ export default function HomeScrollScene({
         "--home-hero-visibility",
         state.progress === 1 ? "hidden" : "visible",
       );
-      root.style.setProperty(
-        "--home-glitch-animation",
-        state.glitchStrength > 0 ? "home-scroll-displace" : "none",
-      );
-      root
-        .querySelectorAll("[data-home-displacement]")
-        .forEach((displacement) => {
-          displacement.setAttribute(
-            "scale",
-            String(displacementPx * state.glitchStrength),
-          );
-        });
+      store.publish(state);
     };
 
     if (reducedMotion) {
-      show({ progress: 0, heroOpacity: 1, contentOpacity: 1, glitchStrength: 0 });
+      show({
+        progress: 0,
+        heroOpacity: 1,
+        contentOpacity: 1,
+        glitchStrength: 0,
+        slide: 0,
+      });
       return;
     }
 
@@ -251,6 +97,10 @@ export default function HomeScrollScene({
     let startedAt = 0;
     let pageDistance = 0;
     let lockedY = 0;
+    // The scroll positions the flip slides between: where it was triggered
+    // and where the other page sits.
+    let fromY = 0;
+    let toY = 0;
 
     // Scroll position at which the content page sits where the pinned hero is.
     const measure = () => {
@@ -305,22 +155,29 @@ export default function HomeScrollScene({
         phase = "content";
         measure();
         window.scrollTo(0, pageDistance);
-        show(getHomeTransitionState(durationMs));
+        show(getHomeTransitionState(durationMs, stateConfig));
       } else {
         phase = "hero";
         window.scrollTo(0, 0);
-        show(getHomeTransitionState(0));
+        show(getHomeTransitionState(0, stateConfig));
       }
     };
 
     const step = (now: number) => {
       flipFrame = null;
       const elapsed = Math.max(0, now - startedAt);
-      show(
-        getHomeTransitionState(
-          phase === "forward" ? elapsed : durationMs - elapsed,
-        ),
+      const state = getHomeTransitionState(
+        phase === "forward" ? elapsed : durationMs - elapsed,
+        stateConfig,
       );
+      // The flip owns the scroll position and slides it to the other page
+      // while the two pages crossfade; the lock follows that position. The
+      // reverse flip runs the timeline backwards, so it travels as the content
+      // page slides back out.
+      const travel = phase === "forward" ? state.slide : 1 - state.slide;
+      lockedY = fromY + (toY - fromY) * travel;
+      window.scrollTo(0, lockedY);
+      show(state);
       if (elapsed >= durationMs) finish();
       else flipFrame = window.requestAnimationFrame(step);
     };
@@ -328,10 +185,11 @@ export default function HomeScrollScene({
     const start = (direction: "forward" | "backward") => {
       phase = direction;
       measure();
-      // Forward: the content is still invisible, so it can be put in place
-      // right away. Backward: the content stays where the user left it.
-      lockedY = direction === "forward" ? pageDistance : window.scrollY;
-      if (direction === "forward") window.scrollTo(0, lockedY);
+      // The scroll position stays where the user left it for now and slides
+      // to the other page while the pages crossfade (see step).
+      fromY = window.scrollY;
+      toY = direction === "forward" ? pageDistance : 0;
+      lockedY = fromY;
       lock();
       startedAt = performance.now();
       flipFrame = window.requestAnimationFrame(step);
@@ -352,10 +210,10 @@ export default function HomeScrollScene({
         start(action);
       } else if (action === "content") {
         phase = "content";
-        show(getHomeTransitionState(durationMs));
+        show(getHomeTransitionState(durationMs, stateConfig));
       } else if (action === "hero") {
         phase = "hero";
-        show(getHomeTransitionState(0));
+        show(getHomeTransitionState(0, stateConfig));
       }
     };
     const schedule = () => {
@@ -370,11 +228,12 @@ export default function HomeScrollScene({
       if (flipFrame !== null) window.cancelAnimationFrame(flipFrame);
       flipFrame = null;
       phase = "content";
-      show(getHomeTransitionState(durationMs));
+      show(getHomeTransitionState(durationMs, stateConfig));
     };
     const onResize = () => {
       measure();
       if (phase === "forward" || phase === "backward") {
+        toY = phase === "forward" ? pageDistance : 0;
         window.scrollTo(0, lockedY);
       }
     };
@@ -384,9 +243,9 @@ export default function HomeScrollScene({
       getHomeScrollAction("hero", window.scrollY, pageDistance) === "content"
     ) {
       phase = "content";
-      show(getHomeTransitionState(durationMs));
+      show(getHomeTransitionState(durationMs, stateConfig));
     } else {
-      show(getHomeTransitionState(0));
+      show(getHomeTransitionState(0, stateConfig));
       if (window.scrollY > 0) window.scrollTo(0, 0);
     }
     window.addEventListener("scroll", schedule, { passive: true });
@@ -401,7 +260,7 @@ export default function HomeScrollScene({
       if (flipFrame !== null) window.cancelAnimationFrame(flipFrame);
       if (scrollFrame !== null) window.cancelAnimationFrame(scrollFrame);
     };
-  }, [reducedMotion, durationMs, displacementPx]);
+  }, [reducedMotion, durationMs, store]);
 
   return (
     <Box
@@ -410,30 +269,11 @@ export default function HomeScrollScene({
         "--home-hero-opacity": 1,
         "--home-content-opacity": 0,
         "--home-hero-visibility": "visible",
-        "--home-glitch-animation": "none",
-        "& .home-glitch-target": {
-          animationName: "var(--home-glitch-animation)",
-          animationDuration: `${(durationMs * MAP_COUNT) / PATTERNS_PER_TRANSITION}ms`,
-          animationTimingFunction: "steps(1, end)",
-          animationIterationCount: "infinite",
-        },
-        "@keyframes home-scroll-displace": {
-          "0%, 100%": { filter: "url(#home-glitch-0)" },
-          [`${(100 / MAP_COUNT).toFixed(2)}%`]: {
-            filter: "url(#home-glitch-1)",
-          },
-          [`${(200 / MAP_COUNT).toFixed(2)}%`]: {
-            filter: "url(#home-glitch-2)",
-          },
-        },
       }}
     >
-      <GlitchFilters maps={maps} grainOpacity={grainOpacity} />
-      {background}
-
       <Box
         ref={heroRef}
-        className="home-glitch-target"
+        className={HOME_GLITCH_TARGET_CLASS}
         sx={{
           // Keep the whole Hero below the 49px app bar and main's top gutter
           // while the next virtual page enters over it.
