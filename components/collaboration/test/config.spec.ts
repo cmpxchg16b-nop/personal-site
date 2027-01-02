@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_COLLABORATION_TIMINGS,
+  DEFAULT_MAX_CHAT_MESSAGES_PER_ROOM,
+  DEFAULT_MAX_ROOMS,
   loadCollaborationConfig,
 } from "../src/config";
 
@@ -26,6 +28,20 @@ describe("loadCollaborationConfig", () => {
       sweepIntervalMs: 50,
       participantSyncIntervalMs: 100,
     });
+    expect(loadCollaborationConfig(required).maxRooms).toBe(DEFAULT_MAX_ROOMS);
+    expect(loadCollaborationConfig(required).maxChatMessagesPerRoom).toBe(
+      DEFAULT_MAX_CHAT_MESSAGES_PER_ROOM,
+    );
+    expect(
+      loadCollaborationConfig({ ...required, COLLABORATION_MAX_ROOMS: "7" })
+        .maxRooms,
+    ).toBe(7);
+    expect(
+      loadCollaborationConfig({
+        ...required,
+        COLLABORATION_MAX_CHAT_MESSAGES_PER_ROOM: "5",
+      }).maxChatMessagesPerRoom,
+    ).toBe(5);
   });
 
   it.each([
@@ -41,6 +57,11 @@ describe("loadCollaborationConfig", () => {
     ],
     [
       { ...required, COLLABORATION_SWEEP_INTERVAL_MS: "1.5" },
+      "positive integer",
+    ],
+    [{ ...required, COLLABORATION_MAX_ROOMS: "0" }, "positive integer"],
+    [
+      { ...required, COLLABORATION_MAX_CHAT_MESSAGES_PER_ROOM: "0" },
       "positive integer",
     ],
   ])("rejects invalid configuration %#", (env, message) => {

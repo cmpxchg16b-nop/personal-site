@@ -27,13 +27,18 @@ const (
 )
 
 const (
-	DefaultHeartbeatTimeout        = 15 * time.Second
-	DefaultSweepInterval           = time.Second
-	DefaultParticipantSyncInterval = 10 * time.Second
-	DefaultKeepAliveInterval       = 5 * time.Second
-	DefaultReconnectInterval       = 2 * time.Second
-	DefaultRestartInterval         = time.Second
-	DefaultShutdownGracePeriod     = 5 * time.Second
+	DefaultHeartbeatTimeout              = 15 * time.Second
+	DefaultSweepInterval                 = time.Second
+	DefaultParticipantSyncInterval       = 10 * time.Second
+	DefaultKeepAliveInterval             = 5 * time.Second
+	DefaultReconnectInterval             = 2 * time.Second
+	DefaultRestartInterval               = time.Second
+	DefaultShutdownGracePeriod           = 5 * time.Second
+	DefaultMaxRooms                int64 = 1024
+	DefaultMaxChatMessagesPerRoom  int64 = 1000
+	// MaxSafeInteger is the largest configuration integer the Node controller can represent
+	// without losing integer precision.
+	MaxSafeInteger int64 = 1<<53 - 1
 )
 
 // SupervisorConfig describes one controller command and its immutable runtime
@@ -45,6 +50,9 @@ type SupervisorConfig struct {
 
 	URL   string
 	Token string
+	// MaxRooms and MaxChatMessagesPerRoom are positive safe-integer capacities.
+	MaxRooms               int64
+	MaxChatMessagesPerRoom int64
 
 	HeartbeatTimeout        time.Duration
 	SweepInterval           time.Duration
@@ -80,6 +88,17 @@ func NewSupervisor(config SupervisorConfig) (*Supervisor, error) {
 	}
 	if strings.TrimSpace(config.Token) == "" {
 		return nil, errors.New("collaboration token is empty")
+	}
+	for _, limit := range []struct {
+		name  string
+		value int64
+	}{
+		{name: "maxRooms", value: config.MaxRooms},
+		{name: "maxChatMessagesPerRoom", value: config.MaxChatMessagesPerRoom},
+	} {
+		if limit.value <= 0 || limit.value > MaxSafeInteger {
+			return nil, fmt.Errorf("collaboration %s must be a positive safe integer", limit.name)
+		}
 	}
 	for _, duration := range []struct {
 		name  string
@@ -159,6 +178,8 @@ func (s *Supervisor) command() *exec.Cmd {
 		"COLLABORATION_PARTICIPANT_SYNC_INTERVAL_MS="+milliseconds(s.config.ParticipantSyncInterval),
 		"COLLABORATION_KEEP_ALIVE_INTERVAL_MS="+milliseconds(s.config.KeepAliveInterval),
 		"COLLABORATION_RECONNECT_INTERVAL_MS="+milliseconds(s.config.ReconnectInterval),
+		"COLLABORATION_MAX_ROOMS="+strconv.FormatInt(s.config.MaxRooms, 10),
+		"COLLABORATION_MAX_CHAT_MESSAGES_PER_ROOM="+strconv.FormatInt(s.config.MaxChatMessagesPerRoom, 10),
 	)
 	stdout := s.config.Logger.With("component", "collaboration", "stream", "stdout")
 	stderr := s.config.Logger.With("component", "collaboration", "stream", "stderr")

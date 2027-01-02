@@ -2,6 +2,7 @@ export {
   CollaborationSignalingAdapter,
   type CollaborationControlPlane,
   type CollaborationSignalingAdapterOptions,
+  type CollaborationActorNotification,
   type CollaborationActorRequest,
   type CollaborationOutput,
 } from "./collaboration-signaling-adapter";

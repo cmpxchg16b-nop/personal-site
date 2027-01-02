@@ -6,6 +6,7 @@ import {
   COLLABORATION_SERVICE_USER_ID,
 } from "../identity";
 import {
+  collaborationNotificationEnvelopeSchema,
   collaborationRequestEnvelopeSchema,
   parseCollaborationOpaque,
   type CollaborationErrorCode,
@@ -51,6 +52,11 @@ export interface CollaborationClientOptions {
   readonly randomUUID?: () => string;
 }
 
+export interface CollaborationChatHistoryOptions {
+  readonly cursor?: string;
+  readonly limit?: number;
+}
+
 interface PendingRequest {
   readonly op: CollaborationOperation;
   readonly resolve: (result: unknown) => void;
@@ -91,6 +97,7 @@ export class CollaborationClient {
   private readonly eventWaiters = new Set<EventWaiter>();
   private eventBacklog: CollaborationEvent[] = [];
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private currentRoomId: string | null = null;
   private heartbeatRoomId: string | null = null;
   private heartbeatIntervalMs: number | null = null;
   private heartbeatInFlight = 0;
@@ -181,6 +188,7 @@ export class CollaborationClient {
       roomId,
       ...(displayName !== undefined ? { displayName } : {}),
     });
+    this.currentRoomId = roomId;
     this.heartbeatIntervalMs = result.heartbeatIntervalMs;
     this.startHeartbeat(roomId, result.heartbeatIntervalMs);
     return result;
@@ -204,6 +212,59 @@ export class CollaborationClient {
     mimeType = "text/plain",
   ): Promise<CollaborationResult<"chat.send">> {
     return this.request("chat.send", { roomId, text, mimeType });
+  }
+
+  listChatHistory(
+    roomId: string,
+    options: CollaborationChatHistoryOptions = {},
+  ): Promise<CollaborationResult<"room.chat.history.list">> {
+    return this.request("room.chat.history.list", {
+      roomId,
+      ...(options.cursor !== undefined ? { cursor: options.cursor } : {}),
+      ...(options.limit !== undefined ? { limit: options.limit } : {}),
+    });
+  }
+
+  async leaveRoom(roomId: string): Promise<void> {
+    const connection = this.connection;
+    if (connection === null || !connection.registered) {
+      throw new CollaborationError(
+        "NOT_CONNECTED",
+        "collaboration endpoint is not connected",
+      );
+    }
+    let envelope;
+    try {
+      envelope = collaborationNotificationEnvelopeSchema.parse({
+        v: 1,
+        endpointId: this.endpointId,
+        notification: {
+          id: this.randomUUID(),
+          type: "room.leave",
+          roomId,
+        },
+      });
+    } catch (error) {
+      throw new CollaborationError(
+        "INVALID_REQUEST",
+        "Invalid room.leave notification",
+        { cause: error },
+      );
+    }
+    if (this.currentRoomId === roomId) this.currentRoomId = null;
+    if (this.heartbeatRoomId === roomId) this.stopHeartbeat();
+    try {
+      await connection.sendOpaque(
+        COLLABORATION_SERVICE_SUBSCRIBER_ID,
+        JSON.stringify(envelope),
+      );
+    } catch (error) {
+      throw new CollaborationError(
+        "CONNECTION_CLOSED",
+        "Could not send room.leave notification",
+        { cause: error },
+      );
+    }
   }
 
   startHeartbeat(roomId: string, intervalMs?: number): void {
@@ -312,10 +373,19 @@ export class CollaborationClient {
     });
   }
 
-  close(): Promise<void> {
+  async close(): Promise<void> {
     const connection = this.connection;
-    this.connection = null;
+    const roomId = this.currentRoomId;
+    if (connection !== null && connection.registered && roomId !== null) {
+      try {
+        await this.leaveRoom(roomId);
+      } catch {
+        // Closing is best-effort: the server still has heartbeat timeout cleanup.
+      }
+    }
+    if (this.connection === connection) this.connection = null;
     connection?.close();
+    this.currentRoomId = null;
     this.stopHeartbeat();
     this.eventBacklog = [];
     const error = new CollaborationError(
@@ -323,7 +393,6 @@ export class CollaborationClient {
       "collaboration endpoint closed",
     );
     this.rejectPending(error);
-    return Promise.resolve();
   }
 
   private async request<Op extends CollaborationOperation>(
@@ -425,11 +494,13 @@ export class CollaborationClient {
     }
     if (!("event" in parsed)) return;
     const collaborationEvent = parsed.event;
-    if (
-      collaborationEvent.type === "room.ended" &&
-      collaborationEvent.roomId === this.heartbeatRoomId
-    ) {
-      this.stopHeartbeat();
+    if (collaborationEvent.type === "room.ended") {
+      if (collaborationEvent.roomId === this.currentRoomId) {
+        this.currentRoomId = null;
+      }
+      if (collaborationEvent.roomId === this.heartbeatRoomId) {
+        this.stopHeartbeat();
+      }
     }
     for (const waiter of [...this.eventWaiters]) {
       if (waiter.type !== collaborationEvent.type) continue;

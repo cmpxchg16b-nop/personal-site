@@ -216,8 +216,17 @@
     <xsd:attribute name="pongTimeout" type="xsd:string" use="optional" />
   </xsd:complexType>
 
+  <xsd:simpleType name="safePositiveInteger">
+    <xsd:restriction base="xsd:integer">
+      <xsd:minInclusive value="1" />
+      <xsd:maxInclusive value="9007199254740991" />
+    </xsd:restriction>
+  </xsd:simpleType>
+
   <xsd:complexType name="collaborationType">
     <xsd:attribute name="url" type="xsd:string" use="required" />
+    <xsd:attribute name="maxRooms" type="safePositiveInteger" use="optional" default="1024" />
+    <xsd:attribute name="maxChatMessagesPerRoom" type="safePositiveInteger" use="optional" default="1000" />
     <xsd:attribute name="heartbeatTimeout" type="xsd:string" use="optional" />
     <xsd:attribute name="sweepInterval" type="xsd:string" use="optional" />
     <xsd:attribute name="participantSyncInterval" type="xsd:string" use="optional" />

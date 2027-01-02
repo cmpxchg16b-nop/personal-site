@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"time"
 
 	pkgauth "personal-site/pkg/auth"
@@ -53,7 +54,27 @@ func prepareCollaboration(ctx context.Context, cmd *ServeCmd, serverCfg *pkgmode
 }
 
 func parseCollaborationConfig(xml *pkgmodelsserverconfig.CollaborationXML) (pkgcollaboration.SupervisorConfig, error) {
-	config := pkgcollaboration.SupervisorConfig{URL: xml.URL}
+	config := pkgcollaboration.SupervisorConfig{
+		URL: xml.URL, MaxRooms: pkgcollaboration.DefaultMaxRooms,
+		MaxChatMessagesPerRoom: pkgcollaboration.DefaultMaxChatMessagesPerRoom,
+	}
+	for _, field := range []struct {
+		name        string
+		raw         string
+		destination *int64
+	}{
+		{name: "maxRooms", raw: xml.MaxRooms, destination: &config.MaxRooms},
+		{name: "maxChatMessagesPerRoom", raw: xml.MaxChatMessagesPerRoom, destination: &config.MaxChatMessagesPerRoom},
+	} {
+		if field.raw == "" {
+			continue
+		}
+		value, err := strconv.ParseInt(field.raw, 10, 64)
+		if err != nil || value <= 0 || value > pkgcollaboration.MaxSafeInteger {
+			return pkgcollaboration.SupervisorConfig{}, fmt.Errorf("collaboration %s %q must be a positive safe integer", field.name, field.raw)
+		}
+		*field.destination = value
+	}
 	for _, field := range []struct {
 		name        string
 		raw         string

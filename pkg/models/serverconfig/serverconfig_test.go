@@ -45,7 +45,7 @@ func TestAllowFloodParsing(t *testing.T) {
 func TestCollaborationParsing(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "serverConfig.xml")
 	doc := `<serverConfig><collaboration url="ws://127.0.0.1:18972/api/ss/ws"` +
-		` heartbeatTimeout="15s" sweepInterval="1s" participantSyncInterval="10s"` +
+		` maxRooms="2048" maxChatMessagesPerRoom="4096" heartbeatTimeout="15s" sweepInterval="1s" participantSyncInterval="10s"` +
 		` keepAliveInterval="5s" reconnectInterval="2s"/></serverConfig>`
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatalf("write the config: %v", err)
@@ -56,6 +56,7 @@ func TestCollaborationParsing(t *testing.T) {
 	}
 	got := cfg.Collaboration
 	if got == nil || got.URL != "ws://127.0.0.1:18972/api/ss/ws" ||
+		got.MaxRooms != "2048" || got.MaxChatMessagesPerRoom != "4096" ||
 		got.HeartbeatTimeout != "15s" || got.SweepInterval != "1s" ||
 		got.ParticipantSyncInterval != "10s" || got.KeepAliveInterval != "5s" ||
 		got.ReconnectInterval != "2s" {

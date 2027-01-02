@@ -506,6 +506,15 @@ describe("CollaborationActor", () => {
       throw new Error("Chat failed");
     }
     const chatEvents = events(sent);
+    expect(chatResponse.result.message).toMatchObject({
+      serialNo: 1,
+      roomId,
+      senderId: ENDPOINT_A,
+      content: { mimeType: "text/plain", text: "  hello\n🙂  " },
+    });
+    expect(chatResponse.result.message.updatedAt).toBe(
+      chatResponse.result.message.createdAt,
+    );
     expect(chatEvents.map((envelope) => envelope.endpointId)).toEqual([
       ENDPOINT_A,
       ENDPOINT_B,
@@ -513,16 +522,7 @@ describe("CollaborationActor", () => {
     for (const envelope of chatEvents) {
       expect(envelope.event).toEqual({
         type: "chat.message",
-        messageId: chatResponse.result.messageId,
-        roomId,
-        sender: {
-          participantId: ENDPOINT_A,
-          userId: USER_A,
-          displayName: "Alice",
-        },
-        mimeType: "text/plain",
-        text: "  hello\n🙂  ",
-        sentAt: chatResponse.result.sentAt,
+        message: chatResponse.result.message,
       });
       expect(() => stringifyCollaborationEnvelope(envelope)).not.toThrow();
     }

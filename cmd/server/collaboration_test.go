@@ -49,28 +49,53 @@ func TestServeCollaborationFlags(t *testing.T) {
 	}
 }
 
-func TestParseCollaborationConfigDefaultsAndCustomDurations(t *testing.T) {
+func TestParseCollaborationConfigDefaultsAndCustomValues(t *testing.T) {
 	config, err := parseCollaborationConfig(&pkgmodelsserverconfig.CollaborationXML{URL: "ws://site/api/ss/ws"})
 	if err != nil {
 		t.Fatalf("parse defaults: %v", err)
 	}
-	if config.HeartbeatTimeout != 15*time.Second || config.SweepInterval != time.Second ||
+	if config.MaxRooms != pkgcollaboration.DefaultMaxRooms ||
+		config.MaxChatMessagesPerRoom != pkgcollaboration.DefaultMaxChatMessagesPerRoom ||
+		config.HeartbeatTimeout != 15*time.Second || config.SweepInterval != time.Second ||
 		config.ParticipantSyncInterval != 10*time.Second || config.KeepAliveInterval != 5*time.Second ||
 		config.ReconnectInterval != 2*time.Second {
 		t.Fatalf("collaboration duration defaults = %+v", config)
 	}
 
 	config, err = parseCollaborationConfig(&pkgmodelsserverconfig.CollaborationXML{
-		URL: "wss://site/api/ss/ws", HeartbeatTimeout: "1500ms", SweepInterval: "2s",
+		URL: "wss://site/api/ss/ws", MaxRooms: "2048", HeartbeatTimeout: "1500ms", SweepInterval: "2s",
+		MaxChatMessagesPerRoom:  "4096",
 		ParticipantSyncInterval: "11s", KeepAliveInterval: "6s", ReconnectInterval: "250ms",
 	})
 	if err != nil {
 		t.Fatalf("parse custom durations: %v", err)
 	}
-	if config.HeartbeatTimeout != 1500*time.Millisecond || config.SweepInterval != 2*time.Second ||
+	if config.MaxRooms != 2048 || config.MaxChatMessagesPerRoom != 4096 ||
+		config.HeartbeatTimeout != 1500*time.Millisecond || config.SweepInterval != 2*time.Second ||
 		config.ParticipantSyncInterval != 11*time.Second || config.KeepAliveInterval != 6*time.Second ||
 		config.ReconnectInterval != 250*time.Millisecond {
 		t.Fatalf("custom collaboration durations = %+v", config)
+	}
+}
+
+func TestParseCollaborationConfigRejectsInvalidCapacities(t *testing.T) {
+	for _, field := range []struct {
+		name string
+		set  func(*pkgmodelsserverconfig.CollaborationXML, string)
+	}{
+		{name: "maxRooms", set: func(xml *pkgmodelsserverconfig.CollaborationXML, raw string) { xml.MaxRooms = raw }},
+		{name: "maxChatMessagesPerRoom", set: func(xml *pkgmodelsserverconfig.CollaborationXML, raw string) { xml.MaxChatMessagesPerRoom = raw }},
+	} {
+		for _, raw := range []string{"0", "-1", "1.5", "1e3", "many", "9007199254740992"} {
+			t.Run(field.name+"/"+raw, func(t *testing.T) {
+				xml := &pkgmodelsserverconfig.CollaborationXML{}
+				field.set(xml, raw)
+				_, err := parseCollaborationConfig(xml)
+				if err == nil || !strings.Contains(err.Error(), field.name) {
+					t.Fatalf("parse %s %q error = %v, want a field validation error", field.name, raw, err)
+				}
+			})
+		}
 	}
 }
 

@@ -4,22 +4,36 @@ import { performance } from "node:perf_hooks";
 import { DEFAULT_COLLABORATION_TIMINGS } from "../config";
 import { COLLABORATION_PROTOCOL_VERSION } from "../identity";
 import type {
+  CollaborationChatMessage,
   CollaborationErrorCode,
   CollaborationEventEnvelope,
+  CollaborationNotificationEnvelope,
   CollaborationOperation,
   CollaborationParticipant,
   CollaborationRequestEnvelope,
   CollaborationResponseEnvelope,
   CollaborationResult,
 } from "../protocol";
+import {
+  DEFAULT_MAX_CHAT_MESSAGES_PER_ROOM,
+  RoomChatStore,
+  RoomChatStoreError,
+} from "./room-chat-store";
 
 export const MAX_DISPLAY_NAME_CODE_POINTS = 128;
 export const MAX_CHAT_TEXT_BYTES = 65_536;
+const DEFAULT_MAX_ROOMS = 1_024;
 
 export interface CollaborationActorRequest {
   readonly fromUserId: string;
   readonly fromSubscriber: string;
   readonly envelope: CollaborationRequestEnvelope;
+}
+
+export interface CollaborationActorNotification {
+  readonly fromUserId: string;
+  readonly fromSubscriber: string;
+  readonly envelope: CollaborationNotificationEnvelope;
 }
 
 export interface CollaborationOutput {
@@ -32,6 +46,8 @@ export interface CollaborationActorOptions {
   readonly heartbeatTimeoutMs?: number;
   readonly sweepIntervalMs?: number;
   readonly participantSyncIntervalMs?: number;
+  readonly maxRooms?: number;
+  readonly maxChatMessagesPerRoom?: number;
   readonly now?: () => number;
   readonly monotonicNow?: () => number;
   readonly randomUUID?: () => string;
@@ -52,9 +68,16 @@ interface RoomState {
   readonly ownerUserId: string;
   revision: number;
   readonly participants: Map<string, ParticipantState>;
+  readonly chatStore: RoomChatStore;
 }
 
-type ParticipantEventReason = "join" | "timeout" | "periodic";
+type ParticipantEventReason = "join" | "leave" | "timeout" | "periodic";
+
+interface AuthenticatedInput {
+  readonly fromUserId: string;
+  readonly fromSubscriber: string;
+  readonly envelope: { readonly endpointId: string };
+}
 
 class ActorFailure extends Error {
   constructor(
@@ -85,6 +108,8 @@ export class CollaborationActor {
   readonly heartbeatIntervalMs: number;
   readonly sweepIntervalMs: number;
   readonly participantSyncIntervalMs: number;
+  readonly maxRooms: number;
+  readonly maxChatMessagesPerRoom: number;
 
   private readonly now: () => number;
   private readonly monotonicNow: () => number;
@@ -110,6 +135,14 @@ export class CollaborationActor {
         DEFAULT_COLLABORATION_TIMINGS.participantSyncIntervalMs,
       "participantSyncIntervalMs",
     );
+    this.maxRooms = positiveSafeInteger(
+      options.maxRooms ?? DEFAULT_MAX_ROOMS,
+      "maxRooms",
+    );
+    this.maxChatMessagesPerRoom = positiveSafeInteger(
+      options.maxChatMessagesPerRoom ?? DEFAULT_MAX_CHAT_MESSAGES_PER_ROOM,
+      "maxChatMessagesPerRoom",
+    );
     this.heartbeatIntervalMs = Math.min(
       5_000,
       Math.max(1, Math.floor(this.heartbeatTimeoutMs / 3)),
@@ -117,6 +150,22 @@ export class CollaborationActor {
     this.now = options.now ?? Date.now;
     this.monotonicNow = options.monotonicNow ?? (() => performance.now());
     this.randomUUID = options.randomUUID ?? randomUUID;
+  }
+
+  handleNotification(
+    input: CollaborationActorNotification,
+  ): CollaborationOutput[] {
+    return this.runSerial(() => {
+      const outputs = this.sweepTimedOutParticipants();
+      try {
+        this.validateAuthenticatedInput(input);
+        this.validateEndpointBinding(input);
+        outputs.push(...this.leaveRoom(input));
+      } catch (error) {
+        if (!(error instanceof ActorFailure)) throw error;
+      }
+      return outputs;
+    });
   }
 
   handleRequest(input: CollaborationActorRequest): CollaborationOutput[] {
@@ -184,7 +233,7 @@ export class CollaborationActor {
     return completion.value as T;
   }
 
-  private validateAuthenticatedInput(input: CollaborationActorRequest): void {
+  private validateAuthenticatedInput(input: AuthenticatedInput): void {
     if (input.fromUserId.length === 0 || input.fromSubscriber.length === 0) {
       throw new ActorFailure(
         "INVALID_REQUEST",
@@ -193,7 +242,7 @@ export class CollaborationActor {
     }
   }
 
-  private validateEndpointBinding(input: CollaborationActorRequest): void {
+  private validateEndpointBinding(input: AuthenticatedInput): void {
     const boundUserId = this.endpointUsers.get(input.envelope.endpointId);
     if (boundUserId !== undefined && boundUserId !== input.fromUserId) {
       throw new ActorFailure(
@@ -227,10 +276,18 @@ export class CollaborationActor {
         return [this.heartbeat(input)];
       case "chat.send":
         return this.chat(input);
+      case "room.chat.history.list":
+        return [this.chatHistory(input)];
     }
   }
 
   private createRoom(input: CollaborationActorRequest): CollaborationOutput {
+    if (this.rooms.size >= this.maxRooms) {
+      throw new ActorFailure(
+        "ROOM_LIMIT_REACHED",
+        "Collaboration room limit has been reached",
+      );
+    }
     let roomId = this.randomUUID();
     while (this.rooms.has(roomId)) roomId = this.randomUUID();
     const createdAt = this.timestamp(this.now());
@@ -239,6 +296,11 @@ export class CollaborationActor {
       ownerUserId: input.fromUserId,
       revision: 0,
       participants: new Map(),
+      chatStore: new RoomChatStore(roomId, {
+        now: this.now,
+        randomUUID: this.randomUUID,
+        maxMessages: this.maxChatMessagesPerRoom,
+      }),
     });
     return this.success(input, "room.create", { roomId, createdAt });
   }
@@ -263,6 +325,7 @@ export class CollaborationActor {
         this.endpointRooms.delete(participant.participantId);
       }
     }
+    room.chatStore.close();
 
     return [
       this.success(input, request.op, { roomId: room.roomId }),
@@ -389,28 +452,29 @@ export class CollaborationActor {
       throw new ActorFailure("INVALID_REQUEST", "Chat text must not be empty");
     }
 
+    let message: CollaborationChatMessage;
+    try {
+      message = room.chatStore.append({
+        senderId: sender.participantId,
+        content: { mimeType: "text/plain", text: request.text },
+      });
+    } catch (error) {
+      if (error instanceof RoomChatStoreError) {
+        throw new ActorFailure(error.code, error.message);
+      }
+      throw error;
+    }
     sender.toSubscriber = input.fromSubscriber;
-    const messageId = this.randomUUID();
-    const sentAt = this.timestamp(this.now());
     const recipients = this.sortedParticipants(room);
     return [
-      this.success(input, request.op, { messageId, sentAt }),
+      this.success(input, request.op, { message }),
       ...recipients.map((participant): CollaborationOutput => {
         const envelope: CollaborationEventEnvelope = {
           v: COLLABORATION_PROTOCOL_VERSION,
           endpointId: participant.participantId,
           event: {
             type: "chat.message",
-            messageId,
-            roomId: room.roomId,
-            sender: {
-              participantId: sender.participantId,
-              userId: sender.userId,
-              displayName: sender.displayName,
-            },
-            mimeType: "text/plain",
-            text: request.text,
-            sentAt,
+            message,
           },
         };
         return {
@@ -420,6 +484,48 @@ export class CollaborationActor {
         };
       }),
     ];
+  }
+
+  private chatHistory(input: CollaborationActorRequest): CollaborationOutput {
+    const { request } = input.envelope;
+    if (request.op !== "room.chat.history.list") {
+      throw new ActorFailure("INTERNAL", "Invalid chat history dispatch");
+    }
+    const room = this.requireRoom(request.roomId);
+    this.requireParticipant(room, input.envelope.endpointId);
+    try {
+      const result = room.chatStore.query({
+        ...(request.cursor === undefined ? {} : { cursor: request.cursor }),
+        ...(request.limit === undefined ? {} : { limit: request.limit }),
+      });
+      return this.success(input, request.op, result);
+    } catch (error) {
+      if (error instanceof RoomChatStoreError) {
+        throw new ActorFailure(error.code, error.message);
+      }
+      throw error;
+    }
+  }
+
+  private leaveRoom(
+    input: CollaborationActorNotification,
+  ): CollaborationOutput[] {
+    const endpointId = input.envelope.endpointId;
+    const room = this.rooms.get(input.envelope.notification.roomId);
+    if (room === undefined) return [];
+    const participant = room.participants.get(endpointId);
+    if (
+      participant === undefined ||
+      this.endpointRooms.get(endpointId) !== room.roomId
+    ) {
+      return [];
+    }
+
+    const leavingParticippant = this.snapshotParticipant(participant);
+    room.participants.delete(endpointId);
+    this.endpointRooms.delete(endpointId);
+    room.revision += 1;
+    return this.participantEvents(room, "leave", leavingParticippant);
   }
 
   private requireRoom(roomId: string): RoomState {
@@ -477,6 +583,7 @@ export class CollaborationActor {
   private participantEvents(
     room: RoomState,
     reason: ParticipantEventReason,
+    leavingParticippant?: CollaborationParticipant,
   ): CollaborationOutput[] {
     return this.sortedParticipants(room).map((recipient) => {
       const envelope: CollaborationEventEnvelope = {
@@ -488,6 +595,7 @@ export class CollaborationActor {
           revision: room.revision,
           reason,
           participants: this.participantSnapshot(room),
+          ...(leavingParticippant === undefined ? {} : { leavingParticippant }),
         },
       };
       return {
@@ -575,4 +683,11 @@ export class CollaborationActor {
   private timestamp(milliseconds: number): string {
     return new Date(milliseconds).toISOString();
   }
+}
+
+function positiveSafeInteger(value: number, name: string): number {
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`${name} must be a positive safe integer`);
+  }
+  return value;
 }

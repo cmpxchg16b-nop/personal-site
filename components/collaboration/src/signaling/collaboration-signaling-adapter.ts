@@ -1,5 +1,6 @@
 import type { CollaborationConfig } from "../config";
 import type {
+  CollaborationActorNotification,
   CollaborationActorRequest,
   CollaborationOutput,
 } from "../control/collaboration-actor";
@@ -7,8 +8,10 @@ import {
   COLLABORATION_CHANNEL_ID,
   COLLABORATION_SERVICE_SUBSCRIBER_ID,
 } from "../identity";
-import { parseCollaborationRequestOpaque } from "../protocol";
-import { stringifyCollaborationEnvelope } from "../protocol";
+import {
+  parseCollaborationOpaque,
+  stringifyCollaborationEnvelope,
+} from "../protocol";
 import {
   SignalingConnection,
   sameEPAddr,
@@ -17,9 +20,16 @@ import {
   type SignalingWebSocketFactory,
 } from "./connection";
 
-export type { CollaborationActorRequest, CollaborationOutput };
+export type {
+  CollaborationActorNotification,
+  CollaborationActorRequest,
+  CollaborationOutput,
+};
 
 export interface CollaborationControlPlane {
+  readonly handleNotification: (
+    input: CollaborationActorNotification,
+  ) => CollaborationOutput[];
   readonly handleRequest: (
     input: CollaborationActorRequest,
   ) => CollaborationOutput[];
@@ -171,7 +181,7 @@ export class CollaborationSignalingAdapter {
     if (this.connection !== connection || !connection.registered) return;
     const c2c = event.c2CEv;
     if (c2c !== undefined) {
-      signalingDebug("inbound request", {
+      signalingDebug("inbound control", {
         fromUserId: c2c.fromUserId,
         fromSubscriber: c2c.fromSubscriber,
         toSubscriber: c2c.toSubscriber,
@@ -193,17 +203,27 @@ export class CollaborationSignalingAdapter {
     if (typeof c2c.opaque !== "string" || c2c.opaque === "") return;
     let envelope;
     try {
-      envelope = parseCollaborationRequestOpaque(c2c.opaque);
+      envelope = parseCollaborationOpaque(c2c.opaque);
     } catch {
       return;
     }
-    this.runControl(() =>
-      this.control.handleRequest({
-        fromUserId: c2c.fromUserId,
-        fromSubscriber: c2c.fromSubscriber,
-        envelope,
-      }),
-    );
+    if ("request" in envelope) {
+      this.runControl(() =>
+        this.control.handleRequest({
+          fromUserId: c2c.fromUserId,
+          fromSubscriber: c2c.fromSubscriber,
+          envelope,
+        }),
+      );
+    } else if ("notification" in envelope) {
+      this.runControl(() =>
+        this.control.handleNotification({
+          fromUserId: c2c.fromUserId,
+          fromSubscriber: c2c.fromSubscriber,
+          envelope,
+        }),
+      );
+    }
   }
 
   private runControl(operation: () => CollaborationOutput[]): void {

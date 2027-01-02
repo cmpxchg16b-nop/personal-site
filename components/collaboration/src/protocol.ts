@@ -17,6 +17,7 @@ export const collaborationOperationSchema = z.enum([
   "room.participants.list",
   "participant.heartbeat",
   "chat.send",
+  "room.chat.history.list",
 ]);
 
 export const collaborationErrorCodeSchema = z.enum([
@@ -28,6 +29,9 @@ export const collaborationErrorCodeSchema = z.enum([
   "ENDPOINT_ID_CONFLICT",
   "UNSUPPORTED_MIME_TYPE",
   "PAYLOAD_TOO_LARGE",
+  "INVALID_CURSOR",
+  "ROOM_LIMIT_REACHED",
+  "ROOM_CHAT_LIMIT_REACHED",
   "INTERNAL",
 ]);
 
@@ -38,6 +42,23 @@ export const collaborationParticipantSchema = z
     displayName: z.string(),
     joinedAt: timestampSchema,
     lastHeartbeatAt: timestampSchema,
+  })
+  .strict();
+
+export const collaborationChatMessageSchema = z
+  .object({
+    id: messageIdSchema,
+    serialNo: z.number().int().positive(),
+    roomId: roomIdSchema,
+    senderId: endpointIdSchema,
+    createdAt: timestampSchema,
+    updatedAt: timestampSchema,
+    content: z
+      .object({
+        mimeType: z.literal("text/plain"),
+        text: z.string(),
+      })
+      .strict(),
   })
   .strict();
 
@@ -91,6 +112,16 @@ const chatSendRequestSchema = z
   })
   .strict();
 
+const chatHistoryListRequestSchema = z
+  .object({
+    id: requestIdSchema,
+    op: z.literal("room.chat.history.list"),
+    roomId: roomIdSchema,
+    cursor: z.string().optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+  })
+  .strict();
+
 export const collaborationRequestSchema = z.discriminatedUnion("op", [
   roomCreateRequestSchema,
   roomEndRequestSchema,
@@ -98,7 +129,16 @@ export const collaborationRequestSchema = z.discriminatedUnion("op", [
   roomParticipantsListRequestSchema,
   participantHeartbeatRequestSchema,
   chatSendRequestSchema,
+  chatHistoryListRequestSchema,
 ]);
+
+export const collaborationNotificationSchema = z
+  .object({
+    id: requestIdSchema,
+    type: z.literal("room.leave"),
+    roomId: roomIdSchema,
+  })
+  .strict();
 
 const createResultSchema = z
   .object({
@@ -136,8 +176,14 @@ const heartbeatResultSchema = z
 
 const chatResultSchema = z
   .object({
-    messageId: messageIdSchema,
-    sentAt: timestampSchema,
+    message: collaborationChatMessageSchema,
+  })
+  .strict();
+
+const chatHistoryResultSchema = z
+  .object({
+    messages: z.array(collaborationChatMessageSchema),
+    nextCursor: z.string().min(1).optional(),
   })
   .strict();
 
@@ -190,6 +236,14 @@ const successResponses = [
       result: chatResultSchema,
     })
     .strict(),
+  z
+    .object({
+      id: requestIdSchema,
+      op: z.literal("room.chat.history.list"),
+      ok: z.literal(true),
+      result: chatHistoryResultSchema,
+    })
+    .strict(),
 ] as const;
 
 const failureResponseSchema = z
@@ -216,26 +270,25 @@ export const collaborationParticipantsEventSchema = z
     type: z.literal("room.participants"),
     roomId: roomIdSchema,
     revision: revisionSchema,
-    reason: z.enum(["join", "timeout", "periodic"]),
+    reason: z.enum(["join", "leave", "timeout", "periodic"]),
     participants: z.array(collaborationParticipantSchema),
+    leavingParticippant: collaborationParticipantSchema.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((event, context) => {
+    if (event.reason !== "leave" && event.leavingParticippant !== undefined) {
+      context.addIssue({
+        code: "custom",
+        message: "leavingParticippant is only valid for leave events",
+        path: ["leavingParticippant"],
+      });
+    }
+  });
 
 export const collaborationChatEventSchema = z
   .object({
     type: z.literal("chat.message"),
-    messageId: messageIdSchema,
-    roomId: roomIdSchema,
-    sender: z
-      .object({
-        participantId: endpointIdSchema,
-        userId: z.string().min(1),
-        displayName: z.string(),
-      })
-      .strict(),
-    mimeType: z.literal("text/plain"),
-    text: z.string(),
-    sentAt: timestampSchema,
+    message: collaborationChatMessageSchema,
   })
   .strict();
 
@@ -279,10 +332,18 @@ export const collaborationEventEnvelopeSchema = z
   })
   .strict();
 
+export const collaborationNotificationEnvelopeSchema = z
+  .object({
+    ...envelopeBase,
+    notification: collaborationNotificationSchema,
+  })
+  .strict();
+
 export const collaborationEnvelopeSchema = z.union([
   collaborationRequestEnvelopeSchema,
   collaborationResponseEnvelopeSchema,
   collaborationEventEnvelopeSchema,
+  collaborationNotificationEnvelopeSchema,
 ]);
 
 export type CollaborationOperation = z.infer<
@@ -294,7 +355,13 @@ export type CollaborationErrorCode = z.infer<
 export type CollaborationParticipant = z.infer<
   typeof collaborationParticipantSchema
 >;
+export type CollaborationChatMessage = z.infer<
+  typeof collaborationChatMessageSchema
+>;
 export type CollaborationRequest = z.infer<typeof collaborationRequestSchema>;
+export type CollaborationNotification = z.infer<
+  typeof collaborationNotificationSchema
+>;
 export type CollaborationResponse = z.infer<typeof collaborationResponseSchema>;
 export type CollaborationSuccessResponse = Extract<
   CollaborationResponse,
@@ -318,6 +385,9 @@ export type CollaborationResponseEnvelope = z.infer<
 export type CollaborationEventEnvelope = z.infer<
   typeof collaborationEventEnvelopeSchema
 >;
+export type CollaborationNotificationEnvelope = z.infer<
+  typeof collaborationNotificationEnvelopeSchema
+>;
 export type CollaborationEnvelope = z.infer<typeof collaborationEnvelopeSchema>;
 
 function parseOpaque(opaque: string): unknown {
@@ -336,6 +406,12 @@ export function parseCollaborationRequestEnvelope(
   return collaborationRequestEnvelopeSchema.parse(input);
 }
 
+export function parseCollaborationNotificationEnvelope(
+  input: unknown,
+): CollaborationNotificationEnvelope {
+  return collaborationNotificationEnvelopeSchema.parse(input);
+}
+
 export function parseCollaborationOpaque(
   opaque: string,
 ): CollaborationEnvelope {
@@ -346,6 +422,12 @@ export function parseCollaborationRequestOpaque(
   opaque: string,
 ): CollaborationRequestEnvelope {
   return parseCollaborationRequestEnvelope(parseOpaque(opaque));
+}
+
+export function parseCollaborationNotificationOpaque(
+  opaque: string,
+): CollaborationNotificationEnvelope {
+  return parseCollaborationNotificationEnvelope(parseOpaque(opaque));
 }
 
 export function stringifyCollaborationEnvelope(

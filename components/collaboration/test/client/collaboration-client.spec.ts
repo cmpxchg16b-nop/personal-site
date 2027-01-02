@@ -6,6 +6,7 @@ import {
   COLLABORATION_SERVICE_USER_ID,
 } from "../../src/identity";
 import type {
+  CollaborationChatMessage,
   CollaborationEnvelope,
   CollaborationEvent,
   CollaborationResponse,
@@ -22,9 +23,22 @@ import {
 } from "../signaling/mock-signaling";
 
 const MESSAGE_ID = "33333333-3333-4333-8333-333333333333";
+const MESSAGE_TIME = "2027-01-02T11:00:00.000Z";
 type ResponseWithoutId<Response> = Response extends { id: string }
   ? Omit<Response, "id">
   : never;
+
+function chatMessage(text = "first", serialNo = 1): CollaborationChatMessage {
+  return {
+    id: MESSAGE_ID,
+    serialNo,
+    roomId: TEST_ROOM_ID,
+    senderId: TEST_ENDPOINT_ID,
+    createdAt: MESSAGE_TIME,
+    updatedAt: MESSAGE_TIME,
+    content: { mimeType: "text/plain", text },
+  };
+}
 
 function clientFor(network: MockNetwork, jwt = false): CollaborationClient {
   return new CollaborationClient({
@@ -137,16 +151,7 @@ describe("CollaborationClient", () => {
     const socket = network.last();
     const chatEvent: Extract<CollaborationEvent, { type: "chat.message" }> = {
       type: "chat.message",
-      messageId: MESSAGE_ID,
-      roomId: TEST_ROOM_ID,
-      sender: {
-        participantId: TEST_ENDPOINT_ID,
-        userId: "user-1",
-        displayName: "owner",
-      },
-      mimeType: "text/plain",
-      text: "first",
-      sentAt: "2027-01-02T11:00:00.000Z",
+      message: chatMessage(),
     };
     const first: CollaborationEnvelope = {
       v: 1,
@@ -169,19 +174,140 @@ describe("CollaborationClient", () => {
       }),
     );
     const firstResult = await client.waitForEvent("chat.message");
-    expect(firstResult.text).toBe("first");
+    expect(firstResult.message.content.text).toBe("first");
 
     const second: CollaborationEnvelope = {
       ...first,
-      event: { ...chatEvent, text: "second" },
+      event: {
+        ...chatEvent,
+        message: {
+          ...chatEvent.message,
+          content: { ...chatEvent.message.content, text: "second" },
+        },
+      },
     };
     socket.receive(serviceEvent("user-1", second));
     const pending = client.waitForEvent(
       "chat.message",
-      (event) => event.text === "second",
+      (event) => event.message.content.text === "second",
     );
-    await expect(pending).resolves.toMatchObject({ text: "second" });
+    await expect(pending).resolves.toMatchObject({
+      message: { content: { text: "second" } },
+    });
     await client.close();
+  });
+
+  it("returns unified chat entities and lists cursor-based history", async () => {
+    const network = new MockNetwork();
+    const client = await connectedClient(network);
+    const socket = network.last();
+    const sent = client.sendChat(TEST_ROOM_ID, "first");
+    await answerRequest(socket, {
+      op: "chat.send",
+      ok: true,
+      result: { message: chatMessage() },
+    });
+    await expect(sent).resolves.toEqual({ message: chatMessage() });
+
+    const history = client.listChatHistory(TEST_ROOM_ID, {
+      cursor: "current-page",
+      limit: 2,
+    });
+    await flushWrites();
+    expect(opaqueRequest(socket)).toMatchObject({
+      request: {
+        op: "room.chat.history.list",
+        roomId: TEST_ROOM_ID,
+        cursor: "current-page",
+        limit: 2,
+      },
+    });
+    await answerRequest(socket, {
+      op: "room.chat.history.list",
+      ok: true,
+      result: {
+        messages: [chatMessage("newer", 3), chatMessage("older", 2)],
+        nextCursor: "older-page",
+      },
+    });
+    await expect(history).resolves.toEqual({
+      messages: [chatMessage("newer", 3), chatMessage("older", 2)],
+      nextCursor: "older-page",
+    });
+    await client.close();
+  });
+
+  it("sends leave as a notification, stops heartbeat, and creates no response timer", async () => {
+    vi.useFakeTimers();
+    const network = new MockNetwork();
+    const client = await connectedClient(network);
+    const socket = network.last();
+    const joined = client.joinRoom(TEST_ROOM_ID, "owner");
+    await answerRequest(socket, {
+      op: "room.join",
+      ok: true,
+      result: {
+        participant: {
+          participantId: TEST_ENDPOINT_ID,
+          userId: "user-1",
+          displayName: "owner",
+          joinedAt: MESSAGE_TIME,
+          lastHeartbeatAt: MESSAGE_TIME,
+        },
+        heartbeatIntervalMs: 100,
+        heartbeatTimeoutMs: 900,
+      },
+    });
+    await joined;
+    const timerCount = vi.getTimerCount();
+    await client.leaveRoom(TEST_ROOM_ID);
+    expect(opaqueRequest(socket)).toEqual({
+      v: 1,
+      endpointId: TEST_ENDPOINT_ID,
+      notification: {
+        id: expect.any(String) as string,
+        type: "room.leave",
+        roomId: TEST_ROOM_ID,
+      },
+    });
+    expect(vi.getTimerCount()).toBe(timerCount - 1);
+    const sentAfterLeave = socket.sent.length;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(socket.sent).toHaveLength(sentAfterLeave);
+    await client.close();
+  });
+
+  it("closes after a best-effort leave without waiting for a response", async () => {
+    vi.useFakeTimers();
+    const network = new MockNetwork();
+    const client = await connectedClient(network);
+    const socket = network.last();
+    const joined = client.joinRoom(TEST_ROOM_ID, "owner");
+    await answerRequest(socket, {
+      op: "room.join",
+      ok: true,
+      result: {
+        participant: {
+          participantId: TEST_ENDPOINT_ID,
+          userId: "user-1",
+          displayName: "owner",
+          joinedAt: MESSAGE_TIME,
+          lastHeartbeatAt: MESSAGE_TIME,
+        },
+        heartbeatIntervalMs: 100,
+        heartbeatTimeoutMs: 900,
+      },
+    });
+    await joined;
+    client.stopHeartbeat();
+    const closing = client.close();
+    await flushWrites();
+    expect(opaqueRequest(socket)).toMatchObject({
+      notification: { type: "room.leave", roomId: TEST_ROOM_ID },
+    });
+    await expect(closing).resolves.toBeUndefined();
+    expect(socket.readyState).toBe(3);
+    expect(client.connected).toBe(false);
   });
 
   it("uses server heartbeat advice, supports stopHeartbeat, and preserves request errors", async () => {

@@ -348,10 +348,14 @@
        signs its internal session token automatically. Build the package first
        (cd components/collaboration && npm ci && npm run build). The element's
        presence enables the service; there is no JWT attribute. All durations
-       are optional Go time.Duration strings. See
+       are optional Go time.Duration strings; maxRooms and
+       maxChatMessagesPerRoom are positive safe integers defaulting to 1024
+       and 1000. See
        docs/collaboration-control-system.md.
   <collaboration
     url="ws://127.0.0.1:18972/api/ss/ws"
+    maxRooms="1024"
+    maxChatMessagesPerRoom="1000"
     heartbeatTimeout="15s"
     sweepInterval="1s"
     participantSyncInterval="10s"

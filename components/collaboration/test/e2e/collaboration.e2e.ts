@@ -1,7 +1,10 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { CollaborationClient } from "../../src/client/collaboration-client";
-import type { CollaborationParticipant } from "../../src/protocol";
+import type {
+  CollaborationChatMessage,
+  CollaborationParticipant,
+} from "../../src/protocol";
 import {
   loginVisitor,
   startCollaborationTopology,
@@ -22,6 +25,23 @@ describe("collaboration headless end-to-end", () => {
     clients.push(client);
     await client.connect();
     return client;
+  }
+
+  async function readAllHistory(
+    client: CollaborationClient,
+    roomId: string,
+  ): Promise<CollaborationChatMessage[]> {
+    const messages: CollaborationChatMessage[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await client.listChatHistory(roomId, {
+        limit: 2,
+        ...(cursor !== undefined ? { cursor } : {}),
+      });
+      messages.push(...page.messages);
+      cursor = page.nextCursor;
+    } while (cursor !== undefined);
+    return messages;
   }
 
   beforeAll(async () => {
@@ -116,18 +136,18 @@ describe("collaboration headless end-to-end", () => {
     ).rejects.toMatchObject({ code: "UNSUPPORTED_MIME_TYPE" });
     const sent = await owner.sendChat(roomId, "hello room");
     for (const client of [owner, second, third]) {
-      const message = await client.waitForEvent(
+      const event = await client.waitForEvent(
         "chat.message",
-        (event) => event.messageId === sent.messageId,
+        (event) => event.message.id === sent.message.id,
       );
-      expect(message).toEqual(
+      expect(event.message).toEqual(sent.message);
+      expect(event.message).toEqual(
         expect.objectContaining({
           roomId,
-          mimeType: "text/plain",
-          text: "hello room",
+          senderId: owner.endpointId,
+          content: { mimeType: "text/plain", text: "hello room" },
         }),
       );
-      expect(message.sender.participantId).toBe(owner.endpointId);
     }
 
     third.stopHeartbeat();
@@ -157,6 +177,131 @@ describe("collaboration headless end-to-end", () => {
     await expect(owner.listParticipants(roomId)).rejects.toMatchObject({
       code: "ROOM_NOT_FOUND",
     });
+  });
+
+  it("paginates concurrent chat and preserves history across leave and rejoin", async () => {
+    const owner = await endpoint();
+    const second = await endpoint();
+    const outsider = await endpoint();
+    const { roomId } = await owner.createRoom();
+    await owner.joinRoom(roomId, "history-owner");
+    const secondJoin = await second.joinRoom(roomId, "history-second");
+
+    await expect(
+      outsider.listChatHistory(roomId, { limit: 2 }),
+    ).rejects.toMatchObject({ code: "NOT_IN_ROOM" });
+
+    const sent = await Promise.all([
+      owner.sendChat(roomId, "owner-1"),
+      second.sendChat(roomId, "second-1"),
+      owner.sendChat(roomId, "owner-2"),
+      second.sendChat(roomId, "second-2"),
+      owner.sendChat(roomId, "owner-3"),
+    ]);
+    const messages = sent.map((result) => result.message);
+    expect(
+      messages.map((message) => message.serialNo).sort((a, b) => a - b),
+    ).toEqual([1, 2, 3, 4, 5]);
+    expect(new Set(messages.map((message) => message.id)).size).toBe(5);
+    expect(messages.map((message) => message.content.text).sort()).toEqual([
+      "owner-1",
+      "owner-2",
+      "owner-3",
+      "second-1",
+      "second-2",
+    ]);
+    for (const client of [owner, second]) {
+      for (const message of messages) {
+        const event = await client.waitForEvent(
+          "chat.message",
+          (candidate) => candidate.message.id === message.id,
+        );
+        expect(event.message).toEqual(message);
+      }
+    }
+
+    await expect(owner.sendChat(roomId, "over-limit")).rejects.toMatchObject({
+      code: "ROOM_CHAT_LIMIT_REACHED",
+    });
+
+    const firstPage = await owner.listChatHistory(roomId, { limit: 2 });
+    expect(firstPage.messages.map((message) => message.serialNo)).toEqual([
+      5, 4,
+    ]);
+    expect(firstPage.nextCursor).toEqual(expect.any(String));
+    const secondPage = await owner.listChatHistory(roomId, {
+      limit: 2,
+      ...(firstPage.nextCursor !== undefined
+        ? { cursor: firstPage.nextCursor }
+        : {}),
+    });
+    expect(secondPage.messages.map((message) => message.serialNo)).toEqual([
+      3, 2,
+    ]);
+    expect(secondPage.nextCursor).toEqual(expect.any(String));
+    const lastPage = await owner.listChatHistory(roomId, {
+      limit: 2,
+      ...(secondPage.nextCursor !== undefined
+        ? { cursor: secondPage.nextCursor }
+        : {}),
+    });
+    expect(lastPage.messages.map((message) => message.serialNo)).toEqual([1]);
+    expect(lastPage.nextCursor).toBeUndefined();
+    const pagedMessages = [
+      ...firstPage.messages,
+      ...secondPage.messages,
+      ...lastPage.messages,
+    ];
+    expect(pagedMessages.map((message) => message.serialNo)).toEqual([
+      5, 4, 3, 2, 1,
+    ]);
+    expect(new Set(pagedMessages.map((message) => message.id))).toEqual(
+      new Set(messages.map((message) => message.id)),
+    );
+
+    await second.leaveRoom(roomId);
+    const leave = await owner.waitForEvent(
+      "room.participants",
+      (event) =>
+        event.roomId === roomId &&
+        event.reason === "leave" &&
+        event.participants.length === 1,
+    );
+    expect(
+      leave.participants.map((participant) => participant.participantId),
+    ).toEqual([owner.endpointId]);
+    expect(leave.leavingParticippant).toEqual(
+      expect.objectContaining({
+        participantId: second.endpointId,
+        userId: secondJoin.participant.userId,
+        displayName: "history-second",
+        joinedAt: secondJoin.participant.joinedAt,
+        lastHeartbeatAt: expect.any(String) as string,
+      }),
+    );
+    await expect(second.listChatHistory(roomId)).rejects.toMatchObject({
+      code: "NOT_IN_ROOM",
+    });
+
+    await second.joinRoom(roomId, "history-second-returned");
+    const afterRejoin = await readAllHistory(second, roomId);
+    expect(afterRejoin).toEqual(pagedMessages);
+    await owner.endRoom(roomId);
+    await second.waitForEvent("room.ended", (event) => event.roomId === roomId);
+  });
+
+  it("enforces maxRooms and releases capacity after ending a room", async () => {
+    const owner = await endpoint();
+    const first = await owner.createRoom();
+    const second = await owner.createRoom();
+    await expect(owner.createRoom()).rejects.toMatchObject({
+      code: "ROOM_LIMIT_REACHED",
+    });
+    await owner.endRoom(second.roomId);
+    const replacement = await owner.createRoom();
+    expect(replacement.roomId).not.toBe(second.roomId);
+    await owner.endRoom(first.roomId);
+    await owner.endRoom(replacement.roomId);
   });
 
   it("keeps a member online after losing one heartbeat request", async () => {

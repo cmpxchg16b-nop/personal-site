@@ -154,6 +154,8 @@ export function testConfig(
     keepAliveIntervalMs: 5_000,
     reconnectIntervalMs: 2_000,
     registerReplyTimeoutMs: 5_000,
+    maxRooms: 1_024,
+    maxChatMessagesPerRoom: 1_000,
     ...overrides,
   };
 }

@@ -5,6 +5,8 @@ import {
   collaborationEventEnvelopeSchema,
   collaborationResponseEnvelopeSchema,
   parseCollaborationEnvelope,
+  parseCollaborationNotificationEnvelope,
+  parseCollaborationNotificationOpaque,
   parseCollaborationOpaque,
   parseCollaborationRequestEnvelope,
   parseCollaborationRequestOpaque,
@@ -20,6 +22,15 @@ const requestId = "20000000-0000-4000-8000-000000000001";
 const roomId = "30000000-0000-4000-8000-000000000001";
 const messageId = "40000000-0000-4000-8000-000000000001";
 const timestamp = "2027-01-02T11:00:00.000Z";
+const chatMessage = {
+  id: messageId,
+  serialNo: 1,
+  roomId,
+  senderId: endpointId,
+  createdAt: timestamp,
+  updatedAt: timestamp,
+  content: { mimeType: "text/plain" as const, text: "hello" },
+};
 
 function requestEnvelope(request: CollaborationRequest) {
   return { v: 1 as const, endpointId, request };
@@ -34,6 +45,13 @@ describe("collaboration/v1 protocol", () => {
       { id: requestId, op: "room.join", roomId },
       { id: requestId, op: "room.participants.list", roomId },
       { id: requestId, op: "participant.heartbeat", roomId },
+      {
+        id: requestId,
+        op: "room.chat.history.list",
+        roomId,
+        cursor: "cursor",
+        limit: 50,
+      },
       {
         id: requestId,
         op: "chat.send",
@@ -147,6 +165,132 @@ describe("collaboration/v1 protocol", () => {
     ).toThrow();
   });
 
+  it("parses room.leave as a distinct top-level notification envelope", () => {
+    const notification = {
+      v: 1 as const,
+      endpointId,
+      notification: { id: requestId, type: "room.leave" as const, roomId },
+    };
+
+    expect(parseCollaborationNotificationEnvelope(notification)).toEqual(
+      notification,
+    );
+    expect(
+      parseCollaborationNotificationOpaque(JSON.stringify(notification)),
+    ).toEqual(notification);
+    expect(parseCollaborationEnvelope(notification)).toEqual(notification);
+    expect(
+      parseCollaborationOpaque(stringifyCollaborationEnvelope(notification)),
+    ).toEqual(notification);
+    expect(() => parseCollaborationRequestEnvelope(notification)).toThrow();
+    expect(() =>
+      parseCollaborationNotificationEnvelope({
+        ...notification,
+        response: {
+          id: requestId,
+          op: "room.create",
+          ok: true,
+          result: { roomId, createdAt: timestamp },
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseCollaborationNotificationEnvelope({
+        ...notification,
+        notification: { ...notification.notification, extra: true },
+      }),
+    ).toThrow();
+  });
+
+  it("validates chat results, history responses, limits, and new error codes", () => {
+    const successes = [
+      {
+        v: 1,
+        endpointId,
+        response: {
+          id: requestId,
+          op: "chat.send",
+          ok: true,
+          result: { message: chatMessage },
+        },
+      },
+      {
+        v: 1,
+        endpointId,
+        response: {
+          id: requestId,
+          op: "room.chat.history.list",
+          ok: true,
+          result: { messages: [chatMessage], nextCursor: "next-cursor" },
+        },
+      },
+    ];
+    for (const success of successes) {
+      expect(collaborationResponseEnvelopeSchema.parse(success)).toEqual(
+        success,
+      );
+    }
+    for (const limit of [0, -1, 1.5, 101]) {
+      expect(() =>
+        parseCollaborationRequestEnvelope(
+          requestEnvelope({
+            id: requestId,
+            op: "room.chat.history.list",
+            roomId,
+            limit,
+          }),
+        ),
+      ).toThrow();
+    }
+    for (const code of [
+      "INVALID_CURSOR",
+      "ROOM_LIMIT_REACHED",
+      "ROOM_CHAT_LIMIT_REACHED",
+    ]) {
+      const failure = {
+        v: 1,
+        endpointId,
+        response: {
+          id: requestId,
+          op: "room.chat.history.list",
+          ok: false,
+          error: { code, message: "Failed" },
+        },
+      };
+      expect(collaborationResponseEnvelopeSchema.parse(failure)).toEqual(
+        failure,
+      );
+    }
+  });
+
+  it("allows leavingParticippant only on leave participant events", () => {
+    const participant = {
+      participantId: endpointId,
+      userId: "user-1",
+      displayName: "Alice",
+      joinedAt: timestamp,
+      lastHeartbeatAt: timestamp,
+    };
+    const event = {
+      type: "room.participants",
+      roomId,
+      revision: 2,
+      reason: "leave",
+      participants: [],
+      leavingParticippant: participant,
+    };
+    expect(
+      collaborationEventEnvelopeSchema.parse({ v: 1, endpointId, event }),
+    ).toEqual({ v: 1, endpointId, event });
+    expect(() =>
+      collaborationEventEnvelopeSchema.parse({
+        v: 1,
+        endpointId,
+        event: { ...event, reason: "timeout" },
+      }),
+    ).toThrow();
+  });
+
   it("parses participant, chat, and ended events and round-trips envelopes", () => {
     const participant = {
       participantId: endpointId,
@@ -172,16 +316,7 @@ describe("collaboration/v1 protocol", () => {
         endpointId,
         event: {
           type: "chat.message",
-          messageId,
-          roomId,
-          sender: {
-            participantId: endpointId,
-            userId: "user-1",
-            displayName: "Alice",
-          },
-          mimeType: "text/plain",
-          text: "hello",
-          sentAt: timestamp,
+          message: chatMessage,
         },
       },
       {

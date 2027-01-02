@@ -6,7 +6,10 @@ import {
   COLLABORATION_CHANNEL_ID,
   COLLABORATION_SERVICE_SUBSCRIBER_ID,
 } from "../../src/identity";
-import type { CollaborationRequestEnvelope } from "../../src/protocol";
+import type {
+  CollaborationNotificationEnvelope,
+  CollaborationRequestEnvelope,
+} from "../../src/protocol";
 import {
   MockNetwork,
   TEST_ENDPOINT,
@@ -22,6 +25,7 @@ import {
 
 function controlPlane(): CollaborationControlPlane {
   return {
+    handleNotification: vi.fn(() => []),
     handleRequest: vi.fn(() => []),
     sweepTimeouts: vi.fn(() => []),
     syncParticipants: vi.fn(() => []),
@@ -33,6 +37,18 @@ function createRequest(): CollaborationRequestEnvelope {
     v: 1,
     endpointId: TEST_ENDPOINT_ID,
     request: { id: TEST_ROOM_ID, op: "room.create" },
+  };
+}
+
+function createNotification(): CollaborationNotificationEnvelope {
+  return {
+    v: 1,
+    endpointId: TEST_ENDPOINT_ID,
+    notification: {
+      id: TEST_ROOM_ID,
+      type: "room.leave",
+      roomId: TEST_ROOM_ID,
+    },
   };
 }
 
@@ -256,6 +272,34 @@ describe("CollaborationSignalingAdapter", () => {
     );
     await flushWrites();
     expect(control.handleRequest).toHaveBeenCalledTimes(calls);
+    adapter.close();
+  });
+
+  it("routes notifications to the actor without synthesizing a response", async () => {
+    const network = new MockNetwork();
+    const control = controlPlane();
+    const notification = createNotification();
+    const adapter = new CollaborationSignalingAdapter(testConfig(), control, {
+      webSocketFactory: network.factory,
+    });
+    adapter.start();
+    await openAndRegister(network.last(), COLLABORATION_SERVICE_SUBSCRIBER_ID);
+    const socket = network.last();
+    const sentBefore = socket.sent.length;
+    socket.receive(
+      c2cEvent({
+        opaque: JSON.stringify(notification),
+        toSubscriber: COLLABORATION_SERVICE_SUBSCRIBER_ID,
+      }),
+    );
+    await flushWrites();
+    expect(control.handleNotification).toHaveBeenCalledWith({
+      fromUserId: "user-1",
+      fromSubscriber: "subscriber-1",
+      envelope: notification,
+    });
+    expect(control.handleRequest).not.toHaveBeenCalled();
+    expect(socket.sent).toHaveLength(sentBefore);
     adapter.close();
   });
 });

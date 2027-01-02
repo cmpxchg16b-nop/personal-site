@@ -69,7 +69,7 @@ export async function startCollaborationTopology(): Promise<CollaborationTopolog
   const configPath = join(directory, "serverConfig.xml");
   const config = [
     "<serverConfig>",
-    `  <collaboration url="${ssUrl}" heartbeatTimeout="900ms" sweepInterval="50ms" participantSyncInterval="150ms" keepAliveInterval="200ms" reconnectInterval="100ms" />`,
+    `  <collaboration url="${ssUrl}" maxRooms="2" maxChatMessagesPerRoom="5" heartbeatTimeout="900ms" sweepInterval="50ms" participantSyncInterval="150ms" keepAliveInterval="200ms" reconnectInterval="100ms" />`,
     "</serverConfig>",
     "",
   ].join("\n");

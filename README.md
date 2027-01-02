@@ -237,7 +237,14 @@ object snapshots and `text/plain` room chat. The NestJS 12 / TypeScript package
 lives in `components/collaboration`; its single actor owns all room state and
 communicates with endpoints through versioned `c2CEv.opaque` envelopes in the
 invisible collaboration identity channel. The Go process remains a transparent
-relay and supervises the Node child when `<collaboration/>` is present. See
+relay and supervises the Node child when `<collaboration/>` is present.
+
+Notification-based active leave (`room.leave`) is unconditional and produces a
+`reason=leave` participant snapshot with the optional `leavingParticippant`.
+Each room owns a separate chat-store actor and a bounded in-memory history;
+messages carry a room-local `serialNo`, and current members read newest-first
+pages with cursors. `maxRooms` (1024) and `maxChatMessagesPerRoom` (1000) are
+positive-integer capacity settings in XML and the child environment. See
 `docs/collaboration-control-system.md` for the permanent identities, protocol,
 heartbeat semantics and mediasoup roadmap.
 

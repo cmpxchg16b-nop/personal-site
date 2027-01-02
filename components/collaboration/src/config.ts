@@ -7,7 +7,12 @@ export interface CollaborationConfig {
   readonly keepAliveIntervalMs: number;
   readonly reconnectIntervalMs: number;
   readonly registerReplyTimeoutMs: number;
+  readonly maxRooms: number;
+  readonly maxChatMessagesPerRoom: number;
 }
+
+export const DEFAULT_MAX_ROOMS = 1_024;
+export const DEFAULT_MAX_CHAT_MESSAGES_PER_ROOM = 1_000;
 
 export const DEFAULT_COLLABORATION_TIMINGS = {
   heartbeatTimeoutMs: 15_000,
@@ -38,6 +43,20 @@ function milliseconds(
     throw new Error(
       `${name} must be a positive integer number of milliseconds`,
     );
+  }
+  return value;
+}
+
+function positiveInteger(
+  env: Environment,
+  name: string,
+  fallback: number,
+): number {
+  const raw = env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`${name} must be a positive integer`);
   }
   return value;
 }
@@ -87,6 +106,16 @@ export function loadCollaborationConfig(
       env,
       "COLLABORATION_REGISTER_REPLY_TIMEOUT_MS",
       DEFAULT_COLLABORATION_TIMINGS.registerReplyTimeoutMs,
+    ),
+    maxRooms: positiveInteger(
+      env,
+      "COLLABORATION_MAX_ROOMS",
+      DEFAULT_MAX_ROOMS,
+    ),
+    maxChatMessagesPerRoom: positiveInteger(
+      env,
+      "COLLABORATION_MAX_CHAT_MESSAGES_PER_ROOM",
+      DEFAULT_MAX_CHAT_MESSAGES_PER_ROOM,
     ),
   };
 }

@@ -43,12 +43,15 @@ type helperEvent struct {
 	ParticipantSyncInterval string `json:"participantSyncInterval"`
 	KeepAliveInterval       string `json:"keepAliveInterval"`
 	ReconnectInterval       string `json:"reconnectInterval"`
+	MaxRooms                string `json:"maxRooms"`
+	MaxChatMessagesPerRoom  string `json:"maxChatMessagesPerRoom"`
 }
 
 func validSupervisorConfig() SupervisorConfig {
 	return SupervisorConfig{
 		Node: os.Args[0], Entry: "-test.run=^TestCollaborationHelperProcess$",
 		URL: "ws://127.0.0.1:18972/api/ss/ws", Token: "internal-test-token",
+		MaxRooms: DefaultMaxRooms, MaxChatMessagesPerRoom: DefaultMaxChatMessagesPerRoom,
 		HeartbeatTimeout: 15 * time.Second, SweepInterval: time.Second,
 		ParticipantSyncInterval: 10 * time.Second, KeepAliveInterval: 5 * time.Second,
 		ReconnectInterval: 2 * time.Second,
@@ -122,7 +125,12 @@ func TestSupervisorRestartsAndPassesEnvironmentAndLogs(t *testing.T) {
 	eventPath := t.TempDir() + "/events.jsonl"
 	logs := &lockedBuffer{}
 	config := validSupervisorConfig()
-	config.Environment = []string{"COLLABORATION_HELPER=exit", "COLLABORATION_HELPER_EVENTS=" + eventPath}
+	config.MaxRooms = 7
+	config.MaxChatMessagesPerRoom = 8
+	config.Environment = []string{
+		"COLLABORATION_HELPER=exit", "COLLABORATION_HELPER_EVENTS=" + eventPath,
+		"COLLABORATION_MAX_ROOMS=invalid", "COLLABORATION_MAX_CHAT_MESSAGES_PER_ROOM=invalid",
+	}
 	config.Logger = slog.New(slog.NewTextHandler(logs, nil))
 	cancel, done := startTestSupervisor(t, config)
 
@@ -136,8 +144,8 @@ func TestSupervisorRestartsAndPassesEnvironmentAndLogs(t *testing.T) {
 		if event.URL != config.URL || event.Token != config.Token ||
 			event.HeartbeatTimeout != "15000" || event.SweepInterval != "1000" ||
 			event.ParticipantSyncInterval != "10000" || event.KeepAliveInterval != "5000" ||
-			event.ReconnectInterval != "2000" {
-			t.Fatalf("helper environment = %+v, want the configured URL, token and millisecond values", event)
+			event.ReconnectInterval != "2000" || event.MaxRooms != "7" || event.MaxChatMessagesPerRoom != "8" {
+			t.Fatalf("helper environment = %+v, want the configured URL, token, millisecond values and capacities", event)
 		}
 	}
 	output := logs.String()
@@ -196,6 +204,12 @@ func TestNewSupervisorValidatesConfig(t *testing.T) {
 		{name: "entry", change: func(c *SupervisorConfig) { c.Entry = "" }},
 		{name: "url", change: func(c *SupervisorConfig) { c.URL = " " }},
 		{name: "token", change: func(c *SupervisorConfig) { c.Token = "" }},
+		{name: "zero maxRooms", change: func(c *SupervisorConfig) { c.MaxRooms = 0 }},
+		{name: "negative maxRooms", change: func(c *SupervisorConfig) { c.MaxRooms = -1 }},
+		{name: "unsafe maxRooms", change: func(c *SupervisorConfig) { c.MaxRooms = MaxSafeInteger + 1 }},
+		{name: "zero maxChatMessagesPerRoom", change: func(c *SupervisorConfig) { c.MaxChatMessagesPerRoom = 0 }},
+		{name: "negative maxChatMessagesPerRoom", change: func(c *SupervisorConfig) { c.MaxChatMessagesPerRoom = -1 }},
+		{name: "unsafe maxChatMessagesPerRoom", change: func(c *SupervisorConfig) { c.MaxChatMessagesPerRoom = MaxSafeInteger + 1 }},
 		{name: "duration", change: func(c *SupervisorConfig) { c.HeartbeatTimeout = 0 }},
 		{name: "sub-millisecond duration", change: func(c *SupervisorConfig) { c.SweepInterval = time.Microsecond }},
 		{name: "restart", change: func(c *SupervisorConfig) { c.RestartInterval = -time.Second }},
@@ -243,6 +257,8 @@ func TestCollaborationHelperProcess(t *testing.T) {
 			ParticipantSyncInterval: os.Getenv("COLLABORATION_PARTICIPANT_SYNC_INTERVAL_MS"),
 			KeepAliveInterval:       os.Getenv("COLLABORATION_KEEP_ALIVE_INTERVAL_MS"),
 			ReconnectInterval:       os.Getenv("COLLABORATION_RECONNECT_INTERVAL_MS"),
+			MaxRooms:                os.Getenv("COLLABORATION_MAX_ROOMS"),
+			MaxChatMessagesPerRoom:  os.Getenv("COLLABORATION_MAX_CHAT_MESSAGES_PER_ROOM"),
 		}
 		if err := json.NewEncoder(file).Encode(event); err != nil {
 			fmt.Fprintln(os.Stderr, err)

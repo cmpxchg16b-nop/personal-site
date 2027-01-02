@@ -21,6 +21,8 @@ export class CollaborationRuntime
       heartbeatTimeoutMs: resolved.heartbeatTimeoutMs,
       sweepIntervalMs: resolved.sweepIntervalMs,
       participantSyncIntervalMs: resolved.participantSyncIntervalMs,
+      maxRooms: resolved.maxRooms,
+      maxChatMessagesPerRoom: resolved.maxChatMessagesPerRoom,
     });
     this.adapter = new CollaborationSignalingAdapter(resolved, actor);
   }

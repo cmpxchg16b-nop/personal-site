@@ -216,6 +216,8 @@ type UserSipXML struct {
 // documented default. URL locates the main process's signalling WebSocket.
 type CollaborationXML struct {
 	URL                     string `xml:"url,attr"`
+	MaxRooms                string `xml:"maxRooms,attr"`
+	MaxChatMessagesPerRoom  string `xml:"maxChatMessagesPerRoom,attr"`
 	HeartbeatTimeout        string `xml:"heartbeatTimeout,attr"`
 	SweepInterval           string `xml:"sweepInterval,attr"`
 	ParticipantSyncInterval string `xml:"participantSyncInterval,attr"`
