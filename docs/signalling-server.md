@@ -4,7 +4,7 @@ The signalling sub-system lets the site's visitors discover each other and
 broker WebRTC session establishment (session descriptions and trickle ICE
 candidates) between them. Client identity comes from the caller's JWT
 session (see _Identity_). It is a prototype: the main channel and the invisible
-sip/sip-bot identity channels exist, and all state lives in process memory.
+sip/sip-bot/collaboration identity channels exist, and all state lives in process memory.
 
 ## Components
 
@@ -24,6 +24,7 @@ sip/sip-bot identity channels exist, and all state lives in process memory.
 | Transport        | `pkg/api/websocket_ss`             | `WebSocketSSHandler` upgrades WS; `WebTransportSSHandler` redeems a one-time ticket and upgrades HTTP/3 sessions. Both Port types share identity normalization, hello, bounded output and cleanup.       |
 | User SIP tunnel  | `pkg/siptunnel`                    | The `sip` subcommand's signalling client: registers the service address in the invisible sip channel, answers ARP, owns user-SIP delivery IDs and implements `sipregistration.Bridge`. See [the tunnel design](user-sip-tunnel-design.md). |
 | Bot SIP bridge   | `pkg/sipbridge`                    | Strict sip-bot/v1 messages between the adapter and user-sip over the separate invisible sip-bot identity channel. |
+| Collaboration   | `components/collaboration`, `pkg/collaboration` | The supervised NestJS controller: registers in the invisible collaboration identity channel, answers ARP and exchanges collaboration/v1 opaque envelopes with endpoint instances. See [the collaboration design](collaboration-control-system.md). |
 | Switch           | `pkg/api/websocket_ss` (`switch.go`, `snooping.go`, `client_port.go`, `websocket_port.go`, `webtransport_port.go`) | Complete-EPAddr CAM, direct unicast, explicit flood, optional DHCP-snooped bindings, DAI and source guard; WS, WT and Provider Go-channel ports share the public interface. |
 | Wiring           | `cmd/server/main.go`, `cmd/server/transport.go` | Mounts WS at `/api/ss/ws`; with `--webtransport-addr` plus TLS cert/key, serves `/api/ss/wt` on UDP/HTTP3 and `/api/ss/wt/ticket` through the existing authenticated HTTP stack. `--https` optionally enables HTTPS on the TCP listener. |
 | E2E tests        | `e2e/websocket_ss_test.go`, `e2e/webtransport_test.go`, `e2e/user_sip_tunnel_test.go` | Drives the real server binary over WS and actual QUIC/HTTP3 WebTransport, plus the real `sip` subcommand and a loopback PBX. |
@@ -74,7 +75,8 @@ must not guess or assume their formation. Well-known ids include the default
 main SS service (`253dc952-a55b-4d01-a885-c5e240e95fdb`), the main channel
 (`f887f5b0-7b78-4ceb-a051-f42879f9d98e`) — the channel every implementation
 must provide — and the invisible sip channel
-(`9d9c3749-01bb-4028-aaf7-f3497c5b112d`). The main SS id is only the
+(`9d9c3749-01bb-4028-aaf7-f3497c5b112d`) and collaboration channel
+(`4df9c076-bff9-436a-ace6-fecf701caaed`). The main SS id is only the
 Provider constructor's default; a Provider instance may be constructed with a
 different `EPAddr`.
 
@@ -202,6 +204,21 @@ external calls no longer travel in bot-owned `c2CEv.call` or media. See
 [User-level SIP subsystem](user-sip-subsystem.md) and
 [sip-bot-user-sip-rebase.md](sip-bot-user-sip-rebase.md).
 
+### The collaboration channel
+
+The collaboration channel is another invisible identity namespace. The
+supervised Node controller has the well-known subscriber id
+`e7bcfed3-0163-4746-8523-d688109c61ef`; its outer `userId` is the same string,
+while `userSessionId` and `linkId` are learned from each connection hello.
+Endpoints address only the `(channelId, subscriberId)` pair. Authentication,
+source stamping and multi-link ARP are identical to the sip identity channel.
+
+The opaque collaboration/v1 envelope additionally carries `endpointId` so one
+user's several sessions or tabs can hold independent room memberships and can
+discard fan-out copies addressed to another endpoint. The main process never
+parses rooms, heartbeats, participants or chat bodies. See
+[Collaboration control system](collaboration-control-system.md).
+
 ### Client ↔ client relay (`c2CEv`)
 
 Addressed by the required `{channelId, fromUserId, fromSubscriber,
@@ -228,7 +245,7 @@ msgId/inReplyTo/mimeType/plaintext`; those three address fields must match
 - **`ping` / `pong`** — out-of-band messages, each with the full
   `{pingId, sequenceNumber, ackSequenceNumber}` shape described above.
 - **`opaque`** — a string the server relays verbatim. Only the communicating
-  endpoints know what it encodes (the user-level SIP tunnel's JSON envelope);
+  endpoints know what it encodes (a user-level SIP or collaboration JSON envelope);
   the Provider copies it and never inspects it.
 
 The SDP and ICE structures use `github.com/pion/webrtc/v4` types, which
@@ -239,8 +256,8 @@ marshal to the corresponding browser JSON shapes. The call structures mirror
 alone does not determine an endpoint, only `(channelId, subscriberId)` does.
 There is deliberately a single channel id — no from/to pair — because caller
 and callee are expected to be registered in the same channel. The main channel
-is the default one; the invisible sip channel is the identity namespace of the
-user-level SIP tunnel.
+is the default one; the invisible sip and collaboration channels are identity
+namespaces of their respective services.
 
 By default the sender addresses the event **to the SS**. A caller that already
 knows a terminal's full L2 address may instead address it directly; the Switch
@@ -289,7 +306,7 @@ for another ICMP event, an L2 flood, or a zero/flood/malformed source. The
 Switch is TTL- and ICMP-unaware. See
 [the IP-alignment design](signalling-ip-alignment.md).
 
-In the sip identity channel one target address can resolve to several
+In an identity channel one target address can resolve to several
 sessions: each session that has answered receives its own independent copy of
 every waiting event, and a session that joins later is resolved by its own ARP
 round on the next relay. An answer is accepted only from a session registered

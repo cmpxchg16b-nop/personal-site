@@ -1,0 +1,208 @@
+// Package collaboration owns the main-process integration with the
+// collaboration controller subprocess.
+package collaboration
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"personal-site/pkg/models/ss"
+)
+
+const (
+	// ServiceSubscriberID is the controller's fixed layer-3 identity. Its
+	// string equals ServiceUserID because identity channels without an email
+	// derive the subscriber id from the authenticated subject.
+	ServiceSubscriberID ss.SubscriberId = "e7bcfed3-0163-4746-8523-d688109c61ef"
+	// ServiceUserID is the subject of the controller's internal session token.
+	ServiceUserID ss.UserId = "e7bcfed3-0163-4746-8523-d688109c61ef"
+)
+
+const (
+	DefaultHeartbeatTimeout        = 15 * time.Second
+	DefaultSweepInterval           = time.Second
+	DefaultParticipantSyncInterval = 10 * time.Second
+	DefaultKeepAliveInterval       = 5 * time.Second
+	DefaultReconnectInterval       = 2 * time.Second
+	DefaultRestartInterval         = time.Second
+	DefaultShutdownGracePeriod     = 5 * time.Second
+)
+
+// SupervisorConfig describes one controller command and its immutable runtime
+// configuration. Environment contains additional variables; the generated
+// COLLABORATION_* values are appended last and therefore take precedence.
+type SupervisorConfig struct {
+	Node  string
+	Entry string
+
+	URL   string
+	Token string
+
+	HeartbeatTimeout        time.Duration
+	SweepInterval           time.Duration
+	ParticipantSyncInterval time.Duration
+	KeepAliveInterval       time.Duration
+	ReconnectInterval       time.Duration
+
+	RestartInterval     time.Duration
+	ShutdownGracePeriod time.Duration
+	Environment         []string
+	Logger              *slog.Logger
+}
+
+// Supervisor restarts its child whenever it exits while the service context
+// is live. Call Run exactly once: that goroutine is the sole owner of every
+// child process handle, exit result and shutdown transition. No mutable
+// process state is shared with callers or restart workers.
+type Supervisor struct {
+	config SupervisorConfig
+}
+
+// NewSupervisor validates and copies config. Filesystem preflight belongs to
+// the command wiring so tests can use the test binary as a helper process.
+func NewSupervisor(config SupervisorConfig) (*Supervisor, error) {
+	if config.Node == "" {
+		return nil, errors.New("collaboration node executable is empty")
+	}
+	if config.Entry == "" {
+		return nil, errors.New("collaboration entry is empty")
+	}
+	if strings.TrimSpace(config.URL) == "" {
+		return nil, errors.New("collaboration url is empty")
+	}
+	if strings.TrimSpace(config.Token) == "" {
+		return nil, errors.New("collaboration token is empty")
+	}
+	for _, duration := range []struct {
+		name  string
+		value time.Duration
+	}{
+		{name: "heartbeatTimeout", value: config.HeartbeatTimeout},
+		{name: "sweepInterval", value: config.SweepInterval},
+		{name: "participantSyncInterval", value: config.ParticipantSyncInterval},
+		{name: "keepAliveInterval", value: config.KeepAliveInterval},
+		{name: "reconnectInterval", value: config.ReconnectInterval},
+	} {
+		if duration.value < time.Millisecond {
+			return nil, fmt.Errorf("collaboration %s must be at least 1ms", duration.name)
+		}
+	}
+	if config.RestartInterval == 0 {
+		config.RestartInterval = DefaultRestartInterval
+	}
+	if config.RestartInterval < 0 {
+		return nil, errors.New("collaboration restart interval must not be negative")
+	}
+	if config.ShutdownGracePeriod == 0 {
+		config.ShutdownGracePeriod = DefaultShutdownGracePeriod
+	}
+	if config.ShutdownGracePeriod < 0 {
+		return nil, errors.New("collaboration shutdown grace period must not be negative")
+	}
+	if config.Logger == nil {
+		config.Logger = slog.Default()
+	}
+	config.Environment = append([]string(nil), config.Environment...)
+	return &Supervisor{config: config}, nil
+}
+
+// Run supervises the controller until ctx is cancelled. Both expected and
+// unexpected exits are restarted because the enabled controller is a required
+// long-running service. Cancellation sends SIGTERM, escalates to Kill after
+// the grace period, and always waits for the child to be reaped.
+func (s *Supervisor) Run(ctx context.Context) {
+	for ctx.Err() == nil {
+		cmd := s.command()
+		if err := cmd.Start(); err != nil {
+			s.config.Logger.Error("collaboration process failed to start", "err", err, "retryIn", s.config.RestartInterval)
+			if !waitForRestart(ctx, s.config.RestartInterval) {
+				return
+			}
+			continue
+		}
+		s.config.Logger.Info("collaboration process started", "pid", cmd.Process.Pid)
+
+		waitResult := make(chan error, 1)
+		go func(cmd *exec.Cmd) { waitResult <- cmd.Wait() }(cmd)
+		select {
+		case err := <-waitResult:
+			if ctx.Err() != nil {
+				return
+			}
+			s.config.Logger.Warn("collaboration process exited; restarting", "err", err, "retryIn", s.config.RestartInterval)
+			if !waitForRestart(ctx, s.config.RestartInterval) {
+				return
+			}
+		case <-ctx.Done():
+			s.stop(cmd, waitResult)
+			return
+		}
+	}
+}
+
+func (s *Supervisor) command() *exec.Cmd {
+	cmd := exec.Command(s.config.Node, s.config.Entry)
+	cmd.Env = append(os.Environ(), s.config.Environment...)
+	cmd.Env = append(cmd.Env,
+		"COLLABORATION_SS_URL="+s.config.URL,
+		"COLLABORATION_JWT="+s.config.Token,
+		"COLLABORATION_HEARTBEAT_TIMEOUT_MS="+milliseconds(s.config.HeartbeatTimeout),
+		"COLLABORATION_SWEEP_INTERVAL_MS="+milliseconds(s.config.SweepInterval),
+		"COLLABORATION_PARTICIPANT_SYNC_INTERVAL_MS="+milliseconds(s.config.ParticipantSyncInterval),
+		"COLLABORATION_KEEP_ALIVE_INTERVAL_MS="+milliseconds(s.config.KeepAliveInterval),
+		"COLLABORATION_RECONNECT_INTERVAL_MS="+milliseconds(s.config.ReconnectInterval),
+	)
+	stdout := s.config.Logger.With("component", "collaboration", "stream", "stdout")
+	stderr := s.config.Logger.With("component", "collaboration", "stream", "stderr")
+	cmd.Stdout = slog.NewLogLogger(stdout.Handler(), slog.LevelInfo).Writer()
+	cmd.Stderr = slog.NewLogLogger(stderr.Handler(), slog.LevelWarn).Writer()
+	return cmd
+}
+
+func milliseconds(duration time.Duration) string {
+	return strconv.FormatInt(duration.Milliseconds(), 10)
+}
+
+func waitForRestart(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// stop runs only on the Run goroutine. The Wait goroutine's sole job is to
+// turn process completion into a message; it never signals or kills the child.
+func (s *Supervisor) stop(cmd *exec.Cmd, waitResult <-chan error) {
+	s.config.Logger.Info("stopping collaboration process", "pid", cmd.Process.Pid)
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		s.config.Logger.Warn("collaboration process SIGTERM failed", "pid", cmd.Process.Pid, "err", err)
+	}
+
+	timer := time.NewTimer(s.config.ShutdownGracePeriod)
+	select {
+	case err := <-waitResult:
+		timer.Stop()
+		s.config.Logger.Info("collaboration process stopped", "pid", cmd.Process.Pid, "err", err)
+		return
+	case <-timer.C:
+	}
+
+	s.config.Logger.Warn("collaboration process did not stop after SIGTERM; killing", "pid", cmd.Process.Pid)
+	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		s.config.Logger.Warn("collaboration process kill failed", "pid", cmd.Process.Pid, "err", err)
+	}
+	err := <-waitResult
+	s.config.Logger.Info("collaboration process stopped", "pid", cmd.Process.Pid, "err", err)
+}

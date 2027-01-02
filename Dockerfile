@@ -17,9 +17,9 @@
 # $BUILDPLATFORM. Its output is copied into the Go builder for //go:embed, so
 # the build context does not need a prebuilt web/site/out.
 #
-# Every command stage uses $BUILDPLATFORM; only the final scratch stage stays on
-# the target platform. The resulting Go binary is fully static, so the runtime
-# remains scratch.
+# Every command stage uses $BUILDPLATFORM; only the final stage stays on the
+# target platform. The Go binary is fully static; the minimal Node runtime is
+# required by the collaboration controller that `serve` supervises.
 #
 # Build a multi-arch image:
 #   docker buildx build --platform linux/amd64,linux/arm64 -t personal-site .
@@ -57,6 +57,28 @@ RUN npm run build \
 FROM scratch AS web-export
 
 COPY --from=web-build /web/out /out
+
+# --- Collaboration controller (native) ---------------------------------------
+FROM --platform=$BUILDPLATFORM node:24-bookworm AS collaboration-deps
+
+WORKDIR /collaboration
+
+COPY components/collaboration/package.json components/collaboration/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+FROM --platform=$BUILDPLATFORM collaboration-deps AS collaboration-build
+
+COPY components/collaboration/ ./
+RUN npm run build \
+    && test -f dist/main.js
+
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS collaboration-runtime-deps
+
+WORKDIR /collaboration
+
+COPY components/collaboration/package.json components/collaboration/package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund \
+    && npm cache clean --force
 
 # --- Target C toolchain and libraries (native) -------------------------------
 FROM --platform=$BUILDPLATFORM golang:1.25 AS ctoolchain
@@ -134,26 +156,27 @@ RUN set -eux; \
         -ldflags="-s -w -linkmode=external -extldflags '-static -lm -logg -lopus'" \
         -o /personal-site ./cmd/server
 
-# --- Runtime -----------------------------------------------------------------
-FROM scratch
+# --- Runtime: static Go binary + Node collaboration child --------------------
+FROM node:24-bookworm-slim
 
 LABEL org.opencontainers.image.title="personal-site"
 
 WORKDIR /app
 
-# Run as a non-root user (numeric UID; no /etc/passwd needed with scratch).
+# Run as a non-root numeric user, as in the previous scratch runtime.
 USER 65532:65532
 
 COPY --from=builder /personal-site /usr/local/bin/personal-site
-# HTTPS audio sources need the public CA roots, which scratch does not provide.
+COPY --from=collaboration-build /collaboration/dist /app/components/collaboration/dist
+COPY --from=collaboration-runtime-deps /collaboration/node_modules /app/components/collaboration/node_modules
+# Keep the public CA roots explicit for Go HTTPS audio sources and WSS clients.
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
 EXPOSE 8080
 
-# The runtime image is scratch — no shell, no curl — so the health check
-# reuses the server binary itself: `serve --healthz-probe` GETs /api/healthz
-# on the loopback address and exits non-zero on failure. The probe port
-# follows the ADDR environment variable, like the server's --addr flag.
+# The health check reuses the static server binary rather than adding curl:
+# `serve --healthz-probe` GETs /api/healthz on the loopback address. The probe
+# port follows the ADDR environment variable, like the server's --addr flag.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/personal-site", "serve", "--healthz-probe"]
 

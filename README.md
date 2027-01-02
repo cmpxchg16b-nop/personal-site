@@ -229,6 +229,35 @@ version:
   `docs/sip-bot-user-sip-rebase.md` documents the shared bot protocol and the
   removal of sip-bot's former parallel SIP/RTP implementation.
 
+## Collaboration control plane
+
+The first collaboration phase provides a UI-less control plane for creating and
+ending rooms, serialized endpoint joins, heartbeat-timeout removal, participant
+object snapshots and `text/plain` room chat. The NestJS 12 / TypeScript package
+lives in `components/collaboration`; its single actor owns all room state and
+communicates with endpoints through versioned `c2CEv.opaque` envelopes in the
+invisible collaboration identity channel. The Go process remains a transparent
+relay and supervises the Node child when `<collaboration/>` is present. See
+`docs/collaboration-control-system.md` for the permanent identities, protocol,
+heartbeat semantics and mediasoup roadmap.
+
+Build the controller and enable it in the main configuration:
+
+```sh
+cd components/collaboration && npm ci && npm run build && cd ../..
+```
+
+```xml
+<collaboration url="ws://127.0.0.1:8080/api/ss/ws" />
+```
+
+The main process signs the child's internal service token itself. The optional
+`--collaboration-node` and `--collaboration-entry` flags select another Node
+executable or entry point; heartbeat, sweep, participant-sync, keepalive and
+reconnect intervals are optional XML attributes. Run the real multi-process,
+multi-endpoint acceptance flow with `cd components/collaboration && npm run
+test:e2e`.
+
 ## Live streaming
 
 The home page carries a Live section under the hero: a video element
@@ -293,6 +322,8 @@ the chat subsystem's peer-to-peer WebRTC.
     request-scoped session from the JWT middleware's context values.
   - `pkg/log/` — the HTTP logging middleware wrapping the mux.
 - `web/site/` — the Next.js frontend (see its README).
+- `components/collaboration/` — the NestJS collaboration controller, strict
+  opaque protocol, actor, SS adapter, headless client and programmatic E2E.
 - `webfs.go` — embeds the frontend's static export (`web/site/out`) into the
   Go binary.
 - `serverConfig.xml` / `serverConfig.xsd` / `serverConfig.xml.example` — the
@@ -341,13 +372,15 @@ docker run --rm -e JWT_SECRET -p 8080:8080 personal-site serve
 ```
 
 Set `JWT_SECRET` in the environment before running the container.
-The Dockerfile builds the Next.js static export in its own stage, so
-`web/site/out` does not need to exist beforehand.
+The Dockerfile builds the Next.js static export and the collaboration package
+in their own stages, so neither `web/site/out` nor
+`components/collaboration/dist` needs to exist beforehand.
 
-The image defines a `HEALTHCHECK` probing `GET /api/healthz`. Because the
-runtime stage is `FROM scratch` (no shell, no curl), the probe is the server
-binary itself: `--healthz-probe` GETs the endpoint over the loopback
-interface and exits non-zero on failure.
+The image defines a `HEALTHCHECK` probing `GET /api/healthz`. The probe is the
+static server binary itself: `--healthz-probe` GETs the endpoint over the
+loopback interface and exits non-zero on failure. The final runtime is a
+minimal Node image because `serve` may supervise the collaboration child; the
+Go server remains fully static.
 
 Mount a configuration document to serve your dynamic blog data from the
 container, e.g. `-v "$PWD/serverConfig.xml:/app/serverConfig.xml"` and
@@ -355,10 +388,11 @@ container, e.g. `-v "$PWD/serverConfig.xml:/app/serverConfig.xml"` and
 
 ### Full Compose stack
 
-The root `docker-compose.yaml` mirrors the current five-process architecture:
+The root `docker-compose.yaml` mirrors the five top-level application services:
 `personal-site` (`serve`), `echo-bot`, `music-bot`, `sip-bot`, and `user-sip`.
 They share one application image but have independent commands, XML documents,
-lifecycles, and WebRTC UDPMux sockets. A small Nginx `edge` service terminates
+lifecycles, and WebRTC UDPMux sockets. The main service can additionally run
+its supervised collaboration child. A small Nginx `edge` service terminates
 TCP HTTPS and proxies HTTP/WebSocket to `personal-site`, taking the place of the
 Kubernetes deployment's external Gateway. The main process still terminates
 WebTransport TLS itself. The public TCP and UDP paths share `PUBLIC_PORT` (443

@@ -5,6 +5,9 @@
 .ai
 .github
 **/node_modules
+components/collaboration/dist
+components/collaboration/coverage
+components/collaboration/*.tsbuildinfo
 web/site/.next
 web/site/out
 web/site/tsconfig.tsbuildinfo

@@ -90,7 +90,7 @@ JSON 嗅探和身份改包全部在 `WebSocketPort.Normalize()` 内完成。CAM 
 
 Provider 侧另有独立 `ProviderPort` 接口（`Send/Receive/EPAddr/Close`）。当前进程内实现是 `ChannelPort`；未来独立进程通过回环 WebSocket 接入时，可以实现同一 ProviderPort，而不改变 Switch 或客户端 WS Handler。
 
-### 3.2 SIP 使用 `c2C.opaque` 隧道
+### 3.2 SIP 与协作服务使用 `c2C.opaque` 隧道
 
 外部 user-level SIP 服务是独立的 `sip` 子命令进程，以普通 UA 身份注册到 `/api/ss/ws`；浏览器与它之间的 SIP 信令封装在 `c2CEv.opaque`（一个字符串）里，由主进程原样 relay，主进程不解析其内容。它走的是同一条 WebSocket、同一套 Switch/Provider/ARP，不存在旁路。详细设计见 [用户级 SIP 隧道化设计](user-sip-tunnel-design.md)。
 
@@ -107,6 +107,11 @@ sip-bot 的聊天仍在普通 channel，但 `/call` 直接通过 main `c2CEv.opa
 执行 user-sip 拨号；后端调用走 `(WellKnownChIdSIPBot, ServiceSubscriberID)`。普通 channel
 的 relay 也校验源 subscriber 的注册绑定等于外层认证完整 EPAddr（含 linkId），防止伪造
 peer-owner 或 bot 控制来源。详见 [sip-bot-user-sip-rebase.md](sip-bot-user-sip-rebase.md)。
+
+协作会控复用完全相同的透明 relay 与 identity namespace 规则，注册到独立的
+`collaboration` channel。其固定服务地址、动态 outer EPAddr 和 opaque 内的
+`endpointId` 见 [会控与协作系统](collaboration-control-system.md)。房间、心跳、
+参会人和聊天只属于会控及端点协议，主进程仍不理解这些业务字段。
 
 ## 4. 三张表不能混用
 

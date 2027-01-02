@@ -42,6 +42,38 @@ func TestAllowFloodParsing(t *testing.T) {
 	}
 }
 
+func TestCollaborationParsing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "serverConfig.xml")
+	doc := `<serverConfig><collaboration url="ws://127.0.0.1:18972/api/ss/ws"` +
+		` heartbeatTimeout="15s" sweepInterval="1s" participantSyncInterval="10s"` +
+		` keepAliveInterval="5s" reconnectInterval="2s"/></serverConfig>`
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatalf("write the config: %v", err)
+	}
+	cfg, err := LoadServerConfig(path)
+	if err != nil {
+		t.Fatalf("LoadServerConfig: %v", err)
+	}
+	got := cfg.Collaboration
+	if got == nil || got.URL != "ws://127.0.0.1:18972/api/ss/ws" ||
+		got.HeartbeatTimeout != "15s" || got.SweepInterval != "1s" ||
+		got.ParticipantSyncInterval != "10s" || got.KeepAliveInterval != "5s" ||
+		got.ReconnectInterval != "2s" {
+		t.Fatalf("collaboration config = %+v, want every XML attribute", got)
+	}
+
+	if err := os.WriteFile(path, []byte(`<serverConfig/>`), 0o600); err != nil {
+		t.Fatalf("write the config without collaboration: %v", err)
+	}
+	cfg, err = LoadServerConfig(path)
+	if err != nil {
+		t.Fatalf("LoadServerConfig without collaboration: %v", err)
+	}
+	if cfg.Collaboration != nil {
+		t.Fatalf("collaboration config = %+v, want nil when the element is absent", cfg.Collaboration)
+	}
+}
+
 func TestSwitchSecurityRequiresDHCPSnooping(t *testing.T) {
 	for _, attribute := range []string{` antiARPSpoof="true"`, ` sourceGuard="true"`} {
 		t.Run(attribute, func(t *testing.T) {

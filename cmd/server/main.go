@@ -69,6 +69,10 @@ type CLI struct {
 type ServeCmd struct {
 	Addr      string `name:"addr" help:"Listening address." env:"ADDR" default:":8080"`
 	ConfigXML string `name:"config-xml" help:"Path to the server configuration XML document (see serverConfig.xsd)." env:"CONFIG_XML" type:"existingfile"`
+	// CollaborationNode and CollaborationEntry select the controller command.
+	// They are validated before startup only when <collaboration/> is present.
+	CollaborationNode  string `name:"collaboration-node" help:"Node.js executable used for the collaboration controller." default:"node"`
+	CollaborationEntry string `name:"collaboration-entry" help:"Collaboration controller entrypoint." default:"components/collaboration/dist/main.js"`
 	// WebTransportAddr enables a separate UDP HTTP/3 listener. It may use the
 	// same numeric port as Addr because TCP and UDP have independent sockets.
 	WebTransportAddr string `name:"webtransport-addr" help:"UDP address for WebTransport over HTTP/3; empty disables it." env:"WEBTRANSPORT_ADDR"`
@@ -87,8 +91,8 @@ type ServeCmd struct {
 	// HealthzProbe makes the process a health probe instead of a server: it
 	// GETs the running server's /api/healthz on the loopback address and
 	// exits 0 on success, non-zero otherwise. The container image's
-	// HEALTHCHECK uses it, because the scratch-based image has no shell or
-	// curl to probe with.
+	// HEALTHCHECK reuses the static server binary instead of adding curl
+	// to the minimal Node runtime.
 	HealthzProbe                bool          `name:"healthz-probe" help:"Probe the server's /api/healthz endpoint and exit."`
 	SubjectBlacklistTxtPath     string        `name:"subj-blacklist-path" help:"Path to the blacklist text file, one subject id per a line"`
 	RejectVisitor               bool          `name:"reject-visitor" help:"Reject requests from visitors (subjects with the 'visitor:' prefix)" default:"false"`
@@ -170,6 +174,10 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 		blProvider = pkgauth.NewNullBlackListProvider()
 	}
 	tokenIssuer := pkgauth.NewStaticKeyJWTIssuer(keyProvider, cli.JWTIssuer)
+	collaborationSupervisor, err := prepareCollaboration(serveCtx, cmd, serverCfg, tokenIssuer)
+	if err != nil {
+		return err
+	}
 	tickIssuer := pkgauth.NewSharedTickingTicketGenerator(cmd.VisitorSessionTicketGenIntv)
 	tickIssuer.Run(serveCtx)
 	cookieBuilder := &pkgcookie.SimpleCookieBuilder{}
@@ -468,6 +476,23 @@ func (cmd *ServeCmd) Run(cli *CLI) error {
 	}
 	if wtServer != nil {
 		wtServer.H3.Handler = handler
+	}
+	if collaborationSupervisor != nil {
+		collaborationDone := make(chan struct{})
+		go func() {
+			defer close(collaborationDone)
+			collaborationSupervisor.Run(serveCtx)
+		}()
+		// A listener failure returns through this defer as well as a signal:
+		// cancellation and child reaping are part of the main serve lifecycle.
+		defer func() {
+			stopServe()
+			<-collaborationDone
+		}()
+		logger.Info("collaboration controller wired",
+			"url", serverCfg.Collaboration.URL,
+			"node", cmd.CollaborationNode,
+			"entry", cmd.CollaborationEntry)
 	}
 	return serveHTTPAndWebTransport(serveCtx, server, wtServer, cmd.HTTPS)
 }

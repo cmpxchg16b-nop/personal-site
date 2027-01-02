@@ -206,11 +206,9 @@
   -->
 
   <!-- WebRTC bots use independent processes and configuration documents.
-       Copy only the relevant bot element into that bot's document, then run:
-         personal-site bot echo --config-xml=/path/echo.xml \
-           --webrtc-udp-mux-listen-address=:18973 \
-           --webrtc-public-ip=192.0.2.10 \
-           --webrtc-public-ip=2001:db8::10
+       Copy only the relevant bot element into that bot's document, then run
+       the bot echo subcommand with that document and its required WebRTC UDP
+       mux listen address and public IP flags (see README for the full command).
        Use music/18974 or sip/18975 for the other independently deployed bots.
        No STUN/TURN or other ICE server configuration is used. The fixed UDP
        port must be published one-to-one on the node with the public addresses.
@@ -326,15 +324,12 @@
        server-side REGISTER lifecycle, calls, MESSAGEs and the browser WebRTC
        answerers, and reaches browsers only through opaque c2c payloads in the
        invisible sip channel (docs/user-sip-tunnel-design.md). Copy this
-       element into that document, then run:
-         personal-site sip --config-xml=/path/userSip.xml \
-           --webrtc-udp-mux-listen-address=:18976 \
-           --webrtc-public-ip=192.0.2.10 \
-           --webrtc-public-ip=2001:db8::10
+       element into that document, then run the sip subcommand with that
+       document and its required WebRTC UDP mux/public IP flags (see README).
 
        jwt is its static session token, and its subject must be the well-known
-       sip service identity (pkg/siptunnel.ServiceUserID): issue one with
-         personal-site sign --sub 72a47f35-462e-4dc9-9096-3014a89ec54b --username sip
+       sip service identity (pkg/siptunnel.ServiceUserID): issue one with the
+       sign subcommand using that UUID as sub and "sip" as username.
        The optional duration attributes are Go time.Duration strings (e.g.
        "5s"); empty selects the code-side default.
   <userSip
@@ -345,6 +340,23 @@
     reconnectInterval="5s"
     pingInterval="5s"
     pongTimeout="15s"
+  />
+  -->
+
+  <!-- Optional collaboration control plane. The main serve process starts
+       components/collaboration/dist/main.js as a supervised Node child and
+       signs its internal session token automatically. Build the package first
+       (cd components/collaboration && npm ci && npm run build). The element's
+       presence enables the service; there is no JWT attribute. All durations
+       are optional Go time.Duration strings. See
+       docs/collaboration-control-system.md.
+  <collaboration
+    url="ws://127.0.0.1:18972/api/ss/ws"
+    heartbeatTimeout="15s"
+    sweepInterval="1s"
+    participantSyncInterval="10s"
+    keepAliveInterval="5s"
+    reconnectInterval="2s"
   />
   -->
 </serverConfig>

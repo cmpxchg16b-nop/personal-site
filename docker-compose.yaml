@@ -1,7 +1,9 @@
 name: personal-site
 
-# The application image contains the frontend export and every subcommand.
-# Each service below still owns exactly one process, configuration and UDPMux.
+# The application image contains the frontend export, Node collaboration
+# controller and every Go subcommand. Bot/SIP services own independent
+# processes and UDPMux sockets; the main serve process may additionally
+# supervise its collaboration child when <collaboration/> is configured.
 x-app-common: &app-common
   image: personal-site:local
   restart: unless-stopped

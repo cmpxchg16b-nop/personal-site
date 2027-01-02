@@ -91,6 +91,12 @@ const (
 	// the chat adapter and user-sip exchange opaque c2c control payloads. The
 	// id was generated once and is permanent.
 	WellKnownChIdSIPBot ChannelId = "1485d26b-f122-481e-ad62-2dd30c71764b"
+
+	// WellKnownChIdCollaboration is the well-known channel id of the invisible
+	// collaboration identity channel: the identity namespace through which
+	// endpoints and the collaboration controller exchange opaque c2c payloads.
+	// The id was generated once and is permanent.
+	WellKnownChIdCollaboration ChannelId = "4df9c076-bff9-436a-ace6-fecf701caaed"
 )
 
 // IdentitySubscriberID returns a session's layer-3 subscriber id in an
@@ -112,7 +118,7 @@ func IdentitySubscriberID(email, subjectID string) SubscriberId {
 // still ARP: registration addresses are registration state, never a
 // substitute for it.
 func IsIdentityChannel(id ChannelId) bool {
-	return id == WellKnownChIdSIP || id == WellKnownChIdSIPBot
+	return id == WellKnownChIdSIP || id == WellKnownChIdSIPBot || id == WellKnownChIdCollaboration
 }
 
 // EPAddr is a packed address struct. When the message is constructed in
@@ -603,8 +609,8 @@ type SignallingServiceProvider interface {
 
 // SimpleOnMemorySSProvider is an in-memory SignallingServiceProvider
 // that implements the main channel (WellKnownChIdMain) and the invisible
-// sip and sip-bot identity channels (WellKnownChIdSIP and
-// WellKnownChIdSIPBot).
+// sip, sip-bot and collaboration identity channels (WellKnownChIdSIP,
+// WellKnownChIdSIPBot and WellKnownChIdCollaboration).
 //
 // It follows the CSP pattern: the single Run goroutine owns all state on
 // its own stack and is fed exclusively by inMsg (the service channel),
@@ -663,6 +669,9 @@ const sipChannelName = "sip"
 // sipBotChannelName is the profile name of the invisible sip-bot channel.
 const sipBotChannelName = "sip-bot"
 
+// collaborationChannelName is the profile name of the invisible collaboration channel.
+const collaborationChannelName = "collaboration"
+
 // The automatic subscriber id assignment range: a registration with an
 // empty subscriber id is assigned the next free id in
 // [autoSubscriberIdRangeStart, autoSubscriberIdRangeEnd).
@@ -712,9 +721,10 @@ func (p *SimpleOnMemorySSProvider) Run(ctx context.Context, inMsg <-chan *Signal
 	// All provider state lives on this goroutine's stack and every event
 	// is handled sequentially, so no mutex is needed anywhere.
 	channels := map[ChannelId]*channelState{
-		WellKnownChIdMain:   newChannelState(mainChannelName, true),
-		WellKnownChIdSIP:    newIdentityChannelState(sipChannelName),
-		WellKnownChIdSIPBot: newIdentityChannelState(sipBotChannelName),
+		WellKnownChIdMain:          newChannelState(mainChannelName, true),
+		WellKnownChIdSIP:           newIdentityChannelState(sipChannelName),
+		WellKnownChIdSIPBot:        newIdentityChannelState(sipBotChannelName),
+		WellKnownChIdCollaboration: newIdentityChannelState(collaborationChannelName),
 	}
 	pending := make(map[arpKey]*pendingARP)
 	arpTicker := time.NewTicker(arpRequestRetryInterval)

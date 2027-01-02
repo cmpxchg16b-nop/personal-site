@@ -157,6 +157,10 @@
              pingInterval and pongTimeout are Go time.Duration strings
              (e.g. "5s"); empty selects the code-side default. -->
         <xsd:element name="userSip" type="userSipType" minOccurs="0" />
+        <!-- The optional NestJS collaboration controller. `serve` signs its
+             internal session token and supervises the Node child; no JWT is
+             stored here. Duration attributes use Go time.Duration strings. -->
+        <xsd:element name="collaboration" type="collaborationType" minOccurs="0" />
       </xsd:sequence>
       <!-- Whether the signalling switch may forward the reserved L2 flood
            address. Defaults to true because ARP requests require flooding.
@@ -210,6 +214,15 @@
     <xsd:attribute name="reconnectInterval" type="xsd:string" use="optional" />
     <xsd:attribute name="pingInterval" type="xsd:string" use="optional" />
     <xsd:attribute name="pongTimeout" type="xsd:string" use="optional" />
+  </xsd:complexType>
+
+  <xsd:complexType name="collaborationType">
+    <xsd:attribute name="url" type="xsd:string" use="required" />
+    <xsd:attribute name="heartbeatTimeout" type="xsd:string" use="optional" />
+    <xsd:attribute name="sweepInterval" type="xsd:string" use="optional" />
+    <xsd:attribute name="participantSyncInterval" type="xsd:string" use="optional" />
+    <xsd:attribute name="keepAliveInterval" type="xsd:string" use="optional" />
+    <xsd:attribute name="reconnectInterval" type="xsd:string" use="optional" />
   </xsd:complexType>
 
   <!-- The music bot's configuration: a bot client (botClientType)

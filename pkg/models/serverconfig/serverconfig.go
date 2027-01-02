@@ -64,6 +64,9 @@ type ServerConfigXML struct {
 	// independently deployed user-level SIP service (the `sip` subcommand)
 	// requires it with a non-empty url and jwt.
 	UserSip *UserSipXML `xml:"userSip"`
+	// Collaboration enables the collaboration controller subprocess when present.
+	// Its session JWT is issued by the main process, never stored in XML.
+	Collaboration *CollaborationXML `xml:"collaboration"`
 }
 
 // OIDCLoginOptionsXML mirrors the <oidcLoginOptions/> section of
@@ -206,6 +209,18 @@ type UserSipXML struct {
 	// the service ends it.
 	PingInterval string `xml:"pingInterval,attr"`
 	PongTimeout  string `xml:"pongTimeout,attr"`
+}
+
+// CollaborationXML mirrors the optional <collaboration/> element. Duration
+// attributes are Go time.Duration strings; empty selects the controller's
+// documented default. URL locates the main process's signalling WebSocket.
+type CollaborationXML struct {
+	URL                     string `xml:"url,attr"`
+	HeartbeatTimeout        string `xml:"heartbeatTimeout,attr"`
+	SweepInterval           string `xml:"sweepInterval,attr"`
+	ParticipantSyncInterval string `xml:"participantSyncInterval,attr"`
+	KeepAliveInterval       string `xml:"keepAliveInterval,attr"`
+	ReconnectInterval       string `xml:"reconnectInterval,attr"`
 }
 
 // AudioSourceXML mirrors a single <audioSource/> entry of the

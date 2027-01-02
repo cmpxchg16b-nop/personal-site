@@ -123,8 +123,45 @@ func TestIdentitySubscriberID(t *testing.T) {
 			}
 		})
 	}
-	if !IsIdentityChannel(WellKnownChIdSIP) || !IsIdentityChannel(WellKnownChIdSIPBot) || IsIdentityChannel(WellKnownChIdMain) {
-		t.Fatal("sip and sip-bot must be identity namespaces; main must not be one")
+	if !IsIdentityChannel(WellKnownChIdSIP) || !IsIdentityChannel(WellKnownChIdSIPBot) ||
+		!IsIdentityChannel(WellKnownChIdCollaboration) || IsIdentityChannel(WellKnownChIdMain) {
+		t.Fatal("sip, sip-bot and collaboration must be identity namespaces; main must not be one")
+	}
+}
+
+func TestCollaborationIdentityChannel(t *testing.T) {
+	if WellKnownChIdCollaboration != ChannelId("4df9c076-bff9-436a-ace6-fecf701caaed") {
+		t.Fatalf("WellKnownChIdCollaboration = %q, want the permanent id", WellKnownChIdCollaboration)
+	}
+	h := startProvider(t)
+	service := testUserAddr("e7bcfed3-0163-4746-8523-d688109c61ef", "service-session", "service-link")
+	endpoint := testUserAddr("user-1", "user-session", "user-link")
+	h.registerIdentitySessionOnChannel(t, WellKnownChIdCollaboration, service, "e7bcfed3-0163-4746-8523-d688109c61ef", "collaboration")
+	h.registerIdentitySessionOnChannel(t, WellKnownChIdCollaboration, endpoint, "user-1", "user")
+
+	payload := `{"v":1,"endpointId":"endpoint-1"}`
+	h.in <- identityRelayOnChannel(WellKnownChIdCollaboration, endpoint, "user-1", "e7bcfed3-0163-4746-8523-d688109c61ef", "m-collaboration", payload)
+	request := h.expectARPRequestOnChannel(t, WellKnownChIdCollaboration, "e7bcfed3-0163-4746-8523-d688109c61ef")
+	h.answerARP(t, request, service)
+	relayed := h.recvOut(t)
+	if relayed.To != service || relayed.C2CEv == nil ||
+		relayed.C2CEv.ChannelId != WellKnownChIdCollaboration || relayed.C2CEv.Opaque != payload {
+		t.Fatalf("collaboration relay = %+v, want the fixed service and unchanged opaque payload", relayed)
+	}
+
+	h.in <- &SignallingEvent{From: endpoint, MsgId: "m-collaboration-profile", C2SEv: &ClientToSSEv{
+		ChannelProfileQuery: &ClientToSSChannelProfileQuery{ChannelId: WellKnownChIdCollaboration},
+	}}
+	reply := h.recvOut(t)
+	if got := reply.S2CEv.ChannelProfile; got == nil || got.ChannelName != "collaboration" || got.Visible {
+		t.Fatalf("collaboration channel profile = %+v, want the invisible collaboration channel", reply)
+	}
+	h.in <- &SignallingEvent{From: endpoint, MsgId: "m-collaboration-members", C2SEv: &ClientToSSEv{
+		ListChannelMembers: &ClientToSSListChannelMembers{ChannelId: WellKnownChIdCollaboration},
+	}}
+	reply = h.recvOut(t)
+	if got := reply.S2CEv.ChannelMbsListResult; got == nil || got.HasMore || len(got.Members) != 0 {
+		t.Fatalf("collaboration members = %+v, want an empty final page", reply)
 	}
 }
 
